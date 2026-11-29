@@ -429,11 +429,56 @@ def workday_detail(url: str) -> tuple[str, str]:
 
 
 ORACLE_NAMES = {"eeho": "Oracle", "jpmc": "JPMorgan Chase", "ibqbjb": "Honeywell"}
+# A company's TEST / sandbox pod (e.g. "ehtl-test.fa.us6.oraclecloud.com"): applications there go nowhere.
+ORACLE_TEST_HOST = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*-(?:test|tst|dev|uat|stg|stage|sandbox|qa)\d*$", re.I)
+_ORACLE_SITE_NAMES: dict[str, str] = {}
+_ORACLE_GENERIC = re.compile(r"^(?:candidate experience|career site|careers?|jobs?|job search|external|internal|lateral|cx|home)\b", re.I)
+_NOT_COMPANY_DOMAINS = re.compile(r"oracle|oraclecloud|w3\.org|google|gstatic|jquery|cloudflare|linkedin|facebook|twitter|x\.com|"
+                                  r"youtube|instagram|glassdoor|microsoft|apple\.com|schema\.org|jsdelivr|unpkg|akamai|fonts\.", re.I)
+
+
+def oracle_auto_name(host: str) -> str:
+    """The placeholder name used before the site name was known ("Hdpc", "Fa-Ewdg-Saasfaprod1")."""
+    label = host.split(".")[0]
+    return ORACLE_NAMES.get(label, label.title())
+
+
+def oracle_site_name(host: str, site: str) -> str:
+    """The employer's name from its Oracle career site: the page <title> ("Cyncly Careers" → "Cyncly"), or, when the title
+    is generic ("Candidate Experience site"), the company website the page links to most ("kotak.com")."""
+    label = host.split(".")[0]
+    if label in ORACLE_NAMES:
+        return ORACLE_NAMES[label]
+    key = f"{host}|{site}"
+    if key in _ORACLE_SITE_NAMES:
+        return _ORACLE_SITE_NAMES[key]
+    page = _text(f"https://{host}/hcmUI/CandidateExperience/en/sites/{site}/")
+    name = ""
+    m = re.search(r"(?is)<title>(.*?)</title>", page or "")
+    if m:
+        name = re.sub(r"\s+", " ", _html.unescape(m.group(1))).strip()
+        name = re.sub(r"(?i)^(?:job listings|jobs|careers|opportunities|current openings|join us|work) (?:at|with)\s+", "", name)
+        name = re.sub(r"(?i)\s*[-|:–]?\s*(?:external\s+)?(?:careers?(?: sites?| pages?| portals?)?|job sites?|jobs?|"
+                      r"candidate experience(?: site)?|recruiting|opportunities)\s*$", "", name).strip(" -|:–")
+        name = re.sub(r"(?i),?\s+(?:inc|ltd|limited|llc|plc|corp|corporation|pvt\.? ltd|private limited)\.?$", "", name).strip()
+        if not name or _ORACLE_GENERIC.match(name) or len(name) > 60 or "moved" in name.lower():
+            name = ""
+    if not name and page:
+        doms = re.findall(r"https?://(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,})", page.lower())
+        doms = [d for d in doms if not _NOT_COMPANY_DOMAINS.search(d)]
+        if doms:
+            name = max(set(doms), key=doms.count)
+    name = name or oracle_auto_name(host)
+    if page:                                    # don't remember a failed fetch: the next scan tries again
+        _ORACLE_SITE_NAMES[key] = name
+    return name
 
 
 # 13. Oracle Cloud HCM (Candidate Experience REST) -- JPMorgan, Oracle, Honeywell, many banks/conglomerates.
 def fetch_oracle(token: str, queries=JS_QUERIES, country: str = "IN") -> list[dict]:
     host, site = token.split("|")
+    if ORACLE_TEST_HOST.match(host.split(".")[0]):
+        return []
     seen, out = set(), []
     for q in queries:
         url = (f"https://{host}/hcmRestApi/resources/latest/recruitingCEJobRequisitions?onlyData=true"
@@ -449,7 +494,7 @@ def fetch_oracle(token: str, queries=JS_QUERIES, country: str = "IN") -> list[di
                     and "remote" not in (r.get("WorkplaceType") or "").lower():
                 continue
             seen.add(r["Id"])
-            out.append(_rec(ORACLE_NAMES.get(host.split(".")[0], host.split(".")[0].title()), r.get("Title"),
+            out.append(_rec(oracle_site_name(host, site), r.get("Title"),
                             f"https://{host}/hcmUI/CandidateExperience/en/sites/{site}/job/{r['Id']}",
                             " / ".join(x for x in locs if x), _d(r.get("PostedDate")),
                             r.get("ShortDescriptionStr") or "", "ats:oracle"))

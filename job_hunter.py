@@ -1176,12 +1176,13 @@ def _is_valid_poster(text: str) -> bool:
 
 # ─────────────────────────── DB insert ──────────────────────────────────────
 
-_REQ_RE = re.compile(r"[_/-](R-?\d{5,}|JR-?\d{4,}|REQ-?\d{4,})(?:[-_/?#]|$)|applytojob\.com/apply/([A-Za-z0-9]{8,})", re.I)
+_REQ_RE = re.compile(r"[_/-](R-?\d{5,}|JR-?\d{4,}|REQ-?\d{4,})(?:[-_/?#]|$)|applytojob\.com/apply/([A-Za-z0-9]{8,})"
+                     r"|oraclecloud\.com/hcmUI/CandidateExperience/[a-z]{2}/sites/[^/]+/(job/\d+)(?:[/?#]|$)", re.I)
 
 
 def _req_id(url: str) -> str:
     m = _REQ_RE.search(url or "")
-    return (m.group(1) or m.group(2)) if m else ""
+    return (m.group(1) or m.group(2) or m.group(3)) if m else ""
 
 
 def insert_job(conn: sqlite3.Connection, job: dict) -> bool:
@@ -1195,8 +1196,8 @@ def insert_job(conn: sqlite3.Connection, job: dict) -> bool:
     rid = _req_id(job["direct_apply_url"])
     if rid:
         ck = _company_key(job["company"])
-        for r in conn.execute("SELECT company FROM jobs WHERE direct_apply_url LIKE ?", (f"%{rid}%",)):
-            if _company_key(r["company"]) == ck:
+        for r in conn.execute("SELECT company, direct_apply_url FROM jobs WHERE direct_apply_url LIKE ?", (f"%{rid}%",)):
+            if _company_key(r["company"]) == ck and _req_id(r["direct_apply_url"]).lower() == rid.lower():
                 return False                   # same requisition already listed (another mirror of the company's site)
     conn.execute("""
         INSERT INTO jobs (
@@ -4820,6 +4821,41 @@ def build_contacts(conn: sqlite3.Connection, company: str, use_search: bool = Tr
 #  The job card's LinkedIn links open a people search already filtered to the company (its LinkedIn ID, read from the
 #  public company page — no login) and to India (geoUrn 102713980). Big companies can have several pages
 #  (NTT DATA: 18535 and 19126858) → every page whose name matches is included. Size decides the "Founders" link.
+def fix_oracle_jobs(limit: int = 60) -> dict:
+    """Oracle Cloud career sites were stored under their server code ("Hdpc", "Fa-Ewdg-Saasfaprod1"). Give them the
+    employer's real name, drop jobs from a company's TEST pod, and keep one row when the same requisition was listed
+    on two career sites of the same company (CX_1 and "Honeywell", say)."""
+    import extra_sources as xs
+    conn = get_db()
+    rows = conn.execute("SELECT id, company, direct_apply_url, status FROM jobs WHERE direct_apply_url LIKE '%oraclecloud.com/hcmUI/%' "
+                        "ORDER BY id").fetchall()
+    renamed = removed = merged = 0
+    pat = re.compile(r"https://([^/]+)/hcmUI/CandidateExperience/[a-z]{2}/sites/([^/]+)/job/(\d+)", re.I)
+    keep: dict[tuple, int] = {}
+    for r in rows:
+        m = pat.match(r["direct_apply_url"] or "")
+        if not m:
+            continue
+        host, site, req = m.group(1).lower(), m.group(2), m.group(3)
+        if xs.ORACLE_TEST_HOST.match(host.split(".")[0]):
+            conn.execute("DELETE FROM jobs WHERE id=?", (r["id"],)); removed += 1
+            continue
+        company = r["company"]
+        if company == xs.oracle_auto_name(host) and renamed < limit:
+            name = xs.oracle_site_name(host, site)
+            if name and name != company:
+                conn.execute("UPDATE jobs SET company=? WHERE id=?", (name, r["id"])); company = name; renamed += 1
+        k = (host, req)
+        if k in keep:                           # same requisition, another site of the same company
+            conn.execute("DELETE FROM jobs WHERE id=? AND status NOT IN ('applied','saved')", (r["id"],)); merged += 1
+        else:
+            keep[k] = r["id"]
+    conn.commit(); conn.close()
+    if renamed or removed or merged:
+        print(f"[oracle] {renamed} renamed to the employer's name, {removed} test-site jobs removed, {merged} duplicates merged")
+    return {"renamed": renamed, "removed": removed, "merged": merged}
+
+
 LI_INDIA_GEO = "102713980"
 LI_LOOKUPS_PER_SCAN = int(os.environ.get("LI_LOOKUPS_PER_SCAN", "40"))
 
@@ -5674,6 +5710,10 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()
         revet_existing_posts(rules)                     # posts are re-judged with the current rules on every run
+        try:
+            fix_oracle_jobs()                           # real employer names, no test pods, one row per requisition
+        except Exception as exc:
+            print(f"  [!] Oracle job cleanup failed: {exc}")
         try:
             enrich_li_companies()                       # LinkedIn company ids → filtered recruiter / manager searches on job cards
         except Exception as exc:
