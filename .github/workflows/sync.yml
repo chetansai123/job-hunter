@@ -1,0 +1,46 @@
+name: Dashboard sync
+
+# Started by the GitHub Pages dashboard (with the same GitHub token the cold-email composer uses) whenever you mark a
+# job / post / startup. The batch arrives ENCRYPTED with COMPOSE_KEY; it is merged into sync/state.json on the
+# `compose` branch (still encrypted), which every device reads. Nothing readable is printed: this repo is public.
+on:
+  workflow_dispatch:
+    inputs:
+      req:
+        description: 'batch id (set by the dashboard)'
+        required: true
+      payload:
+        description: 'encrypted changes (set by the dashboard)'
+        required: true
+
+run-name: sync ${{ inputs.req }}
+
+permissions:
+  contents: write
+
+jobs:
+  store:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SYNC_PAYLOAD: ${{ inputs.payload }}
+      COMPOSE_KEY: ${{ secrets.COMPOSE_KEY }}
+      GH_TOKEN: ${{ github.token }}
+      SCAN_INTERVAL_MINUTES: '0'
+      AUTO_SYNC: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            job_hunter.py
+            extra_sources.py
+            rules.json
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Merge the batch into the encrypted shared state
+        run: |
+          pip install --quiet cryptography certifi
+          python job_hunter.py --sync-store

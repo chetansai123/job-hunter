@@ -23,6 +23,7 @@ CONTINUOUS LOOP:
 """
 
 import argparse
+import email.utils
 import hashlib
 import html as htmllib
 import json
@@ -43,6 +44,12 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+try:                                            # extra public job systems (SmartRecruiters, Workable, Oracle, Eightfold, ...)
+    import extra_sources as xs
+except Exception as _xs_exc:                    # never let an optional source module break a scan
+    print(f"[!] extra_sources not loaded: {_xs_exc}")
+    xs = None
 
 # ─────────────────────────── SSL fix ────────────────────────────────────────
 def _setup_ssl() -> None:
@@ -168,7 +175,7 @@ def load_rules() -> dict:
 
 
 def get_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, timeout=30)
+    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, timeout=120)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -268,6 +275,23 @@ def init_db() -> None:
             failures     INTEGER DEFAULT 0
         );
 
+        CREATE TABLE IF NOT EXISTS board_urls (
+            url TEXT PRIMARY KEY, board TEXT, first_seen TEXT
+        );
+        CREATE TABLE IF NOT EXISTS gn_seen (            -- Google News items already looked at (decoded once, never re-fetched)
+            gid TEXT PRIMARY KEY, url TEXT, at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS author_posts (       -- rule 8b: every hiring-style post seen per author → job feeds stand out
+            akey TEXT NOT NULL, post_url TEXT NOT NULL, hiring INTEGER, at TEXT,
+            PRIMARY KEY (akey, post_url)
+        );
+        CREATE TABLE IF NOT EXISTS li_people_pages (    -- LinkedIn company page id(s) per company → filtered people searches
+            ckey TEXT PRIMARY KEY, ids TEXT, size TEXT, slug TEXT, at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS outreach (           -- cold emails sent / drafted from the dashboard composer
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ref_type TEXT, ref_id TEXT, company TEXT, role TEXT, job_link TEXT,
+            to_email TEXT, recipient_type TEXT, first_name TEXT, subject TEXT, mode TEXT, at TEXT
+        );
         CREATE TABLE IF NOT EXISTS workday_boards (
             host     TEXT NOT NULL,
             tenant   TEXT NOT NULL,
@@ -323,6 +347,7 @@ def init_db() -> None:
         "ALTER TABLE jobs      ADD COLUMN checked_at TEXT DEFAULT ''",
         "ALTER TABLE posts     ADD COLUMN dedup_key TEXT DEFAULT ''",
         "ALTER TABLE ats_boards ADD COLUMN last_polled TEXT DEFAULT ''",
+        "ALTER TABLE workday_boards ADD COLUMN last_polled TEXT DEFAULT ''",
         "ALTER TABLE posts     ADD COLUMN norm_text TEXT DEFAULT ''",
     ]
     for sql in _migrations:
@@ -728,6 +753,9 @@ _ROLE_WORDS = re.compile(
 
 # Titles that are clearly a different discipline. (Stack is NOT checked on titles.)
 _NEGATIVE_TITLE = [
+    # niche platforms / non-software roles that slipped through (2026-11-29 audit)
+    "siebel", "pl/sql", "plsql", "avaloq", "uv developer", "universe developer", "nc programmer", "cnc",
+    "test specialist", "tester", "software test", "spark developer", "big data", "integration developer",
     "data scientist", "data analyst", "devops", "sre", "site reliability",
     "machine learning", "ml engineer", "quality assurance", "test engineer",
     "security engineer", "sales", "solutions engineer", "support engineer", "customer",
@@ -737,7 +765,7 @@ _NEGATIVE_TITLE = [
     "dba", "database administrator", "mainframe", "servicenow", "qa", "project engineer",
     "quality", "growth", "gtm", "interviewer", "ecosystem", "infrastructure", "technical services",
     "wordpress", "hubspot", "seo", "automotive", "vehicle", "solar", "creative", "annotation",
-    "trainer", "tutor", "content", "writer", "reviewer", "contractor", "freelance",
+    "trainer", "tutor", "content", "writer", "reviewer", "freelance",          # contract roles are fine (user, 2026-11-29)
     "systems engineer", "forward deployed", "developer relations", "devrel", "field engineer",
     "integration engineer", "deployment engineer", "solutions", "technical account", "new grad",
     "graduate engineer", "data security", "support", "implementation", "consultant", "architect",
@@ -750,7 +778,7 @@ _NEGATIVE_TITLE = [
     "snowflake", "sitecore", "dynamics 365", "pega", "appian", "outsystems", "mulesoft", "servicenow developer",
 ]
 _SOFT_NEG = {"customer", "marketing", "growth", "content", "creative", "solutions", "implementation", "consultant", "support",
-             "account", "quality", "infrastructure", "ecosystem", "technical services", "contractor", "freelance", "reviewer",
+             "account", "quality", "infrastructure", "ecosystem", "technical services", "freelance", "reviewer",
              "writer", "trainer", "tutor", "architect", "integration engineer", "deployment engineer", "field engineer"}
 
 
@@ -765,6 +793,9 @@ def is_staffing_company(company: str, rules: dict) -> str | None:
     for pat in rules.get("staffing_filter", {}).get("company_name_patterns", []):
         if pat.lower() in c:
             return pat
+    for name in rules.get("staffing_filter", {}).get("company_names", []):      # well-known staffing firms by name
+        if _has(name.lower(), c):
+            return name
     return None
 
 
@@ -777,7 +808,22 @@ def is_staffing_text(text: str, rules: dict) -> str | None:
 
 
 _AMBIG_TOKENS = {"hybrid", "in", "office", "on", "site", "onsite", "n", "a", "na", "tbd", "multiple",
-                 "locations", "location", "various", "remote", "or", "and", "work", "from", "home", "wfh"}
+                 "locations", "location", "various", "remote", "or", "and", "work", "from", "home", "wfh",
+                 "any", "all", "not", "stated", "fully", "100"}
+
+# A remote job with no India place in its location must PROVE it is open worldwide / to India (user rule, 2026-11-28:
+# "if it's remote it should be worldwide remote, not restricted to a particular location").
+_WORLD_OK = re.compile(
+    r"\bworld[- ]?wide\b|anywhere in the world|(?:work|hire|hiring|apply|join us)\s+(?:\w+\s+){0,3}from\s+anywhere\b(?!\s+in\s+(?!the world))|"
+    r"globally[- ]distributed|distributed (?:team )?(?:across|around) the (?:world|globe)|(?:across|around) the globe|"
+    r"any (?:country|time ?zone|timezone)|all time ?zones|location[- ]independent|regardless of (?:your )?location|"
+    r"wherever you (?:are|live)|\bindia\b|\bapac\b|asia[- ]pacific|\bist\b|indian standard time|"
+    r"(?:global|international)(?:ly)?\s+(?:remote|hiring|candidates|applicants)|remote[- ](?:global|worldwide)", re.I)
+
+
+def _vague_remote(loc: str) -> bool:
+    words = set(re.sub(r"[^a-z0-9]+", " ", (loc or "").lower()).split())
+    return not words or words <= _AMBIG_TOKENS
 
 
 def location_ok(loc: str, rules: dict, jd: str | None = None) -> tuple[bool, str]:
@@ -786,25 +832,32 @@ def location_ok(loc: str, rules: dict, jd: str | None = None) -> tuple[bool, str
     (jd=None means 'not read yet' and defers the decision).
     Anything else (Kuwait, Americas, Ontario, Remote-AZ ...) → rejected."""
     l = (loc or "").lower().strip()
-    if not l:
-        return True, "ok"
     L = rules.get("locations", {})
-    has_india = "india" in l or bool(re.search(r"(?:^|[,\s(/-])(?:in|ind)\s*\)?$", l)) or any(_has(p, l) for p in L.get("india_places", []))
-    if any(_has(p, l) for p in L.get("non_india_places", [])) and "india" not in l and not re.search(r"worldwide|anywhere in the world", l):
+    if not l:                                    # no location at all: the JD must place it in India or say worldwide
+        if jd is None:
+            return True, "ok"
+        head = jd.lower()[:6000]
+        if any(_has(p, head) for p in L.get("india_places", [])) or _WORLD_OK.search(head):
+            return True, "ok"
+        return False, "No location given and the JD never says India or worldwide"
+    has_india = bool(re.search(r"\bindia\b", l)) or bool(re.search(r"(?:^|[,\s(/-])(?:in|ind)\s*\)?$", l)) or any(_has(p, l) for p in L.get("india_places", []))
+    if has_india and re.fullmatch(r"[a-z .'-]+,\s*in", l) and not any(_has(p, l) for p in L.get("india_places", [])):
+        return False, f"Location not India-eligible: {loc} (Indiana, US)"     # "Carmel, IN" is a US state code
+    if any(_has(p, l) for p in L.get("non_india_places", [])) and not re.search(r"\bindia\b", l) and not re.search(r"worldwide|anywhere in the world", l):
         return False, f"Location not India-eligible: {loc}"
     if has_india:
         return True, "ok"
     if any(p in l for p in L.get("global_ok_phrases", [])) and not re.search(r"anywhere in (?!the world)", l):
         return True, "ok"
-    words = set(re.sub(r"[^a-z]+", " ", l).split())
+    words = set(re.sub(r"[^a-z0-9]+", " ", l).split())
     if words <= _AMBIG_TOKENS:
-        if words == {"remote"} or words <= {"remote", "or", "and"}:
-            return True, "ok"
         if jd is None:
+            return True, "ok"                    # decided once the full JD has been read
+        head = jd.lower()[:6000]
+        if any(_has(p, head) for p in L.get("india_places", [])) or _WORLD_OK.search(head):
             return True, "ok"
-        head = jd.lower()[:4000]
-        if any(_has(p, head) for p in L.get("india_places", [])):
-            return True, "ok"
+        if "remote" in words:
+            return False, f"'{loc}' but the JD never says worldwide or India (country-restricted remote)"
         return False, f"Location '{loc}' unspecified and JD never mentions India"
     return False, f"Location not India-eligible: {loc}"
 
@@ -815,7 +868,11 @@ _GEO_RESTRICT = re.compile(
     r"(?:based|located)\s+in\s+(?:the\s+)?" + _REGION + r"\b|"
     r"(?:remote|home[- ]?based)\s*(?:position\s*)?(?:available\s+)?(?:in|within|-|–)\s*(?:the\s+)?" + _REGION + r"\b|"
     r"\b(?:est|pst|cst|cet|edt|pdt)\s+(?:time\s*zone|hours)|" + r"\b(?:us|european|eu|uk|north american)\s+time\s*zones?\b|"
-    r"(?:not\s+(?:open|available)\s+to\s+(?:candidates\s+)?(?:in|from)\s+india|excluding\s+india)", re.I)
+    r"(?:not\s+(?:open|available)\s+to\s+(?:candidates\s+)?(?:in|from)\s+india|excluding\s+india)|"
+    r"(?:authori[sz]ed|eligible|authori[sz]ation)\s+to\s+work\s+in\s+(?:the\s+)?" + _REGION + r"\b|"
+    r"\b(?:us|u\.s\.)\s+citizen(?:ship)?\b|security\s+clearance|"
+    r"remote\s*\(\s*(?:the\s+)?" + _REGION + r"\b|anywhere\s+in\s+(?:the\s+)?" + _REGION + r"\b|" + _REGION + r"\s+only\b|only\s+(?:open\s+to\s+)?(?:candidates\s+)?(?:in|from)\s+(?:the\s+)?" + _REGION + r"\b|"
+    r"\b(?:et|ct|pt|mt|eastern|central|pacific|mountain)(?:\s*/\s*(?:et|ct|pt|mt))*\s+time\s*zones?\b", re.I)
 
 
 def passes_hard_filters(title: str, company: str, url: str, body: str, rules: dict) -> tuple[bool, str]:
@@ -837,6 +894,8 @@ def passes_hard_filters(title: str, company: str, url: str, body: str, rules: di
         return False, "Senior level in title (3+/III+)"
     strong_dev = bool(re.search(r"software (?:engineer|developer)|full[\s-]?stack|front[\s-]?end|back[\s-]?end|\bsde\b|\bswe\b|"
                                 r"react|node|javascript|typescript|next\.?js|web developer|mern", t))
+    if re.search(r"\bangular\b", t) and not re.search(r"react|node|next\.?js|vue|javascript|typescript|full[\s-]?stack|mern", t):
+        return False, "Angular role (not your stack)"
     for bad in _NEGATIVE_TITLE:
         if bad.strip() in _SOFT_NEG and strong_dev:
             continue
@@ -995,8 +1054,11 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
     if p:
         return False, f"Staffing/agency post ('{p}')", {}
 
-    # seniority hidden in the body ("We are seeking a highly skilled Senior Software Engineer…")
-    m = re.search(r"(?:seeking|looking for|hiring|need)\s+(?:an?\s+)?(?:[\w,\- ]{0,40}?)\b(senior|sr\.?|staff|principal|lead)\s+"
+    # seniority hidden in the body ("We are seeking a highly skilled Senior Software Engineer…") — unless the JD
+    # itself asks for 3 years or less (many "Software Engineer II / 3+ yrs" posts still say "senior" somewhere)
+    _stated = parse_experience(jd or "")
+    _low_min = any(1 <= s[0] <= E.get("max_min_years", 3) for s in _stated) and min(s[0] for s in _stated) <= E.get("max_min_years", 3)
+    m = None if _low_min else re.search(r"(?:seeking|looking for|hiring|need)\s+(?:an?\s+)?(?:[\w,\- ]{0,40}?)\b(senior|sr\.?|staff|principal|lead)\s+"
                   r"(?:software|full|back|front|web|engineer|developer)", b[:1500])
     if m:
         return False, f"Senior role in JD body ('{m.group(1)}')", {}
@@ -1004,7 +1066,9 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
     ok, reason = location_ok(location, rules, jd or "")
     if not ok:
         return False, reason, {}
-    if _GEO_RESTRICT.search(jd or "") and not re.search(r"india|worldwide|anywhere in the world|apac|asia", b[:6000]):
+    _loc_india = bool(re.search(r"india|bengaluru|bangalore|hyderabad|pune|chennai|mumbai|gurgaon|gurugram|noida|delhi|kolkata|"
+                                r"ahmedabad|kochi|jaipur|indore|coimbatore|mohali|chandigarh|trivandrum", (location or "").lower()))
+    if not _loc_india and _GEO_RESTRICT.search(jd or "") and not re.search(r"india|worldwide|anywhere in the world|apac|asia", b[:6000]):
         return False, "JD restricts hiring to a non-India region", {}
 
     # ── stack: ANY core term is enough; wrong-stack dominated JDs are rejected ──
@@ -1023,6 +1087,15 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
         tier = "other"
     if tier != "other" and not core_title and wrong_occ >= 3 and wrong_occ > 2 * core_occ:
         tier = "other"
+    # Java rule (user, 2026-11-26): plain Java is fine, but NOT Java full-stack roles and NOT anything Spring-based.
+    if re.search(r"java\s*(?:/|\+|&|and)?\s*(?:react\s*)?full[\s-]?stack|java\s*fullstack|full[\s-]?stack[\s\-–(:/,]*java\b|java\s*(?:/|\+|&|and)\s*react|react\s*(?:/|\+|&|and)\s*java", t):
+        return False, "Java full-stack role (Spring-based — not your stack)", {}
+    if re.search(r"\bgolang\b|\(\s*go\b|\bgo\s*(?:&|/|\+|,|and\b|developer|engineer|lang\b|backend)|\b(?:in|with)\s+go\b", t):
+        return False, "Go role (not your stack)", {}
+    if re.search(r"\bjava\b", full) and re.search(r"\bspring\b|springboot|hibernate|\bj2ee\b|\bjsp\b|\bstruts\b|\bjpa\b", full):
+        return False, "Java + Spring / Hibernate in the JD", {}
+    if re.search(r"\bjava\b", t) and re.search(r"micro-?services?", full):
+        return False, "Java microservices role (Spring-based)", {}
     # Roles built on frameworks outside the candidate's reach (Spring Boot, .NET, Django, PHP …) are rejected;
     # plain Java / Python roles are fine.
     blocked = list(S.get("blocked", []))
@@ -1030,9 +1103,13 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
         blocked.append("spring")
     b_title = _hits(blocked, t)
     b_occ = _occurrences(blocked, b)
+    _js_core = [c for c in S.get("core", []) if c not in ("python", "java", "fastapi")]
+    core_occ = _occurrences(_js_core, b) + (core_occ - _occurrences(S.get("core", []), b) if False else 0)
     if b_title and b_occ >= core_occ and not (core_title and b_occ < 2):
         return False, f"Framework outside your stack in title ('{b_title[0]}')", {}
-    if not core_title and ((b_occ >= 2 and b_occ >= core_occ) or (b_occ >= 1 and core_occ == 0)):
+    # one passing mention ("e.g., Java, C, C++") in a Python / plain-Java JD is not a stack mismatch
+    _lone = b_occ == 1 and _occurrences(["python", "java", "fastapi"], b) >= 2 and not re.search(r"django|flask|spring|hibernate", b)
+    if not core_title and not _lone and ((b_occ >= 2 and b_occ >= core_occ) or (b_occ >= 1 and core_occ == 0)):
         return False, f"JD built on a stack outside yours ({', '.join(_hits(blocked, b)[:2])})", {}
 
     # ── experience: the JD's MINIMUM must be <= 3 ──
@@ -1107,6 +1184,15 @@ def _is_valid_poster(text: str) -> bool:
 
 # ─────────────────────────── DB insert ──────────────────────────────────────
 
+_REQ_RE = re.compile(r"[_/-](R-?\d{5,}|JR-?\d{4,}|REQ-?\d{4,})(?:[-_/?#]|$)|applytojob\.com/apply/([A-Za-z0-9]{8,})"
+                     r"|oraclecloud\.com/hcmUI/CandidateExperience/[a-z]{2}/sites/[^/]+/(job/\d+)(?:[/?#]|$)", re.I)
+
+
+def _req_id(url: str) -> str:
+    m = _REQ_RE.search(url or "")
+    return (m.group(1) or m.group(2) or m.group(3)) if m else ""
+
+
 def insert_job(conn: sqlite3.Connection, job: dict) -> bool:
     """A job is 'already seen' only if its EXACT apply URL was shown before (persisted forever)."""
     nu = norm_url(job["direct_apply_url"])
@@ -1115,6 +1201,12 @@ def insert_job(conn: sqlite3.Connection, job: dict) -> bool:
         return False
     if conn.execute("SELECT id FROM jobs WHERE job_hash=?", (h,)).fetchone():
         return False
+    rid = _req_id(job["direct_apply_url"])
+    if rid:
+        ck = _company_key(job["company"])
+        for r in conn.execute("SELECT company, direct_apply_url FROM jobs WHERE direct_apply_url LIKE ?", (f"%{rid}%",)):
+            if _company_key(r["company"]) == ck and _req_id(r["direct_apply_url"]).lower() == rid.lower():
+                return False                   # same requisition already listed (another mirror of the company's site)
     conn.execute("""
         INSERT INTO jobs (
             job_hash,company,title,direct_apply_url,discovery_source,
@@ -1163,7 +1255,7 @@ def post_dedup_key(post: dict) -> str:
     role = _ROLE_PHRASE.search(text)
     role_k = re.sub(r"[^a-z]+", "", role.group(1)) if role else ""
     mails = [m.group(0) for m in _MAIL_ANY.finditer(text) if not any(b in m.group(0) for b in _BAD_MAIL)]
-    if mails:
+    if mails and role_k:                               # same address + same role = same opening; address alone isn't (one HR mail, many roles)
         return f"mail:{mails[0]}|{role_k}"
     words = _post_words(text)
     return "txt:" + hashlib.md5(" ".join(words[:60]).encode()).hexdigest() if words else ""
@@ -1862,63 +1954,60 @@ def collect_hiring_sheet(rules: dict) -> list[dict]:
     return out
 
 
+def _ago_to_date(s: str) -> str:
+    m = re.search(r"(\d+)\s*(m|min|h|d|w|mo)\b", s or "")
+    if not m:
+        return ""
+    n, u = int(m.group(1)), m.group(2)
+    days = {"m": 0, "min": 0, "h": n / 24, "d": n, "w": n * 7, "mo": n * 30}[u]
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+
+
 def collect_tal_club(rules: dict) -> list[dict]:
-    """jobsinthewild.tal.club — LinkedIn/X hiring posts straight from founders & in-house teams.
-    Page layout per post:  [author image/name/headline/time] [↗](/j/ID)  ### title + text + tags  [message boss ↗](post)"""
+    """jobsinthewild.tal.club — LinkedIn/X hiring posts straight from founders & in-house teams. The site is server-rendered,
+    so plain HTTP is enough (no Firecrawl). Each <article class="post-frame"> holds the author, the post body, tags and the
+    'message boss' link to the original post."""
     print("[tal.club] jobs-in-the-wild posts...")
     out, seen = [], set()
-    arrow = re.compile(r"\[↗\]\(https://jobsinthewild\.tal\.club/j/\d+\)")
-
-    def clean_lines(t: str) -> list[str]:
-        t = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", t)
-        return [l.strip() for l in t.splitlines() if l.strip()]
-
-    for qs in ("?sort=new&role_family=engineering", "?sort=new&role_family=ai-ml",
-               "?sort=new&remote_mode=remote", "?sort=new&seniority=junior", "?sort=new&seniority=mid"):
-        sc = fc_scrape("https://jobsinthewild.tal.club/" + qs)
-        md = (sc.get("markdown") or "") if isinstance(sc, dict) else ""
-        parts = arrow.split(md)
-        header = clean_lines(parts[0])[-3:] if parts else []
-        for k in range(1, len(parts)):
-            seg = parts[k]
-            body, sep, rest = seg.partition("[message boss ↗](")
-            if not sep:
-                header = []
+    strip = lambda h: htmllib.unescape(re.sub(r"<[^>]+>", " ", h or "")).strip()
+    for qs in ("?sort=new&role_family=engineering", "?sort=new&role_family=engineering&page=2", "?sort=new&role_family=ai-ml",
+               "?sort=new&remote_mode=remote", "?sort=new&seniority=junior", "?sort=new&seniority=mid", "?sort=new&seniority=mid&page=2"):
+        h = http_get_text("https://jobsinthewild.tal.club/" + qs, 30, quiet=True)
+        for art in h.split('<article class="post-frame')[1:]:
+            m = re.search(r'class="btn-apply" href="([^"]+)"', art)
+            if not m:
                 continue
-            post_url, _, after = rest.partition(")")
-            next_header = clean_lines(after)[:3]
-            cur_header, header = header, next_header
+            post_url = htmllib.unescape(m.group(1))
             if post_url in seen or not post_url.startswith("http"):
                 continue
             seen.add(post_url)
-            lines = clean_lines(body)
-            tags = ""
-            for i in range(len(lines) - 1, -1, -1):
-                if re.fullmatch(r"(?:[A-Za-z\-]+ ?){2,6}", lines[i]) and any(c.isdigit() for c in "".join(lines[i + 1:i + 3])):
-                    tags = lines[i]
-                    lines = lines[:i]
-                    break
-            text = re.sub(r"https?://\S+", "", " ".join(l.lstrip("# ") for l in lines))
-            text = re.sub(r"\s+", " ", text).strip()
-            name = cur_header[0][:80] if cur_header else ""
-            role = cur_header[1][:120] if len(cur_header) > 1 else ""
-            blob = (text + " " + tags).lower()
-            fam = tags.lower().split()[0] if tags else ""
+            g = lambda rx: (re.search(rx, art, re.S) or [None, ""])[1]
+            name = re.sub(r"\s+", " ", strip(g(r'<div class="name">(.*?)</div>')))[:80]
+            role = strip(g(r'<div class="headline">(.*?)</div>'))[:160]
+            when = strip(g(r'<div class="when">(.*?)</div>'))
+            title = strip(g(r'<span class="card-role">(.*?)</span>'))
+            org = strip(g(r'<span class="card-co">(.*?)</span>'))
+            body = htmllib.unescape(re.sub(r"<[^>]+>", "", g(r'<div class="body[^"]*">(.*?)</div>'))).strip()
+            tags = [strip(t) for t in re.findall(r'<span class="tag[^"]*">(.*?)</span>', art)]
+            fam = tags[0].lower() if tags else ""
+            tl = " ".join(tags).lower()
             if fam and fam not in ("engineering", "ai-ml"):
                 continue                                   # sales / marketing / ops posts etc.
-            if re.search(r"\b(senior|staff|lead|head|principal|intern)\b", tags.lower()) and not re.search(r"\b(junior|mid)\b", tags.lower()):
+            if re.search(r"\b(senior|staff|lead|head|principal|intern)\b", tl) and not re.search(r"\b(junior|mid)\b", tl):
                 continue
-            if not re.search(r"software|developer|full[\s-]?stack|front[\s-]?end|back[\s-]?end|react|node|typescript|javascript|\bsde\b|founding engineer|\bswe\b|ai engineer|web", blob):
+            blob = f"{title} {body} {tl}".lower()
+            if not re.search(r"software|developer|full[\s-]?stack|front[\s-]?end|back[\s-]?end|react|node|typescript|javascript|\bsde\b|founding engineer|\bswe\b|web", blob):
                 continue
             if is_staffing_text(blob, rules) or any(p in blob for p in rules.get("locations", {}).get("reject_region_phrases", [])):
                 continue
+            src = "LinkedIn" if "linkedin.com" in post_url else "X/Twitter" if ("x.com" in post_url or "twitter.com" in post_url) else "tal.club"
             out.append({
-                "source": "LinkedIn" if "linkedin.com" in post_url else "X/Twitter" if ("x.com" in post_url or "twitter.com" in post_url) else "tal.club",
-                "poster_name": name, "poster_role": role or "Founder / hiring team (tal.club)",
-                "poster_url": post_url, "post_url": post_url, "post_text": f"[{tags}] {text}"[:1800],
-                "skills_found": _extract_skills(blob, rules), "location": "India (Bangalore-focused)",
-                "posted_at": "",
+                "source": src, "poster_name": name, "poster_role": role or "Founder / hiring team (tal.club)",
+                "poster_url": post_url, "post_url": post_url, "post_text": body[:1800] or f"{title} @ {org}",
+                "skills_found": _extract_skills(blob, rules), "location": ", ".join(t for t in tags[2:4] if t[:1].isupper()) or "",
+                "posted_at": _ago_to_date(when), "_tr_org": org, "_headline": role or None,
             })
+        time.sleep(0.6)
     print(f"  → {len(out)} hiring posts")
     return out
 
@@ -2137,36 +2226,126 @@ def collect_hn_jobs(rules: dict) -> list[dict]:
 
 
 # ── Reddit via the free Arctic Shift archive (reddit.com itself blocks scripts) ─────
+_REDDIT_SUBS = ["developersIndia", "IndianDevelopers", "techjobs", "DeveloperJobs", "developerjobs", "softwareengineerjobs", "devjobs",
+                "WebDeveloperJobs", "hiring", "forhire", "remotejs", "RemoteJobs", "ProgrammingJobs", "StartUpIndia", "indianstartups",
+                "IndiaJobSearch", "gurgaon", "reactjs", "node", "startups", "jobbit"]
+_ARCTIC = "https://arctic-shift.photon-reddit.com/api/posts"
+
+
+def _arctic(url: str) -> list[dict] | None:
+    """arctic-shift sometimes answers with an error body instead of posts: retry, and return None (not []) when it never works."""
+    for attempt in range(3):
+        d = http_get(url, timeout=40, quiet=True)
+        if isinstance(d, dict) and isinstance(d.get("data"), list):
+            return d["data"]
+        time.sleep(2 + attempt * 3)
+    return None
+
+
+def _reddit_to_post(p: dict, sub: str, rules: dict, max_days: int) -> dict | None:
+    title, body = p.get("title", "") or "", p.get("selftext", "") or ""
+    low = (title + " " + body).lower()
+    tl = title.lower()
+    if sub.lower() in ("forhire", "hiring", "slavelabour") and "hiring" not in tl:
+        return None
+    if re.search(r"\[for hire\]|\[for-hire\]|\[task\]|\bfor hire\b|\[(?:discussion|question|meta|advice|help|rant|news)\]", tl) \
+            or "looking for work" in low or tl.rstrip().endswith("?"):
+        return None
+    if len(re.sub(r"\[[^\]]*\]\([^)]*\)|https?://\S+", "", body).strip()) < 80:
+        return None                                    # title-only / link-only post: no role details, nothing to judge
+    if not re.search(r"\bhiring\b|\[hiring\]|looking for (?:a|an|\d+)\b|\bneed (?:a|an)\b|seeking (?:a|an)\b|\bopening|\bvacanc|position\b|join (?:our|us)", tl):
+        return None                                    # the title must announce an opening, not discuss the job market
+    created = p.get("created_utc") or 0
+    if created and (time.time() - float(created)) / 86400 > max_days:
+        return None
+    if not _HIRING_RE.search(low) or not (stack_hits(low, rules) or re.search(r"developer|engineer", low)):
+        return None
+    author = p.get("author", "")
+    if not author or author in ("[deleted]", "AutoModerator"):
+        return None
+    return {"source": f"Reddit r/{p.get('subreddit') or sub}", "poster_name": author, "poster_role": "Poster (Reddit)",
+            "poster_url": f"https://reddit.com/user/{author}",
+            "post_url": "https://reddit.com" + (p.get("permalink") or f"/comments/{p.get('id', '')}"),
+            "post_text": (title + "\n\n" + body)[:1800], "skills_found": _extract_skills(low, rules), "location": "",
+            "posted_at": datetime.fromtimestamp(float(created), timezone.utc).strftime("%Y-%m-%d") if created else ""}
+
+
 def collect_reddit_posts(rules: dict) -> list[dict]:
-    subs = ["forhire", "remotejs", "developersIndia", "IndiaJobSearch", "hiring", "ProgrammingJobs",
-            "startups", "reactjs", "node", "DeveloperJobs", "indianstartups", "StartUpIndia", "jobbit"]
+    """Hiring posts on Reddit via arctic-shift (Reddit itself blocks logged-out and datacenter access). Pages back up to
+    REDDIT_PAGES × 100 posts per sub so a missed run doesn't lose posts on busy subs like r/developersIndia."""
     out: list[dict] = []
-    max_days = rules.get("freshness", {}).get("max_age_days", 40)
-    for sub in subs:
-        d = http_get(f"https://arctic-shift.photon-reddit.com/api/posts/search?subreddit={sub}&limit=100&sort=desc", timeout=40)
-        items = d.get("data", []) if isinstance(d, dict) else []
-        n0 = len(out)
-        for p in items:
-            title, body = p.get("title", ""), p.get("selftext", "") or ""
-            low = (title + " " + body).lower()
-            if sub == "forhire" and "[hiring]" not in title.lower():
-                continue
-            if "[for hire]" in title.lower() or "looking for work" in low or "[task]" in title.lower():
-                continue
-            created = p.get("created_utc") or 0
-            if created and (time.time() - created) / 86400 > max_days:
-                continue
-            if not _HIRING_RE.search(low) or not (stack_hits(low, rules) or re.search(r"developer|engineer", low)):
-                continue
-            author = p.get("author", "")
-            out.append({"source": f"Reddit r/{sub}", "poster_name": author, "poster_role": "Poster (Reddit)",
-                        "poster_url": f"https://reddit.com/user/{author}",
-                        "post_url": "https://reddit.com" + p.get("permalink", ""),
-                        "post_text": (title + "\n\n" + body)[:1800], "skills_found": _extract_skills(low, rules),
-                        "location": "", "posted_at": datetime.fromtimestamp(created, timezone.utc).strftime("%Y-%m-%d") if created else ""})
-        print(f"[reddit] r/{sub}: {len(out) - n0} candidate posts")
+    seen: set[str] = set()
+    max_days = POST_MAX_DAYS
+    pages = int(os.environ.get("REDDIT_PAGES", "3" if SCAN_MODE == "full" else "1"))
+    for sub in _REDDIT_SUBS:
+        n0, before, failed = len(out), "", False
+        for _pg in range(pages):
+            items = _arctic(f"{_ARCTIC}/search?subreddit={sub}&limit=100&sort=desc" + (f"&before={before}" if before else ""))
+            if items is None:
+                failed = True
+                break
+            for p in items:
+                post = _reddit_to_post(p, sub, rules, max_days)
+                if post and post["post_url"] not in seen:
+                    seen.add(post["post_url"])
+                    out.append(post)
+            if len(items) < 100:
+                break
+            oldest = min(float(p.get("created_utc") or 0) for p in items)
+            if not oldest or (time.time() - oldest) / 86400 > max_days:
+                break
+            before = str(int(oldest))
+            time.sleep(0.4)
+        print(f"[reddit] r/{sub}: {len(out) - n0} candidate posts" + (" (arctic-shift unavailable)" if failed else ""))
         time.sleep(0.4)
     return out
+
+
+def collect_onlyhiring(rules: dict) -> list[dict]:
+    """onlyhiring (a free public feed of AI-checked Reddit [Hiring] posts, incl. subs we don't poll): it gives the post ids;
+    the full text and author come from arctic-shift, so every post goes through the same Reddit vetting."""
+    d = http_get("https://onlyhiring.hassanaziz0012.workers.dev/api/jobs", timeout=40, quiet=True)
+    rows = d.get("jobs", []) if isinstance(d, dict) else []
+    keep = []
+    for r in rows:
+        if str(r.get("expired")).lower() == "true" or not r.get("redditUrl"):
+            continue
+        if r.get("role") not in (None, "", "web_development", "software_engineering", "software_development", "full_stack", "frontend", "backend") \
+                and not re.search(r"react|node|next|typescript|javascript|full[\s-]?stack|front[\s-]?end|back[\s-]?end", str(r.get("title", "")), re.I):
+            continue
+        if (days_ago(str(r.get("postedAt", ""))[:10]) or 0) > POST_MAX_DAYS:
+            continue
+        blob = " ".join(str(r.get(k, "")) for k in ("title", "summary", "skills")).lower()
+        if not re.search(r"react|node|next\.?js|typescript|javascript|mern|full[\s-]?stack|front[\s-]?end", blob):
+            continue
+        m = re.search(r"/comments/([a-z0-9]+)", r["redditUrl"])
+        if m:
+            keep.append(m.group(1))
+    out = []
+    for i in range(0, len(keep), 50):
+        items = _arctic(f"{_ARCTIC}/ids?ids={','.join(keep[i:i + 50])}") or []
+        for p in items:
+            post = _reddit_to_post(p, p.get("subreddit", ""), rules, POST_MAX_DAYS)
+            if post:
+                post["source"] = f"Reddit r/{p.get('subreddit', '')}"
+                out.append(post)
+        time.sleep(0.5)
+    print(f"[onlyhiring] {len(rows)} listed → {len(keep)} JS-stack ids → {len(out)} candidate posts")
+    return out
+
+
+_REDDIT_FEED: dict[str, bool] = {}
+
+
+def reddit_author_is_feed(author: str) -> bool:
+    """Rule 8b for Reddit: an account whose recent posts are mostly job ads is a job feed / reposter, not a hirer."""
+    if author in _REDDIT_FEED:
+        return _REDDIT_FEED[author]
+    items = _arctic(f"{_ARCTIC}/search?author={urllib.parse.quote(author)}&limit=25&sort=desc") or []
+    ads = sum(1 for p in items if re.search(r"\bhiring\b|\[hiring\]|job opening|we(?:'re| are) looking for|vacanc", (p.get("title") or "").lower()))
+    feed = len(items) >= 5 and ads / len(items) >= 0.6 and len({(p.get("title") or "")[:30] for p in items}) >= 4
+    _REDDIT_FEED[author] = feed
+    return feed
 
 
 # ── LinkedIn Jobs (public guest endpoint, no login) ─────────────────────────────
@@ -2185,20 +2364,25 @@ def collect_linkedin_jobs(rules: dict) -> list[dict]:
     keeps the role if the company's own ATS posting (or an apply e-mail in the JD) is found."""
     out: list[dict] = []
     seen_ids: set[str] = set()
-    combos = [(k, loc) for k in _LI_KEYWORDS for loc in ("India", "Bengaluru", "Hyderabad", "Pune", "Remote India")] + \
-             [(k, "Worldwide") for k in _LI_KEYWORDS[:8]]
-    deadline = time.time() + int(os.environ.get("LINKEDIN_BUDGET_SECS", "200"))
+    light = SCAN_MODE == "light"
+    if light:                                             # every 30 min: only roles posted in the last 24 h, all of India
+        combos = [(k, "India", "r86400", (0, 25)) for k in _LI_KEYWORDS[:10]]
+    else:                                                 # full scan: all of India (every city) + India-remote + worldwide remote
+        combos = [(k, "India", "r1209600", (0, 25, 50, 75, 100, 125, 150, 175)) for k in _LI_KEYWORDS] + \
+                 [(k, "India", "r1209600&f_WT=2", (0, 25, 50)) for k in _LI_KEYWORDS[:12]] + \
+                 [(k, "Worldwide", "r1209600&f_WT=2", (0, 25)) for k in _LI_KEYWORDS[:8]]
+    deadline = time.time() + int(os.environ.get("LINKEDIN_BUDGET_SECS", "110" if light else "480"))
 
     def fetch(kv):
-        k, loc = kv
+        k, loc, tpr, starts = kv
         res = []
         if time.time() > deadline:
             return res
-        for start in (0, 25, 50, 75):
+        for start in starts:
             h = ""
             for attempt in range(3):                              # LinkedIn answers 429 when hit too fast → back off
                 h = http_get_text("https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?"
-                                  f"keywords={urllib.parse.quote(k)}&location={urllib.parse.quote(loc)}&f_TPR=r1209600&f_E=2%2C3&start={start}",
+                                  f"keywords={urllib.parse.quote(k)}&location={urllib.parse.quote(loc)}&f_TPR={tpr}&f_E=2%2C3&start={start}",
                                   timeout=25, quiet=True)
                 if h:
                     break
@@ -2240,20 +2424,31 @@ def collect_linkedin_jobs(rules: dict) -> list[dict]:
         time.sleep(0.5)
         m = re.search(r'show-more-less-html__markup[^>]*>(.*?)</div>', h or "", re.S)
         jd = _html_to_text(m.group(1)) if m else ""
+        if not date:                                        # "2 days ago" on the posting itself
+            ago = re.search(r'posted-time-ago__text[^>]*>\s*(\d+)\s+(minute|hour|day|week|month)s?\s+ago', h or "")
+            if ago:
+                n, unit = int(ago.group(1)), ago.group(2)
+                days = {"minute": 0, "hour": 0, "day": n, "week": 7 * n, "month": 30 * n}[unit]
+                date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+                c = (jid, title, comp, loc, date)
         poster = None                                       # "Direct message the job poster" = the real recruiter / hiring manager
         pm = re.search(r'message-the-recruiter.*?href="(https://[a-z.]*linkedin\.com/in/[^"?]+)[^"]*".*?<span class="sr-only">\s*([^<]+?)\s*(?:<|$)',
                        h or "", re.S)
         if pm:
             poster = {"url": pm.group(1).replace("in.linkedin.com", "www.linkedin.com"), "name": htmllib.unescape(pm.group(2)).strip()}
-        return c, jd, poster
+        offsite = "offsite-apply" in (h or "")              # "Apply on company website" (vs Easy Apply inside LinkedIn)
+        return c, jd, poster, offsite
     with ThreadPoolExecutor(3) as ex:
-        for (jid, title, comp, loc, date), jd, poster in ex.map(detail, cards):
+        for (jid, title, comp, loc, date), jd, poster, offsite in ex.map(detail, cards):
             if len(jd) < 200:
                 continue
             j = _job(comp, title, f"https://www.linkedin.com/jobs/view/{jid}", "linkedin_jobs", rules,
-                     location=loc, date=date, jd_text=jd, board="LinkedIn", reason="LinkedIn Jobs")
+                     location=loc, date=date, jd_text=jd, board="LinkedIn",
+                     reason="LinkedIn Jobs · apply on company site" if offsite else "LinkedIn Jobs · Easy Apply")
             j["li_poster"] = poster
+            j["li_offsite"] = offsite
             out.append(j)
+    out.sort(key=lambda j: not j.get("li_offsite"))         # company-site roles first: they are the ones we can link
     print(f"[linkedin-jobs] {len(cards)} cards → {len(out)} with full JD")
     return out
 
@@ -2264,9 +2459,17 @@ def collect_linkedin_jobs(rules: dict) -> list[dict]:
 _HIRING_RE = re.compile(r"\b(we(?:'re| are)\s+(?:hiring|looking|expanding)|is hiring|are hiring|(?<!\w)hiring\b(?!\s+(?:round|process|manager|season))|"
                         r"vacanc|join (?:us|our team|the team)|send (?:your )?(?:cv|resume|profile)|dm me|\bopenings?\b|\bopen roles?\b|\bopen positions?\b|"
                         r"recruiting|looking for (?:a|an|talented|experienced|passionate|skilled|strong|motivated)\b)", re.I)
-_FEED_HEADLINE = re.compile(r"job (?:alerts?|updates?|portal|board|feed|vacanc)|jobs? (?:and|&) (?:career|internship)|daily jobs?|"
+_FEED_HEADLINE = re.compile(r"hiring solutions|client coordinator|consulting|helping people find|dream jobs?|job (?:alerts?|updates?|portal|board|feed|vacanc)|jobs? (?:and|&) (?:career|internship)|daily jobs?|"
                             r"placement|staffing|consultanc|manpower|recruitment (?:agency|services|firm)|opportunit(?:y|ies) (?:hub|for)|"
                             r"career guidance|freelance(?:r| platform)|hiring updates|off[- ]campus|referral (?:group|community)", re.I)
+def _feed_or_agency(who: str, rules: dict) -> bool:
+    """Job-feed / staffing author? IT-services majors (TCS, Infosys, Accenture…) are allowed: they hire for themselves (rule 8)."""
+    w = (who or "").lower()
+    if not w or any(a in w for a in rules.get("staffing_filter", {}).get("it_services_allowed", [])):
+        return False
+    return bool(_FEED_HEADLINE.search(w) or is_staffing_company(w, rules))
+
+
 _SEEKER_TEXT = re.compile(r"refer me|can anyone refer|my resume|available for hire|for hire\b|open to work|#opentowork|available immediately|looking for (?:my next|a new|new) (?:role|opportunit|position|job)|"
                           r"(?:actively )?(?:seeking|looking for) (?:a )?(?:new )?(?:role|opportunit|position|job)s? (?:as|in|for|where)|"
                           r"i(?:'m| am) (?:currently )?(?:looking|available|seeking)", re.I)
@@ -2275,9 +2478,10 @@ _FEED_TEXT = re.compile(r"\bclient\s*:|\bw-?2\b|\b1099\b|#?job ?alert|like,? (?:
                         r"our client|client requirement|\bbench\b|\bc2c\b|corp[- ]to[- ]corp", re.I)
 _POSTER_TITLE = re.compile(r"founder|co-?founder|\bceo\b|\bcto\b|\bcpo\b|\bcoo\b|chief|owner|president|"
                            r"head of|\bvp\b|director|recruit|talent|\bhr\b|human resources|people (?:ops|operations|partner|team|and culture)|"
-                           r"hiring manager|engineering manager|tech lead|\bengineer\b|\bdeveloper\b|\bsde\b|\bswe\b", re.I)
+                           r"hiring manager|engineering manager|tech lead|\bengineer\b|\bdeveloper\b|\bsde\b|\bswe\b|"
+                           r"\bengineering\b|\blead(?:er|ing)?\b|\bhead\b|\bmanager\b|\bpartner\b|\bstaff\b|\barchitect\b", re.I)
 _POST_NEG = ["designer", "ui/ux", "ux", "sales", "marketing", "devops", "data scientist", "ml engineer", "qa", "tester",
-             "intern", "interns", "internship", "internships", "freelance", "freelancer", "contract", "contractor", "robotics",
+             "intern", "interns", "internship", "internships", "freelance", "freelancer", "robotics",
              "embedded", "firmware", "ai engineer", "machine learning", "data engineer", "cloud engineer", "forward deployed",
              "security engineer", "project manager", "product manager", "customer success", "solutions engineer", "support engineer",
              "video editor", "artist", "blender", "seo", "bde", "telecaller", "graphic", "content writer", "react native"]
@@ -2287,7 +2491,262 @@ _NOT_HIRING = re.compile(r"open[- ]sourced|applications in just|would you ignore
 _SENIOR_HEAD = re.compile(r"\b(senior|sr\.?|staff|principal|distinguished|architect|director|head of|vp|lead)\b", re.I)
 
 
+_DEV_ROLE = re.compile(r"\b(?:react(?:\.?js)?|node(?:\.?js)?|next\.?js|mern|mean|javascript|typescript|full[\s-]?stack|front[\s-]?end|back[\s-]?end|"
+                       r"software (?:engineer|developer)|web developer|sde[\s-]?\d?|founding engineer|ui developer|developers?|engineers?)\b", re.I)
+_BAD_ROLE = re.compile(r"\b(?:manager|head of|team lead(?:er)?|tech lead|\blead\b|cto|vp|director|graduates?|b\.?tech|freshers?|trainee|apprentice|"
+                       r"angular|laravel|php|wordpress|shopify|flutter|android|ios|\.net|golang|ruby|app developer|"
+                       r"qa\b|tester|analyst|executive|specialist)\b", re.I)
+_CONTACT_ROUTE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+|\bdm\b|direct message|message me|reach out|get in touch|contact (?:me|us)|"
+                            r"send (?:your |an? )?(?:cv|resume|profile|portfolio|application)|share (?:your )?(?:cv|resume|profile)|"
+                            r"drop (?:your )?(?:cv|resume)|whatsapp|ping me|(?:call|text)\s*[:\-]?\s*\+?\d[\d ]{8,}|\+?\d[\d -]{9,}\d|"
+                            r"apply (?:here|now|at|via|through|on)\b.{0,60}https?://|https?://\S*(?:apply|careers?|jobs?|forms?)\S*", re.I)
+POST_MAX_DAYS = int(os.environ.get("POST_MAX_DAYS", "30"))
+_ENTRY_TEXT = re.compile(r"\bfreshers?\b|\bfresh graduates?\b|\b0\s*(?:-|–|to)\s*(?:6\s*months?|1\s*(?:years?|yrs?)|2\s*(?:years?|yrs?))\b|"
+                         r"\b0\s*(?:-|–|to)\s*[12]\b|6\s*months?\s*(?:-|–|to)\s*1\s*(?:years?|yrs?)|"
+                         r"\b(?:0|zero)\s*(?:\+)?\s*(?:years?|yrs?)\b|\b(?:[1-9]|1[0-1])\s*months?\s*(?:of\s+)?(?:experience|exp)\b|"
+                         r"entry[- ]level|batch of 20\d\d|20\d\d (?:batch|graduates?|pass[- ]?outs?)|\bcampus (?:hire|drive)\b", re.I)
+
+
+def _exp_ranges(text: str):
+    try:
+        return [(a, b) for a, b in parse_experience(text)]
+    except Exception:
+        return []
+
+
+_MONTHLY = re.compile(r"(?:per\s*month|/\s*month|\bpm\b|monthly|a month|p\.m\.|per\s*mo\b)", re.I)
+_AMT = re.compile(r"(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?)\s*(k|lpa|lakhs?|l\b)?|\b([\d.]+)\s*(k|lpa|lakhs?)\b", re.I)
+
+
+def post_salary_lpa(text: str):
+    """Highest INR salary found in the post, in LPA. Monthly figures (₹15,000–20,000 per month, 50K, up to ₹35,000)
+    are annualised; figures with no period and under ₹10 lakh are treated as monthly."""
+    best = None
+    for line in re.split(r"\n", text):
+        if not re.search(r"salary|ctc|stipend|pay|package|compensation|₹|\brs\b|inr|\d\s*k\b|lpa|lakh", line, re.I):
+            continue
+        vals = []
+        for m in _AMT.finditer(line):
+            num = m.group(1) or m.group(3)
+            unit = (m.group(2) or m.group(4) or "").lower()
+            try:
+                v = float((num or "").replace(",", ""))
+            except ValueError:
+                continue
+            if unit in ("lpa", "l") or unit.startswith("lakh"):
+                vals.append(v)
+            elif unit == "k":
+                vals.append(v * 1000 * 12 / 1e5 if (_MONTHLY.search(line) or v < 200) else v * 1000 / 1e5)
+            elif v >= 1e6:
+                vals.append(v / 1e5)
+            elif v >= 1000:
+                vals.append(v * 12 / 1e5)            # ₹35,000 → monthly
+        # "15-20K" style range where the second number carries the K
+        for m in re.finditer(r"(\d{1,3})\s*(?:-|–|to)\s*(\d{1,3})\s*k\b", line, re.I):
+            vals.append(float(m.group(2)) * 1000 * 12 / 1e5)
+        if vals:
+            top = max(vals)
+            best = top if best is None else max(best, top)
+    return best
+
+
+_BLOCK_WORDS = re.compile(r"\b(?:rust|golang|go lang|c\+\+|c#|\.net|asp\.net|laravel|codeigniter|angular(?:js)?|django|flask|flutter|kotlin|swift|ruby|rails|"
+                          r"php|spring|hibernate|wordpress|shopify|salesforce|sap|scala|elixir|erlang|haskell|unity)\b", re.I)
+_SOFT = re.compile(r"good to have|nice to have|plus\b|familiar|advantage|bonus|preferred|optional|or\b.*\b(?:node|react|next)|\b(?:node|react|next)", re.I)
+_ONSITE = re.compile(r"face[- ]to[- ]face|walk[- ]in|local (?:candidates|applicants)|\bwfo\b|work from office|on-?site|in[- ]office|office[- ]based|"
+                     r"(?:must|should) (?:be )?(?:based|located|reside)|only .{0,25}\bbased\b|local (?:candidates|applicants)", re.I)
+_REMOTE_OK = re.compile(r"\bremote\b|work from home|\bwfh\b|hybrid|anywhere", re.I)
+_NOT_INDIA = re.compile(r"\b(?:egypt|saudi|riyadh|jeddah|uae|dubai|abu dhabi|qatar|kuwait|bahrain|oman|nigeria|philippines|pakistan|bangladesh|"
+                        r"sri lanka|poland|brazil|mexico|turkey|israel|germany|france|netherlands|singapore|malaysia|australia)\b|#egypt", re.I)
+# Contract roles are welcome (user, 2026-11-29) — only trials, stipends, part-time, unpaid, commission and internships are gigs.
+_GIG = re.compile(r"\btrial (?:period|task|basis|project)|\bpaid trial|stipend|part[- ]time|unpaid|\bfreelance|internship|\bintern\b|"
+                  r"project[- ]based|commission[- ]based|\bon commission\b|commission only", re.I)
+# The author is the one hiring ("we're hiring", "my team is hiring", "I'm looking for a React developer to join…",
+# "DM me for a referral"). Used to keep these apart from job SEEKERS, whose posts also say "I'm looking…" / "I am a developer".
+_HIRER_VOICE = re.compile(r"\bwe(?:'re| are)\s+(?:hiring|looking for|growing|expanding|building)|\bmy team (?:is|are) (?:hiring|growing|looking)|"
+                          r"\bour team (?:is|are) (?:hiring|growing|looking)|\bi(?:'m| am) hiring|\blooking to hire\b|"
+                          r"\b(?:i'm|i am|we're|we are) looking for (?:a|an|talented|experienced|skilled|strong|passionate|motivated|\d+)\b[^.\n]{0,50}"
+                          r"\b(?:developers?|engineers?|sdes?)\b[^.\n]{0,40}\b(?:to join|for (?:my|our)|at\b|in (?:my|our))|"
+                          r"\b(?:dm|message|ping) me for (?:a |the )?referral|\bhappy to refer\b|\bi can refer\b|\bwe have (?:an? )?openings?\b", re.I)
+_HARD_SEEKER = re.compile(r"open to work|#opentowork|refer me\b|can anyone refer|hire me\b|my resume\b|available for hire|"
+                          r"looking for (?:my next|a new|new) (?:role|opportunit|position|job)|laid off|seeking (?:a )?(?:new )?(?:job|role|opportunit)", re.I)
+_FRESHER_WELCOME = re.compile(r"[,;(]?\s*(?:\(?\s*)?(?:even |also )?freshers?(?: with [^.,;)\n]{0,40})?\s+(?:are |can |may )?(?:also |too )?"
+                              r"(?:welcome|apply|encouraged|considered)\w*\s*\)?", re.I)
+
+
+def _soften_fresher_welcome(text: str) -> str:
+    """'1-3 years, freshers with strong projects also welcome' is a genuine 1-3 yr role (CLAUDE.md rule 4): drop the welcome phrase
+    so the entry-level checks don't fire, but only when the post states a real 1-3 yr minimum."""
+    if not _FRESHER_WELCOME.search(text):
+        return text
+    mins = [lo for lo, _hi in _exp_ranges(text) if lo is not None]
+    return _FRESHER_WELCOME.sub(" ", text) if mins and 1 <= min(mins) <= 3 else text
+
+
+_ROLE_AFTER = re.compile(r"(?:hiring|looking for|seeking|role|position|opening|vacancy|title)\s*[:\-–|]?\s*(?:an?\s+|for\s+(?:an?\s+)?)?([^\n.,!?(|:;]{3,70})", re.I)
+
+
+def _role_text(low: str) -> str:
+    """The role being hired, not the company blurb: phrases after 'hiring / role: / position:' plus the first line."""
+    first = low.strip().split("\n", 1)[0][:160]
+    if first.count("|") >= 2:                          # HN / sheet / Reddit style "Company | Role | Location | …": the title line itself
+        return " | ".join(first.split("|")[:3])
+    roles = [m.group(1) for m in _ROLE_AFTER.finditer(low[:700])]
+    return " | ".join(roles) if roles else first
+_FIRST_PERSON_SEEKER = re.compile(r"\babout me\b|\bi had been\b|\bi was laid off\b|laid off|\bmy (?:experience|skills|resume|cv|portfolio|projects)\b|"
+                                  r"\bi(?:'m| am) (?:really |highly |currently |also )*(?:looking|urgently|proficient|seeking|available|a )|"
+                                  r"urgently looking for a job|\bany suggestions\b|exhausted|\bi have (?:built|worked|been)\b|\bhire me\b", re.I)
+_STRONG_HIRING = re.compile(r"\bwe(?:'re| are)\s+(?:hiring|looking|expanding|seeking|building)|\b(?:is|are)\s+hiring|#hiring|\bhiring\s*[:|!\-–]|now hiring|hiring alert|"
+                            r"\bopenings?\b|\bvacanc|join (?:us|our)|to join our|\bwe need\b|\bi(?:'m| am) hiring|\bhiring (?:a|an|for)\b|looking to hire|apply (?:now|here)|send (?:your |an? )?(?:cv|resume)", re.I)
+
+
+def _post_full_text_checks(text: str, low: str, p: dict, rules: dict):
+    """Reads the WHOLE post, not just the title. Returns a rejection reason or ''."""
+    first = low[:200]
+    hirer = bool(_HIRER_VOICE.search(low))
+    if _HARD_SEEKER.search(low) or (not hirer and (re.match(r"\s*(?:looking for|seeking|need|want)\b[^\n]{0,60}(?:role|job|position|opportunit)", first)
+                                                    or _FIRST_PERSON_SEEKER.search(low))):
+        return "job-seeker post (the author is looking for a job)"
+    structured = str(p.get("source", "")).startswith(("Hiring sheet", "HN"))
+    if not structured and not hirer and not _STRONG_HIRING.search(low):
+        return "no clear 'we are hiring' statement"
+    lpa = post_salary_lpa(text)
+    if lpa is not None and lpa < rules.get("compensation", {}).get("india_min_lpa", 15):
+        return f"salary stated in the post is ~{lpa:.1f} LPA — below your floor"
+    if _GIG.search(low):
+        return "trial / contract / part-time / intern wording"
+    if _NOT_INDIA.search(low) and not re.search(r"india|bangalore|bengaluru|hyderabad|pune|mumbai|delhi|noida|gurugram|chennai", low):
+        return "role is for another country"
+    core_w = re.compile(r"node|react|next|typescript|javascript|mern", re.I)
+    for line in re.split(r"\n|(?<=[.!?])\s+", text):
+        if _BLOCK_WORDS.search(line) and not _SOFT.search(line) and not core_w.search(line):
+            return f"requires another stack ({_BLOCK_WORDS.search(line).group(0).lower()})"
+    if re.search(r"\b(?:us|canada|europe|uk|latam|emea)\b[^\n]{0,30}\b(?:us|canada|europe|uk|latam|emea)\b", low[:260]) and not re.search(r"india|asia|apac", low[:400]):
+        return "regions listed do not include India"
+    return ""
+
+
+def _post_age_days(p: dict):
+    d = (p.get("posted_at") or "")[:10]
+    if d:
+        a = days_ago(d)
+        if a is not None:
+            return a
+    m = re.search(r"activity-(\d{16,19})|urn:li:activity:(\d{16,19})", str(p.get("post_url", "")))
+    if m:
+        ms = int(m.group(1) or m.group(2)) >> 22
+        return max(0, int((time.time() * 1000 - ms) / 86_400_000))
+    return None
+
+
+_TEMPLATE_POST = re.compile(r"apply today or share this post|share this post with your network|click (?:on )?the link below to apply$", re.I)
+
+
+_THIRD_PERSON_SHARE = re.compile(r"^\W*(?:[\w&.'\- ]{2,40}\s+)?(?:is|are)\s+(?:now\s+)?hiring\b|ready to take your career|"
+                                 r"(?:latest|top|daily)\s+(?:job|hiring)\s+(?:openings|updates|alerts)|apply (?:fast|asap) before", re.I)
+_ENGAGEMENT_BAIT = re.compile(r"comment\s*[\"'“]?\s*(?:interested|yes|me|cv|resume)|follow (?:me |us |the page |our page )?for (?:more|daily|regular)|"
+                              r"drop (?:your )?(?:email|mail id|e-mail)|like (?:and|&) share|repost (?:to|for) (?:help|reach)", re.I)
+
+
 def vet_post(p: dict, rules: dict) -> tuple[bool, str]:
+    soft = _soften_fresher_welcome(p.get("post_text") or "")
+    if soft != (p.get("post_text") or ""):
+        p = {**p, "post_text": soft}
+    low = unicodedata.normalize("NFKC", p.get("post_text") or "").replace("’", "'").lower()
+    if _ENGAGEMENT_BAIT.search(low):
+        return False, "engagement-bait post (comment / follow for more)"
+    src, role = str(p.get("source", "")), (p.get("poster_role") or "")
+    if src.startswith("Reddit"):
+        body = (p.get("post_text") or "").split("\n\n", 1)[1] if "\n\n" in (p.get("post_text") or "") else ""
+        if len(re.sub(r"\[[^\]]*\]\([^)]*\)|https?://\S+", "", body).strip()) < 80:
+            return False, "title-only / link-only post (no role details)"
+    if src in ("LinkedIn", "X/Twitter") and role != "Company page":
+        own = re.search(r"\b(?:we|we're|our|us|my team|i'm hiring|i am hiring|i'm looking|i am looking|dm me|message me|ping me|refer)\b", low[:700])
+        if _THIRD_PERSON_SHARE.search(low[:300]) and not re.search(r"\b(?:we|we're|our|my team)\b", low[:700]):
+            return False, "someone else's job shared in the third person (job-feed style)"
+        if not role and not own:
+            return False, "author unverifiable and the post isn't written by the hirer"
+        if (p.get("_followers") or 0) >= 15000 and not re.search(r"\b(?:we|we're|our|my team)\b", low[:500]):
+            return False, "large audience account sharing a job (job-feed style)"
+    ok, why = _vet_post_base(p, rules)
+    if not ok:
+        return ok, why
+    return _vet_post_strict(p, rules)
+
+
+def _vet_post_strict(p: dict, rules: dict) -> tuple[bool, str]:
+    """Final gate (user rule: ONLY real hiring posts by founders / recruiters / hiring managers — a named dev role
+    at 1-3 yrs, a way to contact them, and nobody reposting other people's jobs)."""
+    text = unicodedata.normalize("NFKC", p.get("post_text") or "").replace("’", "'")
+    low = text.lower()
+    head = low[:450]
+    src = str(p.get("source", ""))
+    role = p.get("poster_role") or ""
+    age = _post_age_days(p)
+    if age is not None and age > POST_MAX_DAYS:
+        return False, f"older than {POST_MAX_DAYS} days ({age}d) — the role is usually filled"
+    if _ENTRY_TEXT.search(low):
+        return False, "entry-level wording (fresher / 0-1 yr / months of experience)"
+    mx = _exp_ranges(text)
+    if mx and all(hi is not None and hi <= 1 for lo, hi in mx):
+        return False, "experience range tops out at 1 yr or less"
+    why = _post_full_text_checks(text, low, p, rules)
+    if why:
+        return False, why
+    _org_role = (p.get("_tr_org") or "") + " " + (p.get("poster_role") or "")
+    if re.search(r"teamware|\bstaffing\b|\bconsultancy\b|manpower|talent solutions|hr solutions|recruitment", _org_role, re.I) \
+            and not any(a in _org_role.lower() for a in rules.get("staffing_filter", {}).get("it_services_allowed", [])):
+        return False, "staffing / recruitment agency"
+    domains = [m.group(0).split("@")[1].split(".")[0] for m in _MAIL_ANY.finditer(low)]
+    for who in (p.get("_tr_org"), p.get("poster_name"), p.get("poster_role"), *domains):
+        if who and _feed_or_agency(who, rules):
+            return False, "staffing / job-feed account"
+    if _TEMPLATE_POST.search(low) or re.search(r"^\s*we're #hiring a new [^\n]{3,120}\.\s*apply", low):
+        return False, "auto-generated company-page job card"
+    if re.search(r"welcom(?:e|ing)\b.{0,40}\b(?:to the team|to \w+ as)|joined (?:us|our team) as|\bnew (?:joiner|hire)s?\b|work anniversary|birthday", head):
+        return False, "welcome / celebration post"
+    if not _DEV_ROLE.search(head):
+        return False, "no developer role named"
+    heading = re.split(r"\n\s*\n", text.strip(), 1)[0][:300].lower()
+    heading = re.sub(r"hiring manager(?: here)?|talent acquisition manager|hr manager|engineering manager here", " ", heading)
+    if re.search(r"\b(?:sde|swe|software (?:development )?engineer|engineer|developer)\s*[-–]?\s*(?:3|iii|4|iv|5)\b|\bl[4-6]\b|\bsde[\s-]?(?:3|iii)\b", heading):
+        return False, "senior-level (level III+)"
+    if _BAD_ROLE.search(heading):
+        return False, "role not a match (manager / lead / other stack)"
+    if re.search(r"part[- ]time|unpaid|volunteer|reverse engineering|deobfuscation|\bintern", head):
+        return False, "part-time / intern / not a dev job"
+    m = re.search(r"\b(manager|head of|team lead(?:er)?|angular|laravel|php|golang|graduates?|b\.?tech|freshers?)\b", heading)
+    if m:
+        return False, f"role not a match ({m.group(1)})"
+    core = _hits(rules.get("stack", {}).get("core", []), low)
+    structured = src.startswith(("Hiring sheet", "HN", "Reddit"))
+    generic = re.search(r"full[\s-]?stack|front[\s-]?end|software (?:engineer|developer)|web developer|founding engineer", head)
+    if not core and not (structured and generic):
+        return False, "no JS/TS/React/Node/Next stack in the post"
+    if re.search(r"angular|laravel|php|\.net|flutter|wordpress", head) and len(core) < 3:
+        return False, "other stack in the post"
+    if not structured and not _CONTACT_ROUTE.search(low):
+        return False, "no way to contact / apply (no email, DM or link)"
+    if role == "Company page" and not re.search(r"[\w.+-]+@[\w-]+\.[\w.]+|\bdm\b|send (?:your )?(?:cv|resume)|reach out", low):
+        return False, "company page post with no contact email / DM"
+    if src in ("LinkedIn", "X/Twitter") and role and role != "Company page":
+        dev_only = not re.search(r"founder|\bceo\b|\bcto\b|owner|director|\bhr\b|recruit|talent|people|hiring|head of|\bvp\b|manager|human resources", role.lower())
+        if dev_only and not re.search(r"\b(?:we|our|my team|i am hiring|i'm hiring|referral|refer)\b", low[:500]):
+            return False, "engineer reposting someone else's job"
+        if re.search(r"helping people find|dream job|sharing tech tips|resources|job (?:seekers?|search)|career (?:coach|mentor)|linkedin (?:growth|creator)", role.lower()):
+            return False, "job-feed / career-content author"
+    if src.startswith("HN") and (re.match(r"\s*i'?m [^,\n]{2,40},", low) or "seeking work" in low or "wants to be hired" in low):
+        return False, "job-seeker post"
+    if src.startswith(("HN", "Hiring sheet")):
+        if re.search(r"\b(?:us|usa|canada|europe|eu|eea|uk|latam|emea)\b", low[:220]) and not re.search(r"india|asia|apac|anywhere|global", low[:400]):
+            return False, "remote limited to US / Europe"
+        if not re.search(r"india|worldwide|anywhere|global|apac|asia|remote\s*\(?(?:global|any)", low[:500]) and \
+                (re.search(r",\s*[A-Z]{2}\b", text[:300]) or re.search(r"hybrid|on-?site|in[- ]office", head)):
+            return False, "on-site / hybrid outside India"
+    return True, "ok"
+
+
+def _vet_post_base(p: dict, rules: dict) -> tuple[bool, str]:
     """Same rules as jobs, applied to a hiring post: stack, seniority, experience, location, genuine hirer."""
     text = unicodedata.normalize("NFKC", p.get("post_text") or "").replace("’", "'")
     text = re.sub(r"^✉ Apply:[^\n]*\n", "", text)
@@ -2299,24 +2758,29 @@ def vet_post(p: dict, rules: dict) -> tuple[bool, str]:
         return False, "not a hiring post"
     if is_staffing_text(low, rules) or _FEED_TEXT.search(low):
         return False, "staffing / reshare / job-feed style post"
-    if _SEEKER_TEXT.search(low) or re.match(r"\s*(?:looking for|seeking)\b[^\n]{0,70}(?:opportunit|roles?\b|positions?\b)", low) or "open to relocate" in low:
+    hirer = bool(_HIRER_VOICE.search(low))
+    if _HARD_SEEKER.search(low) or "open to relocate" in low:
         return False, "job-seeker post, not a hiring post"
-    if re.search(r"\bi(?:'m| am) a (?:\w+ ){0,4}(?:developer|engineer|designer)\b", low[:300]):
+    if not hirer and (_SEEKER_TEXT.search(low) or re.match(r"\s*(?:looking for|seeking)\b[^\n]{0,70}(?:opportunit|roles?\b|positions?\b)", low)
+                      or re.search(r"\bi(?:'m| am) a (?:\w+ ){0,4}(?:developer|engineer|designer)\b", low[:300])):
         return False, "job-seeker post, not a hiring post"
     hdr = low[:300].split("\n")[0] if "\n" in low[:300] else low[:300]
-    if re.search(r"remote\s*\(?\s*(?:us|usa|u\.s\.|canada|eu|europe|uk|emea|north america)\b|\(us\b|us citizens?|\bus[- ]?only\b", hdr) \
+    if re.search(r"remote\s*\(?\s*(?:us|usa|u\.s\.|canada|eu|eea|europe|uk|emea|north america)\b|\(us\b|us citizens?|\bus[- ]?only\b", hdr) \
             and not re.search(r"india|worldwide|anywhere|global|apac", hdr):
         return False, "US/EU-only remote"
+    if re.search(r"\bonshore\b|\beast coast\b|\bwest coast\b|\b(?:est|pst|cst|et|pt) (?:hours|time ?zone)|us time ?zones?|green card|\bgc holders?\b", low) \
+            and not re.search(r"india|worldwide|anywhere|apac", low[:600]):
+        return False, "US-based role (onshore / US hours)"
     if _NOT_HIRING.search(low[:1200]):
         return False, "announcement / marketing / agency post, not a hiring post"
     if "[removed]" in low or "[deleted]" in low:
         return False, "post body removed"
-    if re.search(r"\bu\.?s\.?[- ]based\b|\bus[- ]only\b|\bper hour\b|/\s*(?:hour|hr)\b|\bai training\b|\bproject-based\b", low):
-        return False, "US-only / hourly gig post"
+    if re.search(r"\bu\.?s\.?[- ]based\b|\bus[- ]only\b|\bai training\b|\bproject-based\b", low):
+        return False, "US-only / AI-training gig post"      # hourly-paid contracts are fine when open to India / worldwide
     if not (_HIRING_RE.search(low[:400]) or structured):
         return False, "not clearly a hiring announcement"
     role = (p.get("poster_role") or "")
-    if _FEED_HEADLINE.search(role):
+    if _feed_or_agency(role, rules):
         return False, "poster looks like a job-feed / agency account"
     for excl in rules.get("excluded_companies", []):
         if _has(excl.lower(), low[:400]):
@@ -2325,15 +2789,18 @@ def vet_post(p: dict, rules: dict) -> tuple[bool, str]:
     blocked = list(S.get("blocked", []))
     if re.search(r"\bjava\b", low) and re.search(r"\bspring\b", low):
         blocked.append("spring")
-    b_occ, c_occ = _occurrences(blocked, low), _occurrences(S.get("core", []), low)
+    b_occ, c_occ = _occurrences(blocked, low), _occurrences([c for c in S.get("core", []) if c not in ("python", "java", "fastapi")], low)
     if b_occ and b_occ >= max(c_occ, 1):
         return False, "stack outside yours (" + ", ".join(_hits(blocked, low)[:2]) + ")"
     generic = re.search(r"\b(software|full[\s-]?stack|front[\s-]?end|back[\s-]?end|web|application|product) (?:engineer|developer)|"
                         r"\bsde\b|\bsoftware development\b|\bfounding engineer|\bfull[\s-]?stack\b", head)
     if not core and not generic:
         return False, "not a matching software-dev role"
+    role_txt = _role_text(low)
     for bad in _POST_NEG:
-        if bad != "recruiter" and _has(bad, head):
+        if bad != "recruiter" and _has(bad, role_txt):
+            if bad == "react native" and re.search(r"react native[^.\n;)]{0,25}(?:plus|nice|good to have|bonus|advantage)", low):
+                continue
             return False, f"different discipline ({bad})"
     for ph in rules.get("experience", {}).get("fresher_phrases", []):
         if ph.lower() in low[:1500] and not re.search(r"\b[1-3]\s*(?:-|to|\+)\s*[3-6]?\s*(?:years|yrs)", low):
@@ -2462,7 +2929,7 @@ def _search_post_urls(query: str) -> list[str]:
     try:
         if SERPER_API_KEY:
             req = urllib.request.Request("https://google.serper.dev/search", method="POST",
-                                         data=json.dumps({"q": f"site:linkedin.com/posts {query}", "num": 20, "tbs": "qdr:m"}).encode(),
+                                         data=json.dumps({"q": f"site:linkedin.com/posts {query}", "tbs": "qdr:w"}).encode(),
                                          headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=30) as r:
                 out = [x.get("link", "") for x in json.loads(r.read().decode()).get("organic", [])]
@@ -2473,15 +2940,26 @@ def _search_post_urls(query: str) -> list[str]:
                                          headers={"Authorization": f"Bearer {TAVILY_API_KEY}", "Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=40) as r:
                 out = [x.get("url", "") for x in json.loads(r.read().decode()).get("results", [])]
-        else:                                           # keyless best effort — usually bot-blocked, harmless when it is
-            h = http_get_text("https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(f"site:linkedin.com/posts {query}"), 25, quiet=True)
-            out = [urllib.parse.unquote(m) for m in re.findall(r"uddg=([^&\"]+)", h or "")]
+        else:                                           # keyless: Brave (past-month filter), then Bing, then DuckDuckGo
+            q = urllib.parse.quote(f"site:linkedin.com/posts {query}")
+            for url in (f"https://search.brave.com/search?q={q}&tf=pm&source=web",
+                        f"https://www.bing.com/search?q={q}&count=50&filters=ex1%3a%22ez5%22",
+                        f"https://html.duckduckgo.com/html/?q={q}&df=m"):
+                h = http_get_text(url, 25, quiet=True) or ""
+                found = [urllib.parse.unquote(m) for m in re.findall(r"uddg=([^&\"]+)", h)] + \
+                        re.findall(r"https://(?:[a-z]{2,3}\.)?linkedin\.com/(?:posts|feed/update)/[^\"&<>\s\\]+", h)
+                found = [u for u in found if "linkedin.com/posts/" in u or "linkedin.com/feed/update/" in u]
+                if found:
+                    out = found
+                    break
+                time.sleep(1)
     except Exception as exc:
         print(f"  [search ✗] {str(exc)[:80]}")
     return [u.split("?")[0] for u in out if "linkedin.com/posts/" in u or "linkedin.com/feed/update/" in u]
 
 
 _PROFILE_HEAD: dict[str, str] = {}
+_PROFILE_FAILS = [0]
 
 
 def _li_headline(profile_url: str) -> str | None:
@@ -2490,8 +2968,11 @@ def _li_headline(profile_url: str) -> str | None:
         return None
     if profile_url in _PROFILE_HEAD:
         return _PROFILE_HEAD[profile_url]
+    if _PROFILE_FAILS[0] >= 6:                     # LinkedIn answers 999 (login wall) to this IP: stop wasting a request per post
+        return None
     time.sleep(1.0)
     h = http_get_text(profile_url, 20, quiet=True)
+    _PROFILE_FAILS[0] = 0 if h else _PROFILE_FAILS[0] + 1
     m = re.search(r'<meta property="og:title" content="([^"]+)"', h or "")
     head = None
     if m:
@@ -2521,15 +3002,24 @@ def _li_public_post(url: str, rules: dict) -> dict | None:
                 return None
             purl = (a.get("url") or "").split("?")[0]
             head = _li_headline(purl)
+            stats = a.get("interactionStatistic") or []
+            stats = stats if isinstance(stats, list) else [stats]
+            followers = max([int(x.get("userInteractionCount") or 0) for x in stats if isinstance(x, dict)] or [0])
             return {"source": "LinkedIn", "poster_name": unicodedata.normalize("NFKC", a.get("name", "")), "poster_role": head or "",
                     "poster_url": purl or url, "post_url": url, "post_text": body[:1800], "skills_found": _extract_skills(body, rules),
-                    "location": "", "posted_at": date, "_headline": head}
+                    "location": "", "posted_at": date, "_headline": head, "_followers": followers}
     return None
 
 
 def collect_linkedin_search(rules: dict) -> list[dict]:
     """Free route to LinkedIn hiring posts: Serper / Tavily (free tiers) find URLs, the public page gives the full text."""
     if not (SERPER_API_KEY or TAVILY_API_KEY) and os.environ.get("DDG_FALLBACK", "1") != "1":
+        return []
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if _kv_get("li_search_day") == today:             # the phrases only change daily: repeating them re-finds the same posts
+        print("[linkedin-search] already searched today, skipped")
+        return []
+    if not serper_scan_ok("linkedin-search"):
         return []
     day = datetime.now().toordinal()
     n = int(os.environ.get("LI_SEARCH_QUERIES", "6"))
@@ -2543,14 +3033,172 @@ def collect_linkedin_search(rules: dict) -> list[dict]:
             if u not in known and u not in urls:
                 urls.append(u)
         time.sleep(0.5)
+    _kv_set("li_search_day", today)
     print(f"[linkedin-search] {len(phrases)} searches → {len(urls)} new post URLs "
           f"({'Serper' if SERPER_API_KEY else 'Tavily' if TAVILY_API_KEY else 'keyless'})")
     out = []
+    urls = [u for u in urls if (_post_age_days({"post_url": u}) or 0) <= POST_MAX_DAYS]
     for u in urls[: int(os.environ.get("LI_SEARCH_FETCH", "40"))]:
         p = _li_public_post(u, rules)
         if p:
             out.append(p)
     print(f"  → {len(out)} readable posts")
+    return out
+
+
+# ── LinkedIn hiring posts via Google News RSS (free, keyless, no login) ─────────────────────────────
+# news.google.com indexes public LinkedIn posts; `site:linkedin.com/posts … when:1d` returns up to 100 of them per query with the
+# real publish date. Each item link is a Google id → one GET + one batched POST turns it into the linkedin.com/posts URL, and
+# the public post page then gives the full text and author (same reader as the Serper route).
+GN_TERMS = [
+    'hiring react', 'hiring ("next.js" OR nextjs)', 'hiring ("node.js" OR nodejs)', 'hiring typescript', 'hiring "javascript developer"',
+    'hiring MERN', 'hiring "full stack developer"', 'hiring "frontend developer"', 'hiring "frontend engineer"', 'hiring "software engineer" react',
+    '"we are hiring" "react"', '"we\'re hiring" developer node', '"looking for" "react developer"', '"immediate joiner" react',
+    '"founding engineer" hiring', 'hiring "backend developer" node', '"my team is hiring" engineer', 'referral hiring react developer',
+    'hiring "SDE" react OR node', 'hiring "react js" bangalore OR hyderabad OR pune OR chennai', 'hiring "full stack" remote india',
+    'hiring "full stack engineer"', '"send your resume" react', '"DM me" hiring developer react',
+]
+_GN_EDITIONS = (("en-IN", "IN", "IN:en"), ("en-US", "US", "US:en"))
+_GN_429 = [False]
+
+
+def _gn_rss(query: str, edition=("en-IN", "IN", "IN:en")) -> list[dict]:
+    hl, gl, ceid = edition
+    u = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&hl={hl}&gl={gl}&ceid={ceid}"
+    x = http_get_text(u, 30, quiet=True)
+    out = []
+    for it in re.findall(r"<item>(.*?)</item>", x or "", re.S):
+        t, g, d = (re.search(r"<title>(.*?)</title>", it, re.S), re.search(r"<guid[^>]*>(.*?)</guid>", it), re.search(r"<pubDate>(.*?)</pubDate>", it))
+        if not (t and g):
+            continue
+        try:
+            date = email.utils.parsedate_to_datetime(d.group(1)).strftime("%Y-%m-%d") if d else ""
+        except (TypeError, ValueError):
+            date = ""
+        out.append({"title": htmllib.unescape(t.group(1)).replace(" - LinkedIn", "").strip(), "gid": g.group(1).strip(), "date": date})
+    return out
+
+
+def _gn_title_ok(title: str, rules: dict) -> bool:
+    """Cheap pre-filter on the ~250-char post start, so only likely matches are decoded and read."""
+    t = unicodedata.normalize("NFKC", title).lower()
+    if not _DEV_ROLE.search(t) or _HARD_SEEKER.search(t):
+        return False
+    if not (_HIRING_RE.search(t) or re.search(r"\bhiring\b|#hiring|opening|join", t)):
+        return False
+    if _NOT_INDIA.search(t) and not re.search(r"india|remote|bangalore|bengaluru|hyderabad|pune|mumbai|delhi|noida|gurgaon|gurugram|chennai", t):
+        return False
+    core = re.search(r"react|node|next\.?js|typescript|javascript|mern|full[\s-]?stack|front[\s-]?end|back[\s-]?end|software|web|sde|founding", t)
+    if not core or (_BLOCK_WORDS.search(t) and not re.search(r"react|node|next\.?js|typescript|javascript|mern", t)):
+        return False
+    mins = [lo for lo, _hi in _exp_ranges(title) if lo is not None]
+    if mins and min(mins) > rules.get("experience", {}).get("max_min_years", 3):
+        return False
+    if re.search(r"\b(?:senior|sr\.?|lead|principal|staff|architect|director|head of|vp)\b", t) and not re.search(r"junior|\b[1-3]\s*(?:-|–|to|\+)", t):
+        return False
+    return True
+
+
+def _gn_decode(gids: list[str]) -> dict[str, str]:
+    """Google News item id → original URL (the page carries a signature + timestamp that the batchexecute RPC needs)."""
+    out: dict[str, str] = {}
+    gap = float(os.environ.get("GN_DECODE_GAP", "1.6"))
+    pending: list[tuple[str, list]] = []
+
+    def flush():
+        if not pending:
+            return
+        body = "f.req=" + urllib.parse.quote(json.dumps([[req for _g, req in pending]]))
+        req = urllib.request.Request("https://news.google.com/_/DotsSplashUi/data/batchexecute", data=body.encode(), method="POST",
+                                     headers={"User-Agent": BROWSER_UA, "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                txt = r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                _GN_429[0] = True
+            txt = ""
+        except Exception:
+            txt = ""
+        urls = [u.encode().decode("unicode_escape") for u in re.findall(r'\[\\"garturlres\\",\\"(.*?)\\"', txt)]
+        if len(urls) == len(pending):
+            for (g, _req), u in zip(pending, urls):
+                out[g] = u
+        pending.clear()
+
+    for g in gids:
+        if _GN_429[0]:
+            break
+        try:
+            req = urllib.request.Request(f"https://news.google.com/rss/articles/{g}", headers={"User-Agent": BROWSER_UA})
+            with urllib.request.urlopen(req, timeout=25) as r:
+                h = r.read(3_000_000).decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                _GN_429[0] = True
+                print("  [google-news] rate-limited (429) — the rest waits for the next run")
+            continue
+        except Exception:
+            continue
+        sg, ts = re.search(r'data-n-a-sg="([^"]+)"', h), re.search(r'data-n-a-ts="([^"]+)"', h)
+        if sg and ts:
+            inner = json.dumps(["garturlreq", [["X", "X", ["X", "X"], None, None, 1, 1, "US:en", None, 1, None, None, None, None, None, 0, 1],
+                                               "X", "X", 1, [1, 1, 1], 1, 1, None, 0, 0, None, 0], g, int(ts.group(1)), sg.group(1)])
+            pending.append((g, ["Fbv4je", inner, None, "generic"]))
+        if len(pending) >= 10:
+            flush()
+        time.sleep(gap)
+    flush()
+    return out
+
+
+def collect_linkedin_gnews(rules: dict) -> list[dict]:
+    """LinkedIn hiring posts found through Google News RSS. Light scans: a rotating slice of the terms, last 24 h.
+    Full scans: every term, both editions, last 3 days. Items already looked at are never fetched again (gn_seen)."""
+    full = SCAN_MODE == "full"
+    n = len(GN_TERMS) if full else int(os.environ.get("GN_TERMS_LIGHT", "8"))
+    turn = int(_kv_get("gn_turn") or 0)
+    terms = GN_TERMS if full else [GN_TERMS[(turn * n + i) % len(GN_TERMS)] for i in range(n)]
+    _kv_set("gn_turn", str(turn + 1))
+    window = os.environ.get("GN_WINDOW", "3d" if full else "1d")
+    editions = _GN_EDITIONS if full else (_GN_EDITIONS[turn % 2],)
+    conn = get_db()
+    seen_g = {r[0] for r in conn.execute("SELECT gid FROM gn_seen")}
+    known = {r[0] for r in conn.execute("SELECT post_url FROM posts")}
+    conn.close()
+    items: dict[str, dict] = {}
+    raw = 0
+    for ed in editions:
+        for q in terms:
+            got = _gn_rss(f"site:linkedin.com/posts {q} when:{window}", ed)
+            raw += len(got)
+            for it in got:
+                if it["gid"] not in seen_g:
+                    items.setdefault(it["gid"], it)
+            time.sleep(1.0)
+    fresh = [it for it in items.values() if (days_ago(it["date"]) or 0) <= POST_MAX_DAYS]
+    good = [it for it in fresh if _gn_title_ok(it["title"], rules)]
+    cap = int(os.environ.get("GN_DECODE_MAX", "60" if full else "40"))   # Google answers 429 after ~65 decodes in a row
+    todo = sorted(good, key=lambda it: it["date"], reverse=True)[:cap]
+    urls = _gn_decode([it["gid"] for it in todo]) if todo else {}
+    stamp = now_utc()
+    conn = get_db()
+    done = {it["gid"] for it in items.values() if it not in good} | set(urls)      # title-rejected items are settled too
+    conn.executemany("INSERT OR IGNORE INTO gn_seen (gid, url, at) VALUES (?,?,?)", [(g, urls.get(g, ""), stamp) for g in done])
+    conn.commit()
+    conn.close()
+    out = []
+    for it in todo:
+        u = (urls.get(it["gid"]) or "").split("?")[0]
+        if not re.search(r"linkedin\.com/(?:posts|feed/update)/", u) or u in known:
+            continue
+        p = _li_public_post(u, rules)
+        if p:
+            p["posted_at"] = p.get("posted_at") or it["date"]
+            out.append(p)
+    print(f"[google-news] {len(terms)} terms × {len(editions)} edition(s), when:{window} → {raw} items, {len(items)} new, "
+          f"{len(good)} pass the title check → {len(urls)} decoded → {len(out)} readable LinkedIn posts"
+          + (" (stopped early: rate-limited)" if _GN_429[0] else ""))
     return out
 
 
@@ -2566,6 +3214,9 @@ def _li_register_company(slug: str, name: str = "") -> None:
         conn.close()
 
 
+_LI_SIZE: dict = {}
+
+
 def _li_company_page_posts(slug: str) -> tuple[list[dict] | None, int]:
     u = f"https://www.linkedin.com/company/{slug}/posts/"
     try:
@@ -2577,6 +3228,10 @@ def _li_company_page_posts(slug: str) -> tuple[list[dict] | None, int]:
     except Exception:
         return None, 0
     out = []
+    sm = re.search(r'numberOfEmployees"\s*:\s*\{[^}]*?"value"\s*:\s*(\d+)', body)
+    rng = re.search(r'([\d,]+(?:-[\d,]+)?\+?) employees', body)
+    if sm or rng:
+        _LI_SIZE[slug] = {"count": int(sm.group(1)) if sm else 0, "range": ([x for x in re.findall(r'([\d,]+-[\d,]+\+?|[\d,]+\+) employees', body)] or [""])[0]}
     for m in re.finditer(r'<script type="application/ld\+json">(.*?)</script>', body, re.S):
         try:
             d = json.loads(m.group(1))
@@ -2595,7 +3250,7 @@ def _li_company_page_posts(slug: str) -> tuple[list[dict] | None, int]:
 def collect_linkedin_companies(rules: dict) -> list[dict]:
     """Hiring posts that companies publish on their own LinkedIn page. The company list = every company seen hiring
     JavaScript people on LinkedIn Jobs; each full scan checks the least-recently-checked ones."""
-    per_run = int(os.environ.get("LI_COMPANIES_PER_RUN", "120"))
+    per_run = int(os.environ.get("LI_COMPANIES_PER_RUN", "300"))
     conn = get_db()
     rows = conn.execute("SELECT slug, name FROM li_companies WHERE failures < 4 ORDER BY last_checked ASC LIMIT ?", (per_run,)).fetchall()
     known = {r[0] for r in conn.execute("SELECT post_url FROM posts")}
@@ -2803,13 +3458,72 @@ def register_board(conn: sqlite3.Connection, url: str, source: str = "") -> None
         pass
 
 
-def _board_failed(kind: str, token: str, failed: bool) -> None:
+_BOARD_SEEN: dict[str, str] = {}          # url → first time we saw it on its board ('' = it was there on the board's first poll)
+_BOARD_KNOWN: set[str] = set()            # boards polled at least once since first-seen tracking began
+_BOARD_SEEN_NEW: list[tuple[str, str, str]] = []
+_BOARD_SEEN_LOADED = [False]
+_FIRST_SEEN: dict[str, str] = {}          # norm url → YYYY-MM-DD, used by verify_candidate when the job system gives no date
+
+
+def _load_board_seen() -> None:
+    if _BOARD_SEEN_LOADED[0]:
+        return
     conn = get_db()
     try:
-        if failed:
-            conn.execute("UPDATE ats_boards SET failures=failures+1 WHERE kind=? AND token=?", (kind, token))
-        else:
-            conn.execute("UPDATE ats_boards SET failures=0 WHERE kind=? AND token=?", (kind, token))
+        for r in conn.execute("SELECT url, board, first_seen FROM board_urls"):
+            if r["url"].startswith("board:"):
+                _BOARD_KNOWN.add(r["board"])
+            else:
+                _BOARD_SEEN[r["url"]] = r["first_seen"] or ""
+    finally:
+        conn.close()
+    _BOARD_SEEN_LOADED[0] = True
+
+
+def _first_seen(board: str, url: str) -> str:
+    """Date a job first appeared on a board we were already watching — for job systems that publish no date.
+    On a board's first poll every job is 'already there' (unknown age) and gets no date."""
+    nu = norm_url(url)
+    with _BOARD_RESULTS_LOCK:
+        if nu not in _BOARD_SEEN:
+            first = now_utc() if board in _BOARD_KNOWN else ""
+            _BOARD_SEEN[nu] = first
+            _BOARD_SEEN_NEW.append((nu, board, first))
+        d = (_BOARD_SEEN[nu] or "")[:10]
+    if d:
+        _FIRST_SEEN[nu] = d
+    return d
+
+
+def _board_watched(board: str) -> None:
+    with _BOARD_RESULTS_LOCK:
+        if board not in _BOARD_KNOWN:
+            _BOARD_KNOWN.add(board)
+            _BOARD_SEEN_NEW.append(("board:" + board, board, now_utc()))
+
+
+_BOARD_RESULTS: list[tuple[str, str, bool]] = []
+_BOARD_RESULTS_LOCK = threading.Lock()
+
+
+def _board_failed(kind: str, token: str, failed: bool) -> None:
+    """Remembered in memory and written in one transaction by _flush_board_results (dozens of threads poll boards;
+    one commit each locked the database)."""
+    with _BOARD_RESULTS_LOCK:
+        _BOARD_RESULTS.append((kind, token, failed))
+
+
+def _flush_board_results() -> None:
+    with _BOARD_RESULTS_LOCK:
+        rows, _BOARD_RESULTS[:] = list(_BOARD_RESULTS), []
+        seen, _BOARD_SEEN_NEW[:] = list(_BOARD_SEEN_NEW), []
+    if not rows and not seen:
+        return
+    conn = get_db()
+    try:
+        conn.executemany("INSERT OR IGNORE INTO board_urls (url, board, first_seen) VALUES (?,?,?)", seen)
+        conn.executemany("UPDATE ats_boards SET failures=failures+1 WHERE kind=? AND token=?", [(k, t) for k, t, f in rows if f])
+        conn.executemany("UPDATE ats_boards SET failures=0 WHERE kind=? AND token=?", [(k, t) for k, t, f in rows if not f])
         conn.commit()
     finally:
         conn.close()
@@ -2825,6 +3539,19 @@ def _prefilter(title: str, company: str, url: str, loc: str, rules: dict) -> boo
 
 
 def _fetch_board(board: tuple[str, str], rules: dict) -> list[dict]:
+    """One board's matching roles; a broken board never takes the whole rotation down."""
+    try:
+        out = _fetch_board_inner(board, rules)
+        if board[0] in ("zoho",) or board[0] in _XS_KINDS:
+            _board_watched(f"{board[0]}:{board[1]}")
+        return out
+    except Exception as exc:
+        print(f"  [board ✗] {board[0]}:{board[1][:40]}: {exc}")
+        _board_failed(board[0], board[1], True)
+        return []
+
+
+def _fetch_board_inner(board: tuple[str, str], rules: dict) -> list[dict]:
     kind, token = board
     out: list[dict] = []
     max_days = rules.get("freshness", {}).get("max_age_days", 40)
@@ -2850,6 +3577,8 @@ def _fetch_board(board: tuple[str, str], rules: dict) -> list[dict]:
             title, url = j.get("text", ""), j.get("hostedUrl", "")
             cats = j.get("categories") or {}
             loc = cats.get("location", "") or " / ".join(cats.get("allLocations", []) or [])
+            if _vague_remote(loc) and j.get("country"):         # Lever: "Remote" + country "PL" = remote in Poland only
+                loc = f"Remote ({j['country']})"
             if not url or not _prefilter(title, company, url, loc, rules):
                 continue
             lists = " ".join(f"{x.get('text','')} {_html_to_text(x.get('content',''))}" for x in j.get("lists", []))
@@ -2864,6 +3593,11 @@ def _fetch_board(board: tuple[str, str], rules: dict) -> list[dict]:
         for j in jobs or []:
             if not j["url"] or not _prefilter(j["title"], company, j["url"], j["location"], rules) or not _fresh_enough(j["date"], rules):
                 continue
+            if not j["date"]:              # many Zoho boards publish no date at all → date = first seen on a board we already watch
+                j["date"] = _first_seen(f"{kind}:{token}", j["url"])
+                if not j["date"]:
+                    continue               # was already listed when we started watching: age unknown, skip
+            _POSTED_CACHE[j["url"]] = j["date"]          # the job system's own publish date (Keka publishedOn / Zoho Date_Opened)
             out.append(_job(company.split(".")[0], j["title"], j["url"], f"ats:{kind}", rules, location=j["location"], date=j["date"],
                             jd_text=(j["jd"] + (f"\nExperience: {j['exp']}" if j["exp"] else "")), reason=f"{kind.title()} · {token}"))
     elif kind == "ashby":
@@ -2877,6 +3611,8 @@ def _fetch_board(board: tuple[str, str], rules: dict) -> list[dict]:
             loc = j.get("location", "") or ""
             if j.get("isRemote") and "remote" not in loc.lower():
                 loc = (loc + " / Remote").strip(" /")
+            if _vague_remote(loc) and _ashby_countries(j):      # Ashby: "Remote" + address/secondary countries = remote there
+                loc = f"Remote ({', '.join(_ashby_countries(j))[:120]})"
             if not url or not _prefilter(title, company, url, loc, rules):
                 continue
             comp = (j.get("compensation") or {}).get("compensationTierSummary", "") or ""
@@ -2884,30 +3620,266 @@ def _fetch_board(board: tuple[str, str], rules: dict) -> list[dict]:
                             date=(j.get("publishedAt") or "")[:10], salary=comp,
                             jd_text=j.get("descriptionPlain") or _html_to_text(j.get("descriptionHtml", "")),
                             reason=f"Ashby · {token}"))
+    elif xs and kind in _XS_KINDS:
+        try:
+            opts = {"title_ok": title_relevant} if kind in ("rippling", "bamboohr") else {}
+            rows = xs.FETCHERS[kind](token, **opts)
+        except Exception as exc:
+            print(f"  [{kind} ✗] {token}: {exc}")
+            rows = []
+        _board_failed(kind, token, not rows)            # no rows (dead board, or no India/remote opening): rests until the monthly retry
+        out = _xs_jobs(kind, token, rows, rules)
     return out
+
+
+_XS_KINDS = (tuple(xs.FAST_KINDS) + ("bamboohr",) + tuple(xs.ENTERPRISE_KINDS)) if xs else ()
+_WD_API = re.compile(r"https?://([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?([^/]+)(/job/[^?#]+)", re.I)
+_GH_URL = re.compile(r"https?://(?:job-boards|boards)(\.eu)?\.greenhouse\.io/([^/]+)/jobs/(\d+)")
+
+
+def _jd_hints(url: str) -> dict:
+    """API endpoints that return the full JD for a Workday / Greenhouse posting link (their pages need a browser)."""
+    if (m := _WD_API.match(url or "")):
+        return {"jd_wd": f"https://{m.group(1)}.{m.group(2)}.myworkdayjobs.com/wday/cxs/{m.group(1)}/{m.group(3)}{m.group(4)}"}
+    if (m := _GH_URL.match(url or "")):
+        return {"jd_api": f"https://boards-api{m.group(1) or ''}.greenhouse.io/v1/boards/{m.group(2)}/jobs/{m.group(3)}"}
+    return {}
+
+
+def _xs_jobs(kind: str, token: str, rows: list[dict], rules: dict, source: str = "") -> list[dict]:
+    """Rows from extra_sources → candidate jobs: title / location / freshness prefilter, the job system's own
+    opening date, and the full JD (detail API) for the few rows that pass."""
+    out = []
+    for r in rows or []:
+        url, title, loc = r.get("url") or "", r.get("title") or "", r.get("location") or ""
+        company = r.get("company") or company_from_url(url)
+        if not url or is_aggregator(url) or not _prefilter(title, company, url, loc, rules):
+            continue
+        posted = r.get("posted_date") or ""
+        if not posted and not source:                          # per-company board without dates → first seen
+            posted = _first_seen(f"{kind}:{token}", url)
+        if posted and not _fresh_enough(posted, rules):
+            continue
+        if posted:
+            _POSTED_CACHE[url] = posted                    # the job system's own published date
+        jd = r.get("description") or ""
+        if len(jd) < 300:
+            jd = xs.detail_jd(kind, r) or jd
+        out.append(_job(company, title, url, source or f"ats:{kind}", rules, location=loc, date=posted,
+                        jd_text=jd if len(jd) >= 300 else "", reason=f"{kind} · {token.split('|')[0]}", **_jd_hints(url)))
+    return out
+
+
+_POLLED_KINDS = ("greenhouse", "lever", "ashby", "keka", "zoho")
+
+
+def _harvest_tokens(urls: list[str]) -> int:
+    """Every company job link we see names its ATS board → add that board to the rotation (cheapest way to grow)."""
+    if not xs:
+        return 0
+    n = 0
+    conn = get_db()
+    try:
+        for kind, tok in xs.tokens_from_urls(urls):
+            if kind == "workday":
+                host, tenant, site = tok.split("|")
+                n += conn.execute("INSERT OR IGNORE INTO workday_boards (host, tenant, site, source) VALUES (?,?,?,?)",
+                                  (host.lower(), tenant.lower(), site, "harvest")).rowcount
+            elif kind in _POLLED_KINDS or kind in _XS_KINDS:
+                t = tok if kind in ("smartrecruiters", "oracle", "eightfold", "phenom", "successfactors", "zoho") else tok.lower()
+                n += conn.execute("INSERT OR IGNORE INTO ats_boards (kind, token, source, added_at) VALUES (?,?,?,?)",
+                                  (kind, t, "harvest", now_utc())).rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    return n
+
+
+_DATASET_PAGES = ("https://datahub.io/lastroundai-hiring-data/lastroundai-hiring-data/ats-directory",)
+_DATASET_CSV = "https://datahub.io/lastroundai-hiring-data/lastroundai-hiring-data/_r/-/ats-directory/lastroundai-ats-company-directory-2026-08.csv"
+_OPEN_JOBS_JSON = "https://raw.githubusercontent.com/ConorsCode/open-jobs-data/main/companies.json"
+
+
+def import_board_datasets(conn: sqlite3.Connection) -> int:
+    """Public directories of companies' Greenhouse / Lever / Ashby / Workday boards (LastRound AI ATS directory ~10k,
+    open-jobs-data). Dead boards drop out by themselves after 3 failed polls."""
+    import csv, io
+    rows: list[tuple[str, str]] = []
+    wd: list[tuple[str, str, str]] = []
+    csv_url = _DATASET_CSV
+    for pg in _DATASET_PAGES:                                   # newest monthly file if the page lists one
+        h = http_get_text(pg, 30, quiet=True) or ""
+        links = sorted(set(re.findall(r'https://datahub\.io/[^"\s]+ats-directory/[^"\s]+\.csv', h)))
+        if links:
+            csv_url = links[-1]
+    try:
+        req = urllib.request.Request(csv_url, headers={"User-Agent": BROWSER_UA})
+        with urllib.request.urlopen(req, timeout=90) as r:
+            for row in csv.DictReader(io.StringIO(r.read().decode("utf-8", "ignore"))):
+                k, t = (row.get("ats_vendor") or "").strip().lower(), (row.get("board_slug") or "").strip().lower()
+                if k in ("greenhouse", "lever", "ashby") and t and t not in _BAD_TOKENS:
+                    rows.append((k, t))
+    except Exception as exc:
+        print(f"  [datasets ✗] lastround: {exc}")
+    d = http_get(_OPEN_JOBS_JSON, timeout=40, quiet=True)
+    for o in d if isinstance(d, list) else []:
+        k = (o.get("platform") or "").lower()
+        if k in ("greenhouse", "lever", "ashby") and o.get("slug"):
+            rows.append((k, o["slug"].lower()))
+        elif k == "workday" and isinstance(o.get("workday"), dict):
+            w = o["workday"]
+            if w.get("tenant") and w.get("site") and w.get("shard"):
+                wd.append((f"{w['tenant']}.{w['shard']}.myworkdayjobs.com".lower(), w["tenant"].lower(), w["site"]))
+    n = 0
+    stamp = now_utc()
+    for k, t in rows:
+        n += conn.execute("INSERT OR IGNORE INTO ats_boards (kind, token, source, added_at) VALUES (?,?,?,?)", (k, t, "dataset", stamp)).rowcount
+    for b in wd:
+        n += conn.execute("INSERT OR IGNORE INTO workday_boards (host, tenant, site, source) VALUES (?,?,?,?)", (*b, "dataset")).rowcount
+    conn.commit()
+    print(f"[datasets] {len(rows)} ATS boards + {len(wd)} Workday sites listed → {n} new")
+    return n if rows else -1                                   # -1 = download failed → retry next scan
+
+
+_TOKEN_PACK = BASE_DIR / "data" / "board_tokens.json.gz"
+_TOKEN_PACK_VERSION = "2026-11-27"
+_BAD_WD_SITES = {"robots.txt", "en", "es", "fr", "de", "wday", "en-us", "login", "jobs"}
+
+
+def import_token_pack(conn: sqlite3.Connection) -> int:
+    """~98k company boards from public lists (Stapply ats-scrapers, MIT; latmay/ats-career-page-urls, CC BY 4.0),
+    shipped in data/board_tokens.json.gz. Boards whose name says India go to the priority set."""
+    import gzip
+    pack = json.loads(gzip.open(_TOKEN_PACK, "rt").read())
+    india = {(k, t) for k, t in pack.get("india", [])}
+    stamp, n = now_utc(), 0
+    for kind, toks in pack.get("kinds", {}).items():
+        if kind not in _POLLED_KINDS and kind not in _XS_KINDS:
+            continue
+        n += conn.executemany("INSERT OR IGNORE INTO ats_boards (kind, token, source, added_at) VALUES (?,?,?,?)",
+                              [(kind, t, "india-hint" if (kind, t) in india else "dataset", stamp) for t in toks]).rowcount
+    wd = [(h, t, s, "india-hint" if ("workday", f"{h}|{t}|{s}") in india else "dataset")
+          for h, t, s in pack.get("workday", []) if s.lower() not in _BAD_WD_SITES]
+    n += conn.executemany("INSERT OR IGNORE INTO workday_boards (host, tenant, site, source) VALUES (?,?,?,?)", wd).rowcount
+    conn.execute("DELETE FROM workday_boards WHERE lower(site) IN (%s)" % ",".join("?" * len(_BAD_WD_SITES)), tuple(_BAD_WD_SITES))
+    conn.commit()
+    print(f"[token-pack] {n} new company boards added")
+    return n
 
 
 def collect_ats_boards(rules: dict) -> list[dict]:
     """Polls company boards in rotation (least recently polled first) so the list can grow to thousands."""
+    _load_board_seen()
     conn = get_db()
+    if _due("board_datasets_at", 24 * 7):
+        try:
+            if import_board_datasets(conn) >= 0:
+                _kv_set("board_datasets_at", now_utc())
+        except Exception as exc:
+            print(f"  [datasets ✗] {exc}")
+    if _due("board_retry_at", 24 * 7):                  # boards that failed / had nothing get one more poll after a month
+        month = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+        conn.execute("UPDATE ats_boards SET failures=2 WHERE failures>=3 AND IFNULL(last_polled,'') < ?", (month,))
+        conn.execute("UPDATE workday_boards SET failures=3 WHERE failures>=4 AND IFNULL(last_polled,'') < ?", (month,))
+        conn.commit()                                   # before _kv_set opens its own connection (else it waits on this one)
+        _kv_set("board_retry_at", now_utc())
     for kind, toks in rules.get("ats_boards", {}).items():
         if isinstance(toks, list):
             for t in toks:
                 conn.execute("INSERT OR IGNORE INTO ats_boards (kind, token, source, added_at) VALUES (?,?,?,?)", (kind, t.lower(), "seed", now_utc()))
     conn.commit()
-    limit = int(os.environ.get("BOARDS_PER_RUN", "1500" if SCAN_MODE != "light" else "450"))
-    total = conn.execute("SELECT COUNT(*) FROM ats_boards WHERE failures < 3").fetchone()[0]
-    boards = [(r["kind"], r["token"]) for r in conn.execute(
-        "SELECT kind, token FROM ats_boards WHERE failures < 3 ORDER BY IFNULL(last_polled,'') ASC LIMIT ?", (limit,))]
+    limit = int(os.environ.get("BOARDS_PER_RUN", "6000" if SCAN_MODE != "light" else "2500"))
+    heavy = tuple(xs.ENTERPRISE_KINDS) if xs else ()
+    skip = "kind NOT IN (%s)" % ",".join("?" * len(heavy)) if heavy else "1=1"
+    total = conn.execute(f"SELECT COUNT(*) FROM ats_boards WHERE failures < 3 AND {skip}", heavy).fetchone()[0]
+    # 60% of each scan: boards that already produced India/remote roles (seeded, discovered, or a dataset board that hit);
+    # 40%: the big imported directories, so they're all tried without starving the proven boards
+    proven = [(r["kind"], r["token"]) for r in conn.execute(
+        f"SELECT kind, token FROM ats_boards WHERE failures < 3 AND source != 'dataset' AND {skip} ORDER BY IFNULL(last_polled,'') ASC LIMIT ?",
+        (*heavy, int(limit * 0.6)))]
+    boards = proven + [(r["kind"], r["token"]) for r in conn.execute(
+        f"SELECT kind, token FROM ats_boards WHERE failures < 3 AND source = 'dataset' AND {skip} ORDER BY IFNULL(last_polled,'') ASC LIMIT ?",
+        (*heavy, limit - len(proven)))]
     stamp = now_utc()
     conn.executemany("UPDATE ats_boards SET last_polled=? WHERE kind=? AND token=?", [(stamp, k, t) for k, t in boards])
     conn.commit()
     conn.close()
     print(f"[ats-boards] polling {len(boards)} of {total} company boards (rotation)...")
-    with ThreadPoolExecutor(10) as ex:
+    with ThreadPoolExecutor(32) as ex:
         results = list(ex.map(lambda b: _fetch_board(b, rules), boards))
+    _flush_board_results()
     out = [j for r in results for j in r]
+    hits = [b for b, r in zip(boards, results) if r]
+    if hits:                                             # a directory board that has matching roles joins the proven set
+        conn = get_db()
+        conn.executemany("UPDATE ats_boards SET source='dataset-hit' WHERE kind=? AND token=? AND source='dataset'", hits)
+        conn.commit()
+        conn.close()
     print(f"  → {len(out)} candidate roles (India/remote-eligible, title-filtered)")
+    return out
+
+
+def collect_enterprise_ats(rules: dict) -> list[dict]:
+    """Big-company job systems that need several searches per company: Oracle Cloud HCM (JPMorgan, Oracle ...),
+    Eightfold (Microsoft, Qualcomm, PayPal ...), Phenom (PwC ...), SAP SuccessFactors (Deloitte, HCLTech ...)."""
+    if not xs:
+        return []
+    conn = get_db()
+    for kind in xs.ENTERPRISE_KINDS:                     # verified seeds always in the rotation
+        for t in xs.SEEDS.get(kind, []):
+            conn.execute("INSERT OR IGNORE INTO ats_boards (kind, token, source, added_at) VALUES (?,?,?,?)", (kind, t, "seed", now_utc()))
+    lim = int(os.environ.get("ENTERPRISE_PER_RUN", "40" if SCAN_MODE == "light" else "150"))
+    q = ",".join("?" * len(xs.ENTERPRISE_KINDS))
+    boards = [(r["kind"], r["token"]) for r in conn.execute(
+        f"SELECT kind, token FROM ats_boards WHERE failures < 3 AND kind IN ({q}) AND source != 'dataset' "
+        f"ORDER BY IFNULL(last_polled,'') ASC LIMIT ?", (*xs.ENTERPRISE_KINDS, lim // 2))]
+    boards += [(r["kind"], r["token"]) for r in conn.execute(
+        f"SELECT kind, token FROM ats_boards WHERE failures < 3 AND kind IN ({q}) AND source = 'dataset' "
+        f"ORDER BY IFNULL(last_polled,'') ASC LIMIT ?", (*xs.ENTERPRISE_KINDS, lim - len(boards)))]
+    conn.executemany("UPDATE ats_boards SET last_polled=? WHERE kind=? AND token=?", [(now_utc(), k, t) for k, t in boards])
+    conn.commit()
+    conn.close()
+    print(f"[enterprise-ats] polling {len(boards)} Oracle / Eightfold / Phenom / SuccessFactors sites ...")
+    with ThreadPoolExecutor(8) as ex:
+        results = list(ex.map(lambda b: _fetch_board(b, rules), boards))
+    _flush_board_results()
+    hits = [b for b, r in zip(boards, results) if r]
+    if hits:
+        conn = get_db()
+        conn.executemany("UPDATE ats_boards SET source='dataset-hit' WHERE kind=? AND token=? AND source='dataset'", hits)
+        conn.commit()
+        conn.close()
+    out = [j for r in results for j in r]
+    print(f"  → {len(out)} candidate roles")
+    return out
+
+
+def collect_multi_company(rules: dict) -> list[dict]:
+    """Searches that span many companies at once and link to each company's own posting: Remote Rocketship's
+    India pages, Google Careers, and (full scans) VC-portfolio boards on Getro + Workable's job search.
+    Every company link seen also adds that company's board to the rotation."""
+    if not xs:
+        return []
+    tasks = [("remoterocketship", s) for s in xs.RR_SLUGS] + [("google", q) for q in xs.SEEDS.get("google", [])]
+    if SCAN_MODE == "full":
+        tasks += [("getro", t) for t in xs.SEEDS.get("getro", [])] + [("workable_search", q) for q in xs.SEEDS.get("workable_search", [])]
+    src = {"remoterocketship": "remoterocketship", "google": "bigco:google", "getro": "getro", "workable_search": "ats:workable"}
+
+    def run(t):
+        try:
+            return t, xs.FETCHERS[t[0]](t[1])
+        except Exception as exc:
+            print(f"  [{t[0]} ✗] {t[1]}: {exc}")
+            return t, []
+    out, seen_urls = [], []
+    with ThreadPoolExecutor(6) as ex:
+        for (kind, tok), rows in ex.map(run, tasks):
+            seen_urls += [r.get("url", "") for r in rows]
+            if kind in ("remoterocketship", "getro"):     # their dates are when *they* saw the job: use the company's own
+                rows = [dict(r, posted_date="") for r in rows]
+            out += _xs_jobs(kind, tok, rows, rules, source=src[kind])
+    added = _harvest_tokens(seen_urls)
+    print(f"[multi-company] {len(tasks)} searches → {len(out)} candidate roles · {added} new company boards found")
     return out
 
 
@@ -2957,6 +3929,11 @@ def _fetch_workday(board: tuple[str, str, str], rules: dict) -> list[dict]:
     out: dict[str, dict] = {}
     deadline = time.time() + 75                                   # never let one slow / rate-limited tenant stall the scan
     throttled = 0
+    pre = http_post(f"https://{host}/wday/cxs/{tenant}/{site}/jobs",       # one cheap call: any opening in India at all?
+                    {"appliedFacets": {}, "limit": 1, "offset": 0, "searchText": "India"}, timeout=20, extra_headers=_WD_HEADERS)
+    if isinstance(pre, dict) and pre.get("jobPostings") == [] and not re.search(r"remote", site, re.I):
+        _wd_failed(board, False)
+        return []
     for q in _WD_QUERIES:
         for offset in (0, 20):
             if time.time() > deadline or throttled >= 2:
@@ -2985,11 +3962,23 @@ def _fetch_workday(board: tuple[str, str, str], rules: dict) -> list[dict]:
     return list(out.values())
 
 
+_WD_RESULTS: list[tuple[tuple[str, str, str], bool]] = []
+
+
 def _wd_failed(board: tuple[str, str, str], failed: bool) -> None:
+    with _BOARD_RESULTS_LOCK:                                    # written in one go after polling (see _flush_board_results)
+        _WD_RESULTS.append((board, failed))
+
+
+def _flush_wd_results() -> None:
+    with _BOARD_RESULTS_LOCK:
+        rows, _WD_RESULTS[:] = list(_WD_RESULTS), []
+    if not rows:
+        return
     conn = get_db()
     try:
-        conn.execute("UPDATE workday_boards SET failures=? WHERE host=? AND tenant=? AND site=?",
-                     ((conn.execute("SELECT failures FROM workday_boards WHERE host=? AND tenant=? AND site=?", board).fetchone() or [0])[0] + 1 if failed else 0, *board))
+        conn.executemany("UPDATE workday_boards SET failures=failures+1 WHERE host=? AND tenant=? AND site=?", [b for b, f in rows if f])
+        conn.executemany("UPDATE workday_boards SET failures=0 WHERE host=? AND tenant=? AND site=?", [b for b, f in rows if not f])
         conn.commit()
     finally:
         conn.close()
@@ -3001,11 +3990,22 @@ def collect_workday(rules: dict) -> list[dict]:
         conn.execute("INSERT OR IGNORE INTO workday_boards (host, tenant, site, source) VALUES (?,?,?,?)",
                      (b["host"], b["tenant"], b["site"], "seed"))
     conn.commit()
-    boards = [(r["host"], r["tenant"], r["site"]) for r in conn.execute("SELECT host, tenant, site FROM workday_boards WHERE failures < 4")]
+    lim = int(os.environ.get("WORKDAY_PER_RUN", "400" if SCAN_MODE == "light" else "1500"))
+    # half proven (seeded / harvested / India-named sites), half the big imported list — each least-recently-polled first
+    boards = [(r["host"], r["tenant"], r["site"]) for r in conn.execute(
+        "SELECT host, tenant, site FROM workday_boards WHERE failures < 4 AND IFNULL(source,'') != 'dataset' "
+        "ORDER BY IFNULL(last_polled,'') ASC LIMIT ?", (lim // 2,))]
+    boards += [(r["host"], r["tenant"], r["site"]) for r in conn.execute(
+        "SELECT host, tenant, site FROM workday_boards WHERE failures < 4 AND IFNULL(source,'') = 'dataset' "
+        "ORDER BY IFNULL(last_polled,'') ASC LIMIT ?", (lim - len(boards),))]
+    stamp = now_utc()
+    conn.executemany("UPDATE workday_boards SET last_polled=? WHERE host=? AND tenant=? AND site=?", [(stamp, *b) for b in boards])
+    conn.commit()
     conn.close()
     print(f"[workday] polling {len(boards)} Workday career sites ...")
-    with ThreadPoolExecutor(5) as ex:
+    with ThreadPoolExecutor(10) as ex:
         results = list(ex.map(lambda b: _fetch_workday(b, rules), boards))
+    _flush_wd_results()
     out = [j for r in results for j in r]
     print(f"  → {len(out)} candidate roles")
     return out
@@ -3018,7 +4018,8 @@ def collect_workday(rules: dict) -> list[dict]:
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
 _BAD_MAIL = ("noreply", "no-reply", "donotreply", "do-not-reply", "privacy@", "legal@", "abuse@", "press@",
              "support@", "billing@", "sales@", "example.", "sentry", "unsubscribe", "webmaster@", "notifications@",
-             "accessibility@", "dpo@", "security@", "compliance@")
+             "accessibility@", "dpo@", "security@", "compliance@", "applyassistance", "accommodation", "reasonableaccommodation",
+             "disability", "talentacquisitionhelp", "candidatesupport", "recruitingsupport")
 _MAIL_CTX = re.compile(r"apply|send|e-?mail|mail|resume|r[eé]sum[eé]|\bcv\b|reach|contact|submit|application|"
                        r"interested|share|drop|write to|forward|hiring|careers?|jobs?", re.I)
 
@@ -3108,8 +4109,8 @@ def zoho_jobs(token: str) -> list[dict] | None:
                 if str(j.get("Remote_Job", "")).lower() == "true":
                     loc = (loc + " / Remote").strip(" /")
                 try:
-                    date = datetime.strptime(j.get("Date_Opened", ""), "%m/%d/%Y").strftime("%Y-%m-%d")
-                except ValueError:
+                    date = datetime.strptime(j.get("Date_Opened") or "", "%m/%d/%Y").strftime("%Y-%m-%d")
+                except (ValueError, TypeError):
                     date = ""
                 out.append({"title": j.get("Posting_Title") or j.get("Job_Opening_Name", ""), "url": j.get("$url", ""),
                             "location": loc, "jd": _html_to_text(j.get("Job_Description") or ""),
@@ -3119,6 +4120,31 @@ def zoho_jobs(token: str) -> list[dict] | None:
 
 
 _ATS_LIST_CACHE: dict[tuple[str, str], tuple[float, list | None]] = {}
+
+
+_ATS_DATES: dict = {}
+
+
+def _remember_dates(kind: str, items) -> None:
+    for j in items or []:
+        try:
+            if kind == "greenhouse":
+                u, d = j.get("absolute_url", ""), (j.get("first_published") or j.get("updated_at") or "")[:10]
+            elif kind == "lever":
+                u, ms = j.get("hostedUrl", ""), j.get("createdAt")
+                d = datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d") if ms else ""
+            elif kind == "ashby":
+                u, d = j.get("jobUrl") or j.get("applyUrl", ""), (j.get("publishedAt") or "")[:10]
+            elif kind == "recruitee":
+                u, d = j.get("careers_url", ""), (j.get("published_at") or j.get("created_at") or "")[:10]
+            elif kind == "workable":
+                u, d = j.get("url") or j.get("shortlink", ""), (j.get("published_on") or j.get("created_at") or "")[:10]
+            else:
+                continue
+            if u and d:
+                _ATS_DATES[u] = d
+        except Exception:
+            continue
 
 
 def _ats_postings(kind: str, slug: str) -> list[tuple[str, str, str]] | None:
@@ -3132,19 +4158,23 @@ def _ats_postings(kind: str, slug: str) -> list[tuple[str, str, str]] | None:
         if kind == "greenhouse":
             d = http_get(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs", timeout=15, quiet=True)
             if isinstance(d, dict) and "jobs" in d:
+                _remember_dates("greenhouse", d["jobs"])
                 res = [(j.get("title", ""), j.get("absolute_url", ""), (j.get("location") or {}).get("name", "")) for j in d["jobs"]]
         elif kind == "lever":
             d = http_get(f"https://api.lever.co/v0/postings/{slug}?mode=json", timeout=15, quiet=True)
             if isinstance(d, list):
+                _remember_dates("lever", d)
                 res = [(j.get("text", ""), j.get("hostedUrl", ""), (j.get("categories") or {}).get("location", "") or "") for j in d]
         elif kind == "ashby":
             d = http_get(f"https://api.ashbyhq.com/posting-api/job-board/{slug}", timeout=15, quiet=True)
             if isinstance(d, dict) and "jobs" in d:
+                _remember_dates("ashby", d["jobs"])
                 res = [(j.get("title", ""), j.get("jobUrl") or j.get("applyUrl", ""),
                         (j.get("location", "") or "") + (" / Remote" if j.get("isRemote") else "")) for j in d["jobs"]]
         elif kind == "recruitee":
             d = http_get(f"https://{slug}.recruitee.com/api/offers/", timeout=15, quiet=True)
             if isinstance(d, dict) and "offers" in d:
+                _remember_dates("recruitee", d["offers"])
                 res = [(j.get("title", ""), j.get("careers_url", ""), j.get("location", "") or "") for j in d["offers"]]
         elif kind == "smartrecruiters":
             d = http_get(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=100", timeout=15, quiet=True)
@@ -3169,6 +4199,7 @@ def _ats_postings(kind: str, slug: str) -> list[tuple[str, str, str]] | None:
         elif kind == "workable":
             d = http_get(f"https://apply.workable.com/api/v1/widget/accounts/{slug}", timeout=15, quiet=True)
             if isinstance(d, dict) and "jobs" in d:
+                _remember_dates("workable", d["jobs"])
                 res = [(j.get("title", ""), j.get("url") or j.get("shortlink", ""), j.get("city", "") + " " + j.get("country", "")) for j in d["jobs"]]
     except Exception:
         res = None
@@ -3268,6 +4299,188 @@ def resolve_via_site(company: str, title: str, rules: dict | None = None) -> tup
     return result
 
 
+_URL_LEVELS = {"senior", "sr", "staff", "principal", "lead", "architect", "manager", "director", "head", "intern", "internship",
+               "trainee", "vp", "advisor"}
+
+
+def _url_level_conflict(title: str, url: str) -> bool:
+    """The company link names a seniority the role's title doesn't ('Tech-Lead-…' for 'Software Development Engineer')."""
+    path = set(re.split(r"[^a-z]+", urllib.parse.urlparse(url or "").path.lower()))
+    have = set(re.split(r"[^a-z]+", (title or "").lower()))
+    return bool((path & _URL_LEVELS) - have)
+
+
+def _same_title(want: str, got: str, ratio: float = 0.9) -> bool:
+    """Same role: identical seniority tokens and ≥90% similar normalised title."""
+    import difflib
+    a, b = _norm_title(want), _norm_title(got)
+    if not a or not b or set(_LEVEL_TOKENS.findall(a)) != set(_LEVEL_TOKENS.findall(b)):
+        return False
+    return a == b or difflib.SequenceMatcher(None, a, b).ratio() >= ratio
+
+
+def resolve_workday(company: str, title: str, rules: dict | None = None) -> tuple[str, str] | None:
+    """Big companies (Accenture, Citi, PayPal …) post LinkedIn roles from Workday: search their Workday site for the title."""
+    cands = set(_slug_candidates(company))
+    if not cands:
+        return None
+    conn = get_db()
+    try:
+        boards = [(r["host"], r["tenant"], r["site"]) for r in conn.execute("SELECT host, tenant, site FROM workday_boards WHERE failures < 4")
+                  if r["tenant"].lower() in cands or any(len(c) >= 5 and r["tenant"].lower().startswith(c) for c in cands)]
+    finally:
+        conn.close()
+    for host, tenant, site in boards[:3]:
+        d = http_post(f"https://{host}/wday/cxs/{tenant}/{site}/jobs",
+                      {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": title[:80]}, timeout=20, extra_headers=_WD_HEADERS)
+        hits = [(j.get("title", ""), j.get("externalPath", ""), j.get("locationsText", "")) for j in (d or {}).get("jobPostings") or []] \
+            if isinstance(d, dict) else []
+        ok = [(t, pth, loc) for t, pth, loc in hits if pth and _same_title(title, t)]
+        if ok:
+            good = [o for o in ok if not rules or location_ok(o[2], rules)[0]]
+            t, pth, loc = (good or ok)[0]
+            return f"https://{host}/{site}{pth}", ("" if re.match(r"\d+\s+locations", loc or "", re.I) else loc)
+    return None
+
+
+def resolve_bigco(company: str, title: str, rules: dict | None = None) -> tuple[str, str] | None:
+    """Companies with their own public job API (no ATS board): Amazon / AWS."""
+    key = _company_key(company)
+    if not (key.startswith("amazon") or key in ("aws", "amazonwebservices", "amazondevelopmentcentre")):
+        return None
+    d = http_get("https://www.amazon.jobs/en/search.json?" + urllib.parse.urlencode(
+        {"base_query": title[:100], "loc_query": "India", "result_limit": 20}), timeout=20, quiet=True)
+    for j in (d or {}).get("jobs", []) if isinstance(d, dict) else []:
+        if j.get("job_path") and _same_title(title, j.get("title", "")):
+            url = "https://www.amazon.jobs" + j["job_path"]
+            try:
+                _POSTED_CACHE[url] = datetime.strptime(re.sub(r"\s+", " ", j.get("posted_date", "")).strip(), "%B %d, %Y").strftime("%Y-%m-%d")
+            except ValueError:
+                pass
+            return url, j.get("location", "")
+    return None
+
+
+SERPER_RESOLVE_PER_DAY = int(os.environ.get("SERPER_RESOLVE_PER_DAY", "40"))
+# Serper's free searches are a one-time grant. Scheduled scans stop using them below this many, so the dashboard's
+# on-demand "Find recruiters" (find_recruiters, never gated) keeps working.
+SERPER_SCAN_FLOOR = int(os.environ.get("SERPER_SCAN_FLOOR", "100"))
+_SERPER_BALANCE: list = []          # [balance or None], read once per process (= once per scan)
+_SERPER_GATE_NOTED: set = set()
+
+
+def serper_balance() -> int | None:
+    """Serper credits left (one free /account call, cached for the rest of this run). None = unknown."""
+    if not SERPER_API_KEY:
+        return None
+    if not _SERPER_BALANCE:
+        bal = None
+        try:
+            req = urllib.request.Request("https://google.serper.dev/account", headers={"X-API-KEY": SERPER_API_KEY})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                bal = int(json.loads(r.read().decode()).get("balance"))
+        except Exception:
+            bal = None
+        _SERPER_BALANCE.append(bal)
+    return _SERPER_BALANCE[0]
+
+
+def serper_scan_ok(what: str = "") -> bool:
+    """May a SCAN spend a Serper search now? No when the balance is under SERPER_SCAN_FLOOR, or when this is a full
+    scan started less than 2 h after the previous full scan ended (GitHub's backup timer firing late)."""
+    if not SERPER_API_KEY:
+        return True                                      # Tavily / keyless paths are not metered here
+    why = ""
+    if SCAN_MODE == "full" and not _due("last_full_scan", 2):
+        why = "a full scan already ran less than 2 h ago"
+    else:
+        bal = serper_balance()
+        if bal is not None and bal < SERPER_SCAN_FLOOR:
+            why = f"only {bal} Serper searches left (floor {SERPER_SCAN_FLOOR}, kept for Find recruiters)"
+    if why:
+        if why not in _SERPER_GATE_NOTED:
+            _SERPER_GATE_NOTED.add(why)
+            print(f"[serper] scan searches skipped: {why}")
+        return False
+    return True
+_JOB_SITE_NOISE = ("linkedin.", "indeed.", "glassdoor.", "naukri.", "foundit.", "monster", "shine.com", "timesjobs.", "iimjobs.",
+                   "hirist.", "instahyre.", "cutshort.", "wellfound.", "angel.co", "ziprecruiter.", "simplyhired.", "jooble.",
+                   "talent.com", "startup.jobs", "sorce.jobs", "jobspri.", "huntyourtribe.", "builtin.", "ambitionbox.", "apna.co",
+                   "workindia.", "freshersworld.", "jobsora.", "careerjet.", "adzuna.", "jobrapido.", "whatjobs.", "jobleads.",
+                   "trabajo.", "learn4good.", "teal", "remoterocketship.", "himalayas.", "remoteok.", "weworkremotely.",
+                   "dice.com", "levels.fyi", "6figr.", "facebook.com", "x.com", "twitter.com", "youtube.", "medium.com",
+                   "saarthilms.", "jobaaj.", "jobsearch", "jobkart", "jobstreet", "jobs.ac", "jobicy.", "wayup.", "otta.", "welcometothejungle.", "jobgether.", "remotive.")
+_CAREER_HOST = re.compile(r"myworkdayjobs\.com|myworkdaysite\.com|greenhouse\.io|lever\.co|ashbyhq\.com|smartrecruiters\.com|workable\.com|"
+                          r"icims\.com|successfactors\.|jobs\.sap\.com|oraclecloud\.com|taleo\.net|jobvite\.com|darwinbox\.|keka\.com|"
+                          r"zohorecruit\.|freshteam\.com|recruitee\.com|bamboohr\.com|teamtailor\.com|breezy\.hr|rippling\.com|"
+                          r"eightfold\.ai|phenompeople\.com|avature\.net|amazon\.jobs", re.I)
+
+
+def resolve_by_search(company: str, title: str, rules: dict | None = None) -> tuple[str, str] | None:
+    """Last resort for a LinkedIn role: one Google search (Serper) for the exact title + company, keep only the
+    company's own careers / ATS page whose text really shows this role. Capped per day; cached for 30 days."""
+    if not SERPER_API_KEY:
+        return None
+    ck = f"res:{_company_key(company)}:{_norm_title(title)}"[:200]
+    try:
+        cached = _kv_get(ck)
+    except Exception:
+        cached = ""
+    if cached:
+        try:
+            c = json.loads(cached)
+            if (days_ago(c.get("at", "")) or 0) < 30:
+                return (c["url"], c.get("loc", "")) if c.get("url") else None
+        except ValueError:
+            pass
+    if not serper_scan_ok("resolve"):
+        return None
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with _RESOLVE_LOCK:
+        used = int(_kv_get(f"serper_resolve:{day}") or 0)
+        if used >= SERPER_RESOLVE_PER_DAY:
+            return None
+        _kv_set(f"serper_resolve:{day}", str(used + 1))
+    links: list[str] = []
+    try:
+        req = urllib.request.Request("https://google.serper.dev/search", method="POST",
+                                     data=json.dumps({"q": f'"{title}" "{company}" careers apply'}).encode(),
+                                     headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            links = [x.get("link", "") for x in json.loads(r.read().decode()).get("organic", [])]
+    except Exception as exc:
+        print(f"  [resolve-search ✗] {str(exc)[:80]}")
+    keys = [k for k in _slug_candidates(company) if len(k) >= 3]
+    found = None
+    for u in links[:10]:
+        h = _netloc(u)
+        if not u.startswith("http") or is_aggregator(u) or any(n in h for n in _JOB_SITE_NOISE) or bad_apply_target(u):
+            continue
+        flat = re.sub(r"[^a-z0-9]+", "", u.lower())
+        own = any(k.replace("-", "") in re.sub(r"[^a-z0-9]+", "", h) for k in keys)
+        if not _CAREER_HOST.search(u) and not (own and re.search(r"career|jobs?\b|join|hiring|opening|position|vacanc", u, re.I)):
+            continue                                              # a known ATS, or the company's OWN site's careers page
+        txt = _posting_text(u)
+        if not txt or len(txt) < 300:
+            continue
+        low = re.sub(r"[^a-z0-9]+", "", txt.lower())
+        if not any(k.replace("-", "") in flat or k.replace("-", "") in low for k in keys):
+            continue                                              # page must belong to this company
+        if _norm_title(title).replace(" ", "") not in re.sub(r"[^a-z0-9]+", "", _norm_title(txt[:4000])) and \
+                not _same_title(title, txt.split("\n", 1)[0][:120]):
+            continue                                              # and show this exact role
+        found = (u, "")
+        break
+    try:
+        _kv_set(ck, json.dumps({"url": found[0] if found else "", "at": now_utc()}))
+    except Exception:
+        pass
+    return found
+
+
+_RESOLVE_LOCK = threading.Lock()
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 #  FULL-JD VERIFICATION
 # ═══════════════════════════════════════════════════════════════════════════
@@ -3279,6 +4492,75 @@ def _html_to_text(h: str) -> str:
     h = htmllib.unescape(h)
     h = re.sub(r"[ \t\r\f\v]+", " ", h)
     return re.sub(r"\n\s*\n+", "\n", h).strip()
+
+
+_POSTED_CACHE: dict = {}
+
+
+def posting_date(url: str, hint: str = "", source: str = "") -> str:
+    """When the job was FIRST published (YYYY-MM-DD), from the job system itself — never 'last updated' (Greenhouse /
+    Lever refresh that and make old roles look new). '' when it can't be verified."""
+    if url in _POSTED_CACHE:
+        return _POSTED_CACHE[url]
+    d = ""
+    try:
+        m = re.search(r"https?://(?:job-boards|boards)(\.eu)?\.greenhouse\.io/([^/]+)/jobs/(\d+)", url)
+        gj = re.search(r"[?&]gh_jid=(\d+)", url)
+        if m or (gj and source.startswith("ats:greenhouse:")):
+            eu, tok, jid = (m.group(1) or "", m.group(2), m.group(3)) if m else ("", source.split(":")[2], gj.group(1))
+            j = http_get(f"https://boards-api{eu}.greenhouse.io/v1/boards/{tok}/jobs/{jid}", timeout=15, quiet=True)
+            if isinstance(j, dict):
+                d = (j.get("first_published") or "")[:10]
+        elif (m := re.search(r"https?://jobs(\.eu)?\.lever\.co/([^/]+)/([0-9a-f-]{36})", url)):
+            j = http_get(f"https://api{m.group(1) or ''}.lever.co/v0/postings/{m.group(2)}/{m.group(3)}", timeout=15, quiet=True)
+            if isinstance(j, dict) and j.get("createdAt"):
+                d = datetime.fromtimestamp(j["createdAt"] / 1000, timezone.utc).strftime("%Y-%m-%d")
+        elif (m := re.search(r"https?://jobs\.ashbyhq\.com/([^/]+)/([0-9a-f-]{36})", url)):
+            _ats_postings("ashby", m.group(1))
+            d = next((v for k, v in _ATS_DATES.items() if m.group(2) in k), "")
+        elif (m := re.search(r"https?://jobs\.smartrecruiters\.com/([^/]+)/(\d+)", url)):
+            j = http_get(f"https://api.smartrecruiters.com/v1/companies/{m.group(1)}/postings/{m.group(2)}", timeout=15, quiet=True)
+            if isinstance(j, dict):
+                d = (j.get("releasedDate") or "")[:10]
+        elif (m := re.search(r"https?://apply\.workable\.com/([^/]+)/j/([A-Z0-9]+)", url)):
+            req = urllib.request.Request(f"https://apply.workable.com/api/v2/accounts/{m.group(1)}/jobs/{m.group(2)}",
+                                         headers={"User-Agent": BROWSER_UA, "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                d = (json.loads(r.read()).get("published") or "")[:10]
+        elif (m := re.search(r"https?://([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?([^/]+)(/job/.+?)(?:[?#]|$)", url, re.I)) or \
+                (m2 := re.search(r"https?://(wd\d+)\.myworkdaysite\.com/(?:[a-z]{2}-[A-Z]{2}/)?recruiting/([^/]+)/([^/]+)(/job/.+?)(?:[?#]|$)", url, re.I)):
+            if m:
+                api = f"https://{m.group(1)}.{m.group(2)}.myworkdayjobs.com/wday/cxs/{m.group(1)}/{m.group(3)}{m.group(4)}"
+            else:
+                api = f"https://{m2.group(1)}.myworkdaysite.com/wday/cxs/{m2.group(2)}/{m2.group(3)}{m2.group(4)}"
+            j = None
+            for attempt in range(3):
+                j = http_get(api, timeout=20, quiet=True)
+                if isinstance(j, dict):
+                    break
+                time.sleep(3 + attempt * 4)
+            if isinstance(j, dict):
+                d = ((j.get("jobPostingInfo") or {}).get("startDate") or "")[:10]
+        elif "linkedin.com/jobs/view" in url:
+            d = (hint or "")[:10]
+        else:                                                    # company careers page / other ATS: JSON-LD datePosted
+            h = http_get_text(url, 20, quiet=True) or ""
+            mm = re.search(r'"datePosted"\s*:\s*"(\d{4}-\d{2}-\d{2})', h)
+            if mm:
+                d = mm.group(1)
+            else:
+                hx = re.sub(r"<!--.*?-->", "", h)
+                ago = re.search(r"posted\s*:?\s*(\d+)\s*(minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|wks?|w|months?|mo)\s+ago", hx, re.I)
+                if ago:
+                    n, u = int(ago.group(1)), ago.group(2).lower()
+                    days = 0 if u[0] in "mh" and not u.startswith("mo") else 7 * n if u[0] == "w" else 30 * n if u.startswith("mo") else n
+                    d = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+                elif re.search(r"posted\s+(?:today|yesterday|just now|\d+\s+hours?\s+ago)", hx, re.I):
+                    d = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    except Exception:
+        d = ""
+    _POSTED_CACHE[url] = d
+    return d
 
 
 def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
@@ -3320,6 +4602,8 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     if len(jd) < 300 and job.get("jd_api"):
         d = http_get(job["jd_api"], timeout=25)
         txt = d.get("content", "") if isinstance(d, dict) else ""
+        if isinstance(d, dict) and d.get("first_published"):
+            _POSTED_CACHE.setdefault(url, d["first_published"][:10])
         if txt:
             jd = _html_to_text(htmllib.unescape(txt))
     if len(jd) < 300 or job.get("need_fetch"):
@@ -3342,6 +4626,8 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
             direct = final                                    # e.g. Working Nomads /job/go/<id> redirect
         if not direct and links:
             direct = pick_apply_from_links(links, url)
+        if direct and _url_level_conflict(job.get("title", ""), direct):
+            direct = None                                     # link points at a different (senior / intern) role
         if direct and not bad_apply_target(direct):
             st2, *_ = check_page(direct)
             if st2 == "dead":
@@ -3387,7 +4673,12 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     apply_email = ""
     if link_type == "board":
         # third-party board page: only keep the role if we can reach the company's own posting, or the JD says "email us"
-        res = resolve_direct(job["company"], job["title"], rules) or resolve_via_site(job["company"], job["title"], rules)
+        res = resolve_direct(job["company"], job["title"], rules) or resolve_workday(job["company"], job["title"], rules) or \
+            resolve_bigco(job["company"], job["title"], rules) or resolve_via_site(job["company"], job["title"], rules)
+        if not res and "linkedin.com/jobs" in job["direct_apply_url"] and job.get("li_offsite", True):
+            res = resolve_by_search(job["company"], job["title"], rules)    # paid search only for "apply on company site" roles
+        if res and _url_level_conflict(job["title"], res[0]):
+            res = None
         if res:
             direct2, ats_loc = res
             ptxt = _posting_text(direct2)
@@ -3419,6 +4710,22 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
             ("other stack: " + (", ".join(info["wrong"][:3]) or "not JS"))
     job["match_reason"] = (f"JD read ({len(jd):,} chars) · {stack} · exp: {info['exp']}"
                            + (f" · via {job['board']}" if job.get("board") else ""))
+    opened = posting_date(url, job.get("posted_date", "") or job.get("date", ""), src)
+    if not opened and job.get("jd_api") and "greenhouse.io" in job["jd_api"]:   # company-domain Greenhouse page (?gh_jid=)
+        gj = http_get(job["jd_api"], timeout=15, quiet=True)
+        opened = ((gj.get("first_published") or "") if isinstance(gj, dict) else "")[:10]
+    if not opened and board_url:                                 # company page has no date → the board's own listing date
+        opened = (job.get("posted_date", "") or job.get("date", ""))[:10] if src == "linkedin_jobs" else \
+            posting_date(board_url, job.get("posted_date", ""), src)
+    if not opened and _FIRST_SEEN.get(job.get("_nu") or norm_url(url)):    # first appeared on a board we already watched
+        opened = _FIRST_SEEN[job.get("_nu") or norm_url(url)]
+    max_days = rules.get("freshness", {}).get("max_age_days", 40)
+    if not opened:
+        return None, "opening date could not be verified"
+    age = days_ago(opened)
+    if age is not None and age > max_days:
+        return None, f"opened {opened} ({age} days ago) — older than {max_days} days"
+    job["posted_date"] = opened
     job["_sig"] = hashlib.md5(re.sub(r"\W+", "", jd.lower())[:800].encode()).hexdigest()
     return job, "ok"
 
@@ -3569,13 +4876,254 @@ def build_contacts(conn: sqlite3.Connection, company: str, use_search: bool = Tr
     return contacts
 
 
+# ── who to contact: LinkedIn company IDs (filtered people-search links) + on-demand "Find recruiters" ──────────
+#  The job card's LinkedIn links open a people search already filtered to the company (its LinkedIn ID, read from the
+#  public company page — no login) and to India (geoUrn 102713980). Big companies can have several pages
+#  (NTT DATA: 18535 and 19126858) → every page whose name matches is included. Size decides the "Founders" link.
+def fix_oracle_jobs(limit: int = 60) -> dict:
+    """Oracle Cloud career sites were stored under their server code ("Hdpc", "Fa-Ewdg-Saasfaprod1"). Give them the
+    employer's real name, drop jobs from a company's TEST pod, and keep one row when the same requisition was listed
+    on two career sites of the same company (CX_1 and "Honeywell", say)."""
+    import extra_sources as xs
+    conn = get_db()
+    rows = conn.execute("SELECT id, company, direct_apply_url, status FROM jobs WHERE direct_apply_url LIKE '%oraclecloud.com/hcmUI/%' "
+                        "ORDER BY id").fetchall()
+    renamed = removed = merged = 0
+    pat = re.compile(r"https://([^/]+)/hcmUI/CandidateExperience/[a-z]{2}/sites/([^/]+)/job/(\d+)", re.I)
+    keep: dict[tuple, int] = {}
+    for r in rows:
+        m = pat.match(r["direct_apply_url"] or "")
+        if not m:
+            continue
+        host, site, req = m.group(1).lower(), m.group(2), m.group(3)
+        if xs.ORACLE_TEST_HOST.match(host.split(".")[0]):
+            conn.execute("DELETE FROM jobs WHERE id=?", (r["id"],)); removed += 1
+            continue
+        company = r["company"]
+        if company == xs.oracle_auto_name(host) and renamed < limit:
+            name = xs.oracle_site_name(host, site)
+            if name and name != company:
+                conn.execute("UPDATE jobs SET company=? WHERE id=?", (name, r["id"])); company = name; renamed += 1
+        k = (host, req)
+        if k in keep:                           # same requisition, another site of the same company
+            conn.execute("DELETE FROM jobs WHERE id=? AND status NOT IN ('applied','saved')", (r["id"],)); merged += 1
+        else:
+            keep[k] = r["id"]
+    conn.commit(); conn.close()
+    if renamed or removed or merged:
+        print(f"[oracle] {renamed} renamed to the employer's name, {removed} test-site jobs removed, {merged} duplicates merged")
+    return {"renamed": renamed, "removed": removed, "merged": merged}
+
+
+# Career-site codes that read badly on the dashboard (Workday / Keka / Zoho tenant slugs) → the company's real name.
+_DISPLAY_NAMES = {"q2ebanking": "Q2", "hpinc": "HP", "hp": "HP", "hpe": "HPE", "bristolmyerssquibb": "Bristol Myers Squibb",
+                  "fulcrumdigital": "Fulcrum Digital", "rojointegrations": "Roj Integrations", "ncr": "NCR", "dbs": "DBS",
+                  "irsl": "IRSL", "mmc": "Marsh McLennan", "eabw": "Mouser", "edbz": "Texas Instruments", "hdpc": "Goldman Sachs",
+                  "hcbt": "Kotak Mahindra Bank", "hczw": "CSC", "ejta": "Fortive", "iaaviz": "Icertis", "hdga": "Lucy Group",
+                  "ebfr": "Oceaneering", "ebwi": "Liquidity Services", "goldmansachs.com": "Goldman Sachs", "kotak.com": "Kotak Mahindra Bank",
+                  "fa-ewdg-saasfaprod1": "Cyncly", "fa-ertb-saasfaprod1": "Photon", "fa-euxc-saasfaprod1": "Citco",
+                  "fa-etvl-saasfaprod1": "Zensar", "fa-eumz-saasfaprod1": "Quess", "beyondkey": "Beyond Key", "pwc": "PwC"}
+
+
+def display_name(company: str) -> str:
+    return _DISPLAY_NAMES.get((company or "").strip().lower(), company)
+
+
+def collapse_duplicates(jobs: list[dict]) -> list[dict]:
+    """Rule 12: one card per opening. The same company + title showing up twice (the same requisition on two of the
+    company's career sites, or the same role posted once per city) becomes ONE listing with the cities combined and the
+    other apply links kept under `also`. Display only: nothing is deleted, so a later run never loses a job."""
+    def tkey(t: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", (t or "").lower()).strip()
+    rank = {"direct": 0, "email": 1}
+    order = sorted(jobs, key=lambda j: (rank.get(j.get("link_type") or "direct", 2), -(j.get("match_score") or 0), j.get("id") or 0))
+    groups: dict[tuple, dict] = {}
+    out: list[dict] = []
+    for j in order:
+        j = {**j, "company": display_name(j.get("company") or "")}
+        k = (_company_key(j.get("company") or ""), tkey(j.get("title") or ""))
+        if not k[0] or not k[1]:
+            out.append(j); continue
+        if k not in groups:
+            j = dict(j); j["also"] = []
+            groups[k] = j; out.append(j); continue
+        g = groups[k]
+        g["also"].append({"url": j.get("direct_apply_url") or "", "location": j.get("location") or "", "id": j.get("id")})
+        def city(x: str) -> str:
+            c = re.sub(r"^(?:in|ind|india)\s+", "", x.split(",")[0].strip().lower())
+            return {"bengaluru": "bangalore", "gurugram": "gurgaon", "bombay": "mumbai", "pune city": "pune"}.get(c, c)
+        locs = [x.strip() for x in re.split(r"\s*(?:;|/|\|)\s*", g.get("location") or "") if x.strip()]
+        for x in re.split(r"\s*(?:;|/|\|)\s*", j.get("location") or ""):
+            x = x.strip()
+            if x and city(x) not in {city(l) for l in locs}:
+                locs.append(x)
+        g["location"] = " / ".join(locs)
+    keep = {id(x) for x in out}
+    return [x for x in sorted(out, key=lambda j: (-(j.get("match_score") or 0), -(j.get("id") or 0))) if id(x) in keep]
+
+
+LI_INDIA_GEO = "102713980"
+LI_LOOKUPS_PER_SCAN = int(os.environ.get("LI_LOOKUPS_PER_SCAN", "40"))
+
+
+def _li_company_page(slug: str) -> dict | None:
+    h = http_get_text(f"https://www.linkedin.com/company/{urllib.parse.quote(slug)}", timeout=20, quiet=True)
+    if not h:
+        return None
+    t = re.search(r'<meta property="og:title" content="([^"]+)"', h)
+    ids = re.findall(r"urn:li:(?:organization|company|fsd_company):(\d+)", h)
+    if not t or not ids:
+        return None
+    name = htmllib.unescape(t.group(1)).rsplit(" | LinkedIn", 1)[0].strip()
+    size = re.search(r"Company size.{0,300}?<dd[^>]*>\s*([^<]+?)\s*<", h, re.S)
+    return {"slug": slug, "id": max(set(ids), key=ids.count), "name": name, "size": (size.group(1).strip() if size else "")}
+
+
+def _li_same_company(a: str, b: str) -> bool:
+    ka, kb = _company_key(a), _company_key(b)
+    if not ka or not kb:
+        return False
+    return ka == kb or (min(len(ka), len(kb)) >= 5 and (ka.startswith(kb) or kb.startswith(ka)))
+
+
+def li_company_lookup(company: str) -> dict:
+    """{ids: [...], size, slug} for the company's LinkedIn page(s); ids empty when none matches the name."""
+    slugs: list[str] = []
+    for c in _slug_candidates(company) + [re.sub(r"[^a-z0-9]+", "-", (company or "").lower()).strip("-")]:
+        if c and c not in slugs:
+            slugs.append(c)
+    found: list[dict] = []
+    for s in slugs[:5]:
+        pg = _li_company_page(s)
+        time.sleep(1.2)                                   # polite: LinkedIn answers 429 to bursts
+        if pg and _li_same_company(pg["name"], company) and pg["id"] not in [f["id"] for f in found]:
+            found.append(pg)
+    return {"ids": [f["id"] for f in found][:3], "size": next((f["size"] for f in found if f["size"]), ""),
+            "slug": found[0]["slug"] if found else ""}
+
+
+def enrich_li_companies(limit: int = LI_LOOKUPS_PER_SCAN) -> int:
+    """Look up the LinkedIn page of companies with open jobs (new / saved), a few per scan; retried after 30 days."""
+    conn = get_db()
+    have = {r["ckey"]: r for r in conn.execute("SELECT ckey, ids, at FROM li_people_pages")}
+    todo, seen = [], set()
+    for r in conn.execute("SELECT DISTINCT company FROM jobs WHERE status IN ('new','saved') AND link_type!='board'"):
+        k = _company_key(r["company"])
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        h = have.get(k)
+        if h and (h["ids"] not in ("", "[]") or (days_ago(h["at"]) or 0) < 30):
+            continue
+        todo.append((k, r["company"]))
+    conn.close()
+    done = 0
+    for k, name in todo[:limit]:
+        try:
+            info = li_company_lookup(name)
+        except Exception:
+            continue
+        c = get_db()
+        c.execute("INSERT OR REPLACE INTO li_people_pages (ckey, ids, size, slug, at) VALUES (?,?,?,?,?)",
+                  (k, json.dumps(info["ids"]), info["size"], info["slug"], now_utc()))
+        c.commit(); c.close()
+        done += 1
+    print(f"[linkedin pages] looked up {done} companies ({len(todo) - done} left for later scans)")
+    return done
+
+
+def attach_li(conn: sqlite3.Connection, jobs: list[dict]) -> list[dict]:
+    m = {r["ckey"]: r for r in conn.execute("SELECT ckey, ids, size, slug FROM li_people_pages")}
+    for j in jobs:
+        r = m.get(_company_key(j.get("company", "")))
+        j["li_ids"] = json.loads(r["ids"]) if r and r["ids"] else []
+        j["li_size"] = r["size"] if r else ""
+        j["li_slug"] = r["slug"] if r else ""
+    return jobs
+
+
+_TA_WORDS = re.compile(r"recruit|talent|acquisition|\bhr\b|human resources|people partner|people operations|hiring|staffing", re.I)
+_TA_RANK = [(re.compile(r"technical recruiter|tech recruiter|it recruiter|engineering recruiter", re.I), 0),
+            (re.compile(r"\bhead\b|director|\bvp\b|vice president|chief|global", re.I), 4),     # leaders: last resort
+            (re.compile(r"talent acquisition (?:specialist|partner|executive|associate|consultant|lead)|recruiter", re.I), 1),
+            (re.compile(r"talent acquisition", re.I), 2),
+            (re.compile(r"\bhr\b|human resources|people", re.I), 3)]
+
+
+def _job_city(location: str, rules: dict) -> tuple[bool, str]:
+    """(is_india, first Indian city/state named in the location)."""
+    l = (location or "").lower()
+    places = rules.get("locations", {}).get("india_places", [])
+    hits = sorted(((m.start(), p) for p in places for m in [re.search(r"(?<![a-z])" + re.escape(p) + r"(?![a-z])", l)] if m),
+                  key=lambda x: x[0])
+    city = next((p for _, p in hits if p not in ("india", "across india", "all india", "pan india")), "")
+    return bool(hits) or bool(re.search(r"\bindia\b|\(in\)", l)), city.title()
+
+
+def find_recruiters(p: dict) -> dict:
+    """One Serper (Google) search for the company's recruiters / TA team in the job's city. Spends 1 search credit."""
+    company = (p.get("company") or "").strip()
+    if not company:
+        return {"ok": False, "error": "no company name"}
+    if not SERPER_API_KEY:
+        return {"ok": False, "error": "SERPER_API_KEY is not set here (it is a GitHub secret: use the dashboard on GitHub Pages)"}
+    india, city = _job_city(p.get("location", ""), load_rules())
+    name_q = re.sub(r",?\s*\b(inc|llc|ltd|limited|pvt|private|corp|corporation|co)\b\.?", "", company, flags=re.I).strip(" ,.")
+    q = (f'site:{"in." if india else ""}linkedin.com/in ("talent acquisition" OR recruiter OR "technical recruiter") '
+         f'"{name_q}"' + (f" {city}" if city else ""))
+    try:
+        req = urllib.request.Request("https://google.serper.dev/search", method="POST",
+                                     data=json.dumps({"q": q, "gl": "in" if india else "us", "num": 10}).encode(),
+                                     headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            res = json.loads(r.read().decode())
+    except Exception as e:
+        return {"ok": False, "error": f"search failed: {str(e)[:120]}"}
+    ckey = re.sub(r"[^a-z0-9]", "", _company_key(company))
+    people, seen = [], set()
+    for x in res.get("organic", []):
+        title, snip, link = x.get("title", ""), x.get("snippet", ""), x.get("link", "")
+        name, _, headline = title.partition(" - ")
+        name = name.strip()
+        headline = re.sub(r"\s*\|\s*LinkedIn.*$", "", headline).strip(" .|")
+        blob = f"{title} {snip}"
+        if not name or name.lower() in seen or len(name) > 60:
+            continue
+        if ckey and ckey not in re.sub(r"[^a-z0-9]", "", blob.lower()):
+            continue                                         # someone at another company
+        if not _TA_WORDS.search(blob):
+            continue
+        if re.search(r"\b(?:ex|former|formerly|previously)\b[\s-]*(?:@|at\s+)?" + re.escape(name_q.split()[0]), blob, re.I):
+            continue                                         # used to work there
+        rank = next((rk for rx, rk in _TA_RANK if rx.search(headline or blob)), 5)
+        seen.add(name.lower())
+        people.append({"name": name, "title": headline[:110], "url": link, "rank": rank,
+                       "search_url": "https://www.linkedin.com/search/results/people/?" +
+                                     urllib.parse.urlencode({"keywords": f"{name} {name_q}"})})
+    people.sort(key=lambda d: d["rank"])
+    credits = None
+    try:
+        with urllib.request.urlopen(urllib.request.Request("https://google.serper.dev/account",
+                                                           headers={"X-API-KEY": SERPER_API_KEY}), timeout=15) as r:
+            credits = json.loads(r.read().decode()).get("balance")
+    except Exception:
+        pass
+    return {"ok": True, "people": people[:8], "city": city, "india": india, "query": q, "credits_left": credits}
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 #  RE-VETTING STORED RESULTS  (still live? still passes every rule? direct link found?)
 # ═══════════════════════════════════════════════════════════════════════════
 
+_COMPANY_ALIASES = {"aws": "amazon", "amazonwebservices": "amazon", "amazonwebservicesaws": "amazon", "amazonlab126": "amazon",
+                    "lab126": "amazon", "amazondevelopmentcentre": "amazon", "amazondevelopmentcenter": "amazon"}
+
+
 def _company_key(name: str) -> str:
     words = [w for w in re.sub(r"[^a-z0-9 ]+", " ", (name or "").lower()).split() if w not in _SLUG_STOP]
-    return "".join(words) or re.sub(r"\W+", "", (name or "").lower())
+    k = "".join(words) or re.sub(r"\W+", "", (name or "").lower())
+    k = re.sub(r"(?<=.{3})(?:careers?|jobs|hiring)$", "", k)            # "Bjakcareer" (board token) = "Bjak"
+    return _COMPANY_ALIASES.get(k, "amazon" if k.startswith("amazon") else k)
 
 
 MAX_ROLES_PER_COMPANY = int(os.environ.get("MAX_ROLES_PER_COMPANY", "2"))
@@ -3595,10 +5143,34 @@ def enforce_company_cap(conn: sqlite3.Connection, cap: int = MAX_ROLES_PER_COMPA
         for r in rs[cap:]:
             if r["status"] in ("saved", "applied"):
                 continue
+            u = conn.execute("SELECT direct_apply_url FROM jobs WHERE id=?", (r["id"],)).fetchone()
             conn.execute("DELETE FROM jobs WHERE id=?", (r["id"],))
+            if u and u[0]:                     # not 'seen' — it can come back when one of this company's slots frees up
+                nu = norm_url(u[0])
+                conn.execute("DELETE FROM seen_jobs WHERE url=?", (nu,))
+                conn.execute("INSERT OR REPLACE INTO rejected_urls (url, reason, at) VALUES (?,?,?)",
+                             (nu, f"company cap ({cap} shown)", now_utc()))
             removed += 1
     conn.commit()
     return removed
+
+
+AUTHOR_FEED_POSTS = int(os.environ.get("AUTHOR_FEED_POSTS", "4"))
+
+
+def _author_key(post: dict) -> str:
+    """One id per human: LinkedIn profile slug (from the profile or post URL), Reddit / X handle."""
+    src = str(post.get("source", ""))
+    for u in (post.get("poster_url") or "", post.get("post_url") or ""):
+        m = re.search(r"linkedin\.com/in/([^/?#]+)", u) or re.search(r"linkedin\.com/posts/([^/?#_]+)_", u)
+        if m:
+            return "li:" + urllib.parse.unquote(m.group(1)).lower()
+        m = re.search(r"(?:x|twitter)\.com/([A-Za-z0-9_]{2,15})/status", u)
+        if m:
+            return "x:" + m.group(1).lower()
+    if src.startswith("Reddit") and post.get("poster_name"):
+        return "reddit:" + post["poster_name"].lower()
+    return ""
 
 
 def ingest_posts(conn: sqlite3.Connection, rules: dict, fns, per_source: dict | None = None) -> tuple[int, dict]:
@@ -3619,24 +5191,73 @@ def ingest_posts(conn: sqlite3.Connection, rules: dict, fns, per_source: dict | 
                     ok_post, why = False, "author is a job-seeker"
                 if ok_post and head is not None and not _POSTER_TITLE.search(head):
                     ok_post, why = False, "author is not a founder / recruiter / engineer"
-                if ok_post and head is not None and (_FEED_HEADLINE.search(head) or is_staffing_company(head, rules)):
+                if ok_post and head is not None and _feed_or_agency(head, rules):
                     ok_post, why = False, "job-feed / agency author"
                 akey = post.get("poster_name", "") or post.get("poster_url", "")
                 if ok_post and akey and conn.execute("SELECT COUNT(*) FROM posts WHERE poster_name=? AND source=?",
                                                      (akey, post.get("source", ""))).fetchone()[0] >= 3:
                     ok_post, why = False, "author already has 3 posts"
+                # rule 8b — hiring, not sharing: judge the author by their posting history, not one post
+                hk = _author_key(post)
+                if hk and post.get("post_url") and _HIRING_RE.search((post.get("post_text") or "").lower()):
+                    conn.execute("INSERT OR IGNORE INTO author_posts (akey, post_url, hiring, at) VALUES (?,?,1,?)",
+                                 (hk, post["post_url"], now_utc()))
+                    conn.commit()
+                if ok_post and hk:
+                    since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+                    n_hiring = conn.execute("SELECT COUNT(*) FROM author_posts WHERE akey=? AND hiring=1 AND at>=?", (hk, since)).fetchone()[0]
+                    if n_hiring >= AUTHOR_FEED_POSTS:
+                        ok_post, why = False, f"job-feed account ({n_hiring} different hiring posts in 30 days)"
+                if ok_post and str(post.get("source", "")).startswith("Reddit") and reddit_author_is_feed(post.get("poster_name", "")):
+                    ok_post, why = False, "job-feed account (most of the author's recent posts are job ads)"
                 if not ok_post:
                     post_rejects[why[:40]] = post_rejects.get(why[:40], 0) + 1
                     continue
                 try:
                     if insert_post(conn, post):
                         posts_added += 1
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"  [post insert ✗] {post.get('post_url', '')[:70]} → {exc}")
         except Exception as exc:
             print(f"  [!] {fn.__name__} failed: {exc}")
     print(f"[post rejects] {sorted(post_rejects.items(), key=lambda x: -x[1])[:8]}")
     return posts_added, post_rejects
+
+
+def _ashby_countries(j: dict) -> list[str]:
+    out: list[str] = []
+    for a in [j.get("address")] + [x.get("address") for x in (j.get("secondaryLocations") or []) if isinstance(x, dict)]:
+        c = ((a or {}).get("postalAddress") or {}).get("addressCountry") or ""
+        if c and c not in out:
+            out.append(c)
+    return out
+
+
+_ASHBY_BOARD: dict[str, list] = {}
+
+
+def _ats_remote_scope(url: str) -> str:
+    """Countries a 'Remote' posting is actually limited to, read from the job system's own data
+    (BambooHR atsLocation, Lever country, Ashby address + secondary locations). '' when none is given."""
+    u = urllib.parse.urlparse(url or "")
+    host, segs = u.netloc.lower(), [x for x in u.path.split("/") if x]
+    try:
+        if host.endswith(".bamboohr.com") and len(segs) >= 2 and segs[0] == "careers":
+            d = http_get(f"https://{host}/careers/{segs[1]}/detail", timeout=15, quiet=True)
+            a = ((((d or {}).get("result") or {}).get("jobOpening") or {}).get("atsLocation") or {}) if isinstance(d, dict) else {}
+            return ", ".join(x for x in (a.get("city"), a.get("state"), a.get("country")) if x)
+        if host == "jobs.lever.co" and len(segs) >= 2:
+            d = http_get(f"https://api.lever.co/v0/postings/{segs[0]}/{segs[1]}", timeout=15, quiet=True)
+            return (d.get("country") or "") if isinstance(d, dict) else ""
+        if host == "jobs.ashbyhq.com" and len(segs) >= 2:
+            if segs[0] not in _ASHBY_BOARD:
+                d = http_get(f"https://api.ashbyhq.com/posting-api/job-board/{segs[0]}", timeout=20, quiet=True)
+                _ASHBY_BOARD[segs[0]] = (d.get("jobs") or []) if isinstance(d, dict) else []
+            j = next((x for x in _ASHBY_BOARD[segs[0]] if segs[1] in (x.get("jobUrl") or "") or x.get("id") == segs[1]), None)
+            return ", ".join(_ashby_countries(j)) if j else ""
+    except Exception:
+        return ""
+    return ""
 
 
 def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: float = 24) -> dict:
@@ -3654,9 +5275,15 @@ def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: floa
         okh, whyh = passes_hard_filters(r["title"], r["company"], r["direct_apply_url"], "", rules)
         if not okh:
             return r, None, whyh
-        if r["posted_date"] and not str(r["discovery_source"]).startswith("ats:") and (days_ago(r["posted_date"]) or 0) > 60:
-            return r, None, "stale posting (> 60 days old)"
+        if r["posted_date"] and (days_ago(r["posted_date"]) or 0) > rules.get("freshness", {}).get("max_age_days", 40):
+            return r, None, f"stale posting (opened {r['posted_date']})"
         loc = r["location"] if r["location"] and r["location"] != "Remote / not stated" else ""
+        if _vague_remote(loc) and "remote" in (loc or r["location"] or "").lower():
+            scope = _ats_remote_scope(r["direct_apply_url"])     # "Remote" that the job system limits to some country
+            if scope:
+                loc = f"Remote ({scope})"
+        if r["posted_date"]:                       # verified when it was stored (job systems whose page has no date)
+            _POSTED_CACHE.setdefault(r["direct_apply_url"], r["posted_date"][:10])
         j = _job(r["company"], r["title"], r["direct_apply_url"], "revet", rules, location=loc, need_fetch=True,
                  salary=r["salary"], date=r["posted_date"])
         try:
@@ -3706,6 +5333,16 @@ def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: floa
     return {"checked": len(rows), "removed": removed, "updated": updated, "why": reasons}
 
 
+def purge_posts_once(conn: sqlite3.Connection, tag: str = "posts_purge_2026_11_24") -> None:
+    """User asked to wipe every stored post once so only posts passing the full-text rules come back."""
+    if conn.execute("SELECT 1 FROM kv WHERE k=?", (tag,)).fetchone():
+        return
+    n = conn.execute("DELETE FROM posts").rowcount
+    conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?,?)", (tag, now_utc()))
+    conn.commit()
+    print(f"[purge] removed all {n} stored posts (one-time clean slate)")
+
+
 def revet_existing_posts(rules: dict) -> int:
     conn = get_db()
     rows = conn.execute("SELECT * FROM posts WHERE status='new'").fetchall()
@@ -3714,7 +5351,7 @@ def revet_existing_posts(rules: dict) -> int:
         ok, _ = vet_post(dict(r), rules)
         head = r["poster_role"] or ""
         if ok and r["source"] in ("LinkedIn", "X/Twitter") and head and head != "Company page":
-            if (not _POSTER_TITLE.search(head)) or _FEED_HEADLINE.search(head) or is_staffing_company(head, rules) \
+            if (not _POSTER_TITLE.search(head)) or _feed_or_agency(head, rules) \
                     or re.search(r"executive search|consultanc|staffing|recruitment (?:firm|agency)|open to (?:new )?opportunit", head.lower()):
                 ok = False
         if not ok:
@@ -3768,14 +5405,20 @@ _STATIC_SHIM = r"""<style>#scanAllBtn,#syncBtn,button[onclick="toggleScan()"]{di
     const u=String(url);
     if(!u.startsWith('/api/')) return origFetch(url,opts);
     await ready; const m=marks();
-    if(u==='/api/jobs') return json(DATA.jobs.map(j=>({...j,status:m['j'+j.job_hash]||'new'})));
+    if(u==='/api/jobs'){ const del=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]'));
+      return json(DATA.jobs.map(j=>({...j,status:del.has(j.direct_apply_url)?'deleted':(m['j'+j.job_hash]||'new')}))); }
     if(u==='/api/posts') return json(DATA.posts.map(p=>({...p,status:m['p'+p.post_hash]||'new'})));
     if(u==='/api/startups') return json((DATA.startups||[]).map(s=>({...s,status:m['s'+s.key]||'new'})));
     if(u==='/api/meta') return json(DATA.meta.discovery||{});
     if(u==='/api/status'){ const b=JSON.parse(opts.body);
-      if(b.type==='startup'){ m['s'+b.id]=b.status; LS.setItem('jh_marks',JSON.stringify(m)); return json({ok:true}); }
+      const ts=JSON.parse(LS.getItem('jh_mark_ts')||'{}'), now=Date.now();      // when each mark changed: the newest wins when devices sync
+      const done=()=>{ LS.setItem('jh_mark_ts',JSON.stringify(ts)); if(window.__jhSyncSoon) window.__jhSyncSoon(); return json({ok:true}); };
+      if(b.type==='startup'){ m['s'+b.id]=b.status; ts['s'+b.id]=now; LS.setItem('jh_marks',JSON.stringify(m)); return done(); }
       const row=(b.type==='post'?DATA.posts:DATA.jobs).find(r=>r.id===b.id);
-      if(row){ m[(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash)]=b.status; LS.setItem('jh_marks',JSON.stringify(m)); } return json({ok:true}); }
+      if(row){ const k=(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash); m[k]=b.status; ts[k]=now; LS.setItem('jh_marks',JSON.stringify(m));
+        if(b.type!=='post'){ const d=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]'));
+          if(b.status==='deleted') d.add(row.direct_apply_url); else d.delete(row.direct_apply_url);
+          ts['u'+row.direct_apply_url]=now; LS.setItem('jh_deleted_urls',JSON.stringify([...d])); } } return done(); }
     if(u==='/api/stats') return json({total_jobs:DATA.jobs.length,last_scan:{finished_at:DATA.meta.generated_at},scan:{running:false}});
     if(u==='/api/scan-status') return json({running:false,stage:''});
     return json({ok:true,started:false});
@@ -3801,14 +5444,20 @@ _STATIC_SHIM_OPEN = r"""<style>#scanAllBtn,#syncBtn,button[onclick="toggleScan()
     const u=String(url);
     if(!u.startsWith('/api/')) return origFetch(url,opts);
     await ready; const m=marks();
-    if(u==='/api/jobs') return json(DATA.jobs.map(j=>({...j,status:m['j'+j.job_hash]||'new'})));
+    if(u==='/api/jobs'){ const del=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]'));
+      return json(DATA.jobs.map(j=>({...j,status:del.has(j.direct_apply_url)?'deleted':(m['j'+j.job_hash]||'new')}))); }
     if(u==='/api/posts') return json(DATA.posts.map(p=>({...p,status:m['p'+p.post_hash]||'new'})));
     if(u==='/api/startups') return json((DATA.startups||[]).map(s=>({...s,status:m['s'+s.key]||'new'})));
     if(u==='/api/meta') return json(DATA.meta.discovery||{});
     if(u==='/api/status'){ const b=JSON.parse(opts.body);
-      if(b.type==='startup'){ m['s'+b.id]=b.status; LS.setItem('jh_marks',JSON.stringify(m)); return json({ok:true}); }
+      const ts=JSON.parse(LS.getItem('jh_mark_ts')||'{}'), now=Date.now();      // when each mark changed: the newest wins when devices sync
+      const done=()=>{ LS.setItem('jh_mark_ts',JSON.stringify(ts)); if(window.__jhSyncSoon) window.__jhSyncSoon(); return json({ok:true}); };
+      if(b.type==='startup'){ m['s'+b.id]=b.status; ts['s'+b.id]=now; LS.setItem('jh_marks',JSON.stringify(m)); return done(); }
       const row=(b.type==='post'?DATA.posts:DATA.jobs).find(r=>r.id===b.id);
-      if(row){ m[(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash)]=b.status; LS.setItem('jh_marks',JSON.stringify(m)); } return json({ok:true}); }
+      if(row){ const k=(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash); m[k]=b.status; ts[k]=now; LS.setItem('jh_marks',JSON.stringify(m));
+        if(b.type!=='post'){ const d=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]'));
+          if(b.status==='deleted') d.add(row.direct_apply_url); else d.delete(row.direct_apply_url);
+          ts['u'+row.direct_apply_url]=now; LS.setItem('jh_deleted_urls',JSON.stringify([...d])); } } return done(); }
     if(u==='/api/stats') return json({total_jobs:DATA.jobs.length,last_scan:{finished_at:DATA.meta.generated_at},scan:{running:false}});
     if(u==='/api/scan-status') return json({running:false,stage:''});
     return json({ok:true,started:false});
@@ -3832,11 +5481,11 @@ def export_static(outdir: str) -> bool:
     """Write index.html + data.enc.json (+ vercel.json / robots.txt) to `outdir`."""
     password = os.environ.get("DASH_PASSWORD", "")      # empty → open (unencrypted) dashboard
     conn = get_db()
-    jobs = [dict(r) for r in conn.execute("SELECT * FROM jobs WHERE link_type!='board' ORDER BY match_score DESC, id DESC")]
+    jobs = collapse_duplicates(attach_li(conn, [dict(r) for r in conn.execute("SELECT * FROM jobs WHERE link_type!='board' ORDER BY match_score DESC, id DESC")]))
     posts = [dict(r) for r in conn.execute("SELECT * FROM posts ORDER BY id DESC")]
     startups = [{**json.loads(r["data"]), "key": r["key"], "score": r["score"]} for r in conn.execute(
-        "SELECT key, data, score FROM startups WHERE funded_on >= ? ORDER BY score DESC, funded_on DESC",
-        ((datetime.now() - timedelta(days=183)).strftime("%Y-%m-%d"),))]
+        "SELECT key, data, score, funded_on FROM startups ORDER BY score DESC, funded_on DESC LIMIT 8000")
+        if startup_visible(json.loads(r["data"]), r["funded_on"])]
     last = conn.execute("SELECT finished_at FROM scan_runs WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
     conn.close()
     meta = {"generated_at": now_utc(), "last_scan": (last["finished_at"] if last else ""), "jobs": len(jobs), "posts": len(posts),
@@ -3866,6 +5515,16 @@ SCAN_STATE: dict = {"running": False, "stage": "", "started": None, "summary": N
 MAX_VERIFY_PER_SCAN = int(os.environ.get("MAX_VERIFY_PER_SCAN", "400"))
 SCAN_MODE = os.environ.get("SCAN_MODE", "full").lower()      # "light" = job APIs only (fast); "full" = + LinkedIn, careers pages, Apify
 REJECT_RECHECK_DAYS = 3
+_TEMP_REJECT = re.compile(r"unreadable|rate limit|could not be verified|board-only|no company link|timed? ?out|company cap|"
+                          r"company pays|company posting|not found \(board|unreachable", re.I)
+
+
+def _recheck_after(reason: str) -> float:
+    """Days before a rejected URL is read again: temporary reasons soon, rule decisions (experience, stack,
+    location, seniority …) after a month — they don't change; a rules change clears the table anyway."""
+    if "unreadable" in reason:
+        return 0.5
+    return REJECT_RECHECK_DAYS if _TEMP_REJECT.search(reason) else 30
 
 
 def _stage(msg: str) -> None:
@@ -3936,6 +5595,33 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     _SCRAPE_BUDGET["left"] = int(os.environ.get("SCRAPE_BUDGET", "80"))
     rules = load_rules()
     conn = get_db()
+    if _kv_get("pay_fix") != "v1":                     # undo pay judgements made on too-generic company names
+        for tok in ("imc", "safe", "plane", "agency", "diagrid", "truveta", "xometry", "broccoli", "tether", "tru"):
+            conn.execute("DELETE FROM kv WHERE k=?", ("sal:" + tok,))
+            conn.execute("DELETE FROM seen_jobs WHERE url LIKE ?", (f"%/{tok}/%",))
+            conn.execute("DELETE FROM seen_jobs WHERE url LIKE ?", (f"%/{tok}-%",))
+        conn.commit()
+        _kv_set("pay_fix", "v1")
+    if _kv_get("rules_version") != "2026-11-25-py-java":    # stack / experience rules changed → re-judge URLs rejected under the old rules
+        conn.execute("DELETE FROM rejected_urls")
+        conn.commit()
+        _kv_set("rules_version", "2026-11-25-py-java")
+    if _kv_get("li_resolve_retry") != "v1":                 # new LinkedIn → career-page resolver: retry the 'no company link' rejects
+        conn.execute("DELETE FROM rejected_urls WHERE reason LIKE 'board-only%' OR (url LIKE '%linkedin.com/jobs%' AND reason LIKE 'opening date%')")
+        conn.commit()
+        _kv_set("li_resolve_retry", "v1")
+    if _kv_get("reject_fix") != "2026-11-27":            # rules fixed today: give these rejections a fresh read
+        conn.execute("DELETE FROM rejected_urls WHERE reason LIKE 'Senior role in JD body%' OR reason LIKE 'JD restricts hiring%' "
+                     "OR reason LIKE 'JD built on a stack outside yours%' OR reason LIKE 'opening date could not%' "
+                     "OR reason LIKE 'board-only%' OR reason LIKE 'company pays%'")
+        conn.commit()
+        _kv_set("reject_fix", "2026-11-27")
+    if _kv_get("token_pack") != _TOKEN_PACK_VERSION and _TOKEN_PACK.exists():   # ~98k public company boards (data/)
+        try:
+            import_token_pack(conn)
+            _kv_set("token_pack", _TOKEN_PACK_VERSION)
+        except Exception as exc:
+            print(f"  [token-pack ✗] {exc}")
     cur = conn.execute("INSERT INTO scan_runs (started_at) VALUES (?)", (now_utc(),))
     run_id = cur.lastrowid
     conn.commit()
@@ -3951,11 +5637,14 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
             collect_workday,             # Workday career sites (public JSON API, full JD)
             collect_huntyourtribe, collect_urbanodx, collect_jsguru,
             collect_remoteok, collect_remotive, collect_himalayas, collect_jobicy, collect_weworkremotely,
+            collect_linkedin_jobs,       # LinkedIn search → the company's own careers page (light: last 24 h only)
+            collect_enterprise_ats,      # Oracle HCM / Eightfold / Phenom / SuccessFactors (big companies)
+            collect_multi_company,       # Remote Rocketship India, Google Careers (+ Getro VC boards, Workable search on full scans)
         ]
         if SCAN_MODE == "full":
             collectors += [
                 collect_company_careers,     # grows the ATS board list + finds roles on career pages (browser)
-                collect_matcha, collect_hn_jobs, collect_linkedin_jobs, collect_working_nomads, collect_arbeitnow,
+                collect_matcha, collect_hn_jobs, collect_working_nomads, collect_arbeitnow,
                 collect_firecrawl_global, collect_career_pages,
             ]
 
@@ -3986,11 +5675,19 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
             skipped_seen += 1
             continue
         rj = conn.execute("SELECT at, reason FROM rejected_urls WHERE url=?", (nu,)).fetchone()
-        if rj and (days_ago(rj["at"]) or 0) < (0.5 if "unreadable" in (rj["reason"] or "") else REJECT_RECHECK_DAYS):
+        if rj and (days_ago(rj["at"]) or 0) < _recheck_after(rj["reason"] or ""):
             continue
         j["_nu"] = nu
+        j["_recheck"] = bool(rj)
         fresh.append(j)
-    fresh = _interleave(fresh)
+    try:
+        for j in candidates:
+            if not str(j.get("discovery_source", "")).startswith("ats:") and j.get("company") and len(j["company"]) > 2:
+                _disc_add(conn, j["company"], "", "jobboards", {})
+        conn.commit()
+    except Exception as exc:
+        print(f"  [!] job-board companies not recorded: {exc}")
+    fresh = _interleave([j for j in fresh if not j["_recheck"]]) + _interleave([j for j in fresh if j["_recheck"]])
     if len(fresh) > MAX_VERIFY_PER_SCAN:
         print(f"[verify] capping {len(fresh)} → {MAX_VERIFY_PER_SCAN} this scan (rest next scan)")
         fresh = fresh[:MAX_VERIFY_PER_SCAN]
@@ -4033,6 +5730,24 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
             except Exception:
                 pass
     _stage(f"saving {len(accepted)} jobs")
+    if SERPER_API_KEY or TAVILY_API_KEY:
+        conn.commit()                                  # pay lookups write to kv on their own connection
+        keep, pay_rejected = [], []
+        for job in accepted:
+            india = not re.search(r"remote|worldwide|anywhere", job.get("location", "") or "", re.I) or "india" in (job.get("location", "") or "").lower()
+            if india and not job.get("salary"):
+                est = company_sde_salary(job["company"])
+                if est is not None and est < SALARY_FLOOR_EST:
+                    why = f"company pays ~{int(est)} LPA (below {int(SALARY_FLOOR_EST)})"
+                    rejects[why] = rejects.get(why, 0) + 1
+                    pay_rejected.append((norm_url(job["direct_apply_url"]), why, now_utc()))   # remembered below
+                    continue
+                if est is not None:
+                    job["notes"] = (job.get("notes", "") + f" Typical SDE pay at {job['company']}: ~{est} LPA (from search results).").strip()
+            keep.append(job)
+        accepted = keep
+        conn.executemany("INSERT OR REPLACE INTO rejected_urls (url, reason, at) VALUES (?,?,?)", pay_rejected)  # not re-read every scan
+        conn.commit()
     for job in accepted:
         try:
             company_contacts = build_contacts(conn, job["company"], use_search=contact_searches < 12)
@@ -4062,9 +5777,19 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
 
     # 5. posts (founders / recruiters / TA — never staffing feeds) --------------
     _stage("collecting hiring posts")
-    post_fns = (collect_tal_club, collect_hiring_sheet, collect_hn_hiring, collect_reddit_posts, collect_linkedin_posts)
+    post_fns = (collect_techreferrals, collect_tal_club, collect_hiring_sheet, collect_hn_hiring, collect_reddit_posts, collect_onlyhiring,
+                collect_linkedin_gnews)
+    if fc_search_available():                          # Firecrawl search only exists with a cloud key; without one it always returned 0
+        post_fns += (collect_linkedin_posts,)
     if SCAN_MODE == "full":
         post_fns += (collect_linkedin_companies, collect_linkedin_search, collect_linkedin_apify)
+    purge_posts_once(conn)
+    if _due("startups_revalidated_at", 20):            # once a day: roles must still be open on the live board
+        try:
+            revalidate_startups(rules)
+            _kv_set("startups_revalidated_at", now_utc())
+        except Exception as exc:
+            print(f"  [!] startup re-validation failed: {exc}")
     posts_added, post_rejects = ingest_posts(conn, rules, post_fns, per_source)
 
     if not custom_urls and (SCAN_MODE == "discovery" or (SCAN_MODE == "full" and _due("discovery_run", 23))):
@@ -4084,7 +5809,94 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
+        if _kv_get("jobs_rejudged") != "v-2026-11-29-contract-stack":
+            revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
+            _kv_set("jobs_rejudged", "v-2026-11-29-contract-stack")
+        else:
+            revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
+        conn.commit()
+        revet_existing_posts(rules)                     # posts are re-judged with the current rules on every run
+        try:
+            fix_oracle_jobs()                           # real employer names, no test pods, one row per requisition
+        except Exception as exc:
+            print(f"  [!] Oracle job cleanup failed: {exc}")
+        try:
+            enrich_li_companies()                       # LinkedIn company ids → filtered recruiter / manager searches on job cards
+        except Exception as exc:
+            print(f"  [!] LinkedIn company lookup failed: {exc}")
+        conn = get_db()
+        cut = 0
+        for r in conn.execute("SELECT id, experience_req, title FROM jobs WHERE status NOT IN ('applied','saved')").fetchall():
+            if re.search(r"java\s*(?:/|\+|&|and)?\s*(?:react\s*)?full[\s-]?stack|java\s*fullstack|full[\s-]?stack[\s\-–(:/,]*java\b", (r["title"] or "").lower()) or \
+                    re.search(r"\bgolang\b|\(\s*go\b|\bgo\s*(?:&|/|\+|,|and\b|developer|engineer|lang\b|backend)", (r["title"] or "").lower()):
+                conn.execute("DELETE FROM jobs WHERE id=?", (r["id"],))      # Java full-stack / Go titles — never your stack
+                cut += 1
+                continue
+            mm = re.match(r"\s*(\d+)", r["experience_req"] or "")
+            if mm and int(mm.group(1)) > rules.get("experience", {}).get("max_min_years", 3):
+                conn.execute("DELETE FROM jobs WHERE id=?", (r["id"],))
+                cut += 1
+        for r in conn.execute("SELECT id, apply_email FROM jobs WHERE IFNULL(apply_email,'')!='' AND status NOT IN ('applied','saved')").fetchall():
+            if any(bm in r["apply_email"].lower() for bm in _BAD_MAIL):
+                conn.execute("DELETE FROM jobs WHERE id=?", (r["id"],))         # accessibility / help-desk address, not an apply e-mail
+                cut += 1
+        conn.commit()
+        conn.close()
+        print(f"[prune] removed {cut} stored jobs whose minimum experience is above your limit (or wrong stack / help-desk e-mail)")
+        c3 = get_db()
+        undated = c3.execute("SELECT id, direct_apply_url, discovery_source, notes FROM jobs WHERE status NOT IN ('applied','saved') "
+                             "AND IFNULL(posted_date,'')='' LIMIT 200").fetchall()
+        c3.close()
+        tries = json.loads(_kv_get("date_tries") or "{}")
+        found = [(r, posting_date(r["direct_apply_url"], "", r["discovery_source"] or "")) for r in undated]
+        c3 = get_db()
+        dated = dropped = 0
+        maxd = rules.get("freshness", {}).get("max_age_days", 40)
+        for r, d in found:
+            k = str(r["id"])
+            if d:
+                if (days_ago(d) or 0) > maxd:
+                    c3.execute("DELETE FROM jobs WHERE id=?", (r["id"],))
+                    dropped += 1
+                else:
+                    c3.execute("UPDATE jobs SET posted_date=? WHERE id=?", (d, r["id"]))
+                    dated += 1
+                tries.pop(k, None)
+            else:
+                tries[k] = tries.get(k, 0) + 1
+                if tries[k] >= 3:                         # three scans in a row with no verifiable date → drop
+                    c3.execute("DELETE FROM jobs WHERE id=?", (r["id"],))
+                    dropped += 1
+                    tries.pop(k, None)
+        c3.commit()
+        c3.close()
+        _kv_set("date_tries", json.dumps(tries))
+        print(f"[dates] undated {len(undated)} · dated {dated} · removed {dropped} (old or unverifiable 3×)")
+        if SERPER_API_KEY or TAVILY_API_KEY:                  # stored India jobs with no stated pay: check the company
+            c2 = get_db()
+            rows = c2.execute("SELECT id, company, location, notes FROM jobs WHERE status NOT IN ('applied','saved') "
+                              "AND IFNULL(salary,'')='' AND IFNULL(notes,'') NOT LIKE '%Typical SDE pay%' AND IFNULL(notes,'') NOT LIKE '%pay: unknown%' LIMIT 300").fetchall()
+            c2.close()
+            decisions = []                                    # look everything up first (lookups write to kv) …
+            for r in rows:
+                loc = (r["location"] or "").lower()
+                if re.search(r"remote|worldwide|anywhere", loc) and "india" not in loc:
+                    continue
+                decisions.append((r, company_sde_salary(r["company"])))
+            c2 = get_db()                                     # … then write in one transaction
+            low_pay = 0
+            for r, est in decisions:
+                if est is not None and est < SALARY_FLOOR_EST:
+                    c2.execute("DELETE FROM jobs WHERE id=?", (r["id"],))
+                    low_pay += 1
+                elif est is not None:
+                    c2.execute("UPDATE jobs SET notes=? WHERE id=?", (((r["notes"] or "") + f" Typical SDE pay at {r['company']}: ~{est} LPA.").strip(), r["id"]))
+                else:
+                    c2.execute("UPDATE jobs SET notes=? WHERE id=?", (((r["notes"] or "") + " Company pay: unknown.").strip(), r["id"]))
+            c2.commit()
+            c2.close()
+            print(f"[pay] checked {len(decisions)} · removed {low_pay} stored jobs at companies paying under {SALARY_FLOOR_EST:g} LPA")
+        conn = get_db()
         conn.execute("DELETE FROM jobs WHERE link_type='board' AND status!='applied' AND IFNULL(apply_email,'')=''")
         conn.commit()
     except Exception as exc:
@@ -4106,6 +5918,8 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
                "candidates": len(candidates), "jd_read": len(fresh), "sources": per_source,
                "rejected": dict(top), "post_rejects": post_rejects}
     print(f"[scan complete] {summary}")
+    if SCAN_MODE == "full" and not custom_urls:
+        _kv_set("last_full_scan", now_utc())          # a full scan starting < 2 h later skips its Serper searches
     return summary
 
 
@@ -4241,11 +6055,15 @@ def _startup_roles(name: str, website: str, careers: str, rules: dict) -> dict:
         for kind in ("greenhouse", "lever", "ashby", "workable", "recruitee", "smartrecruiters", "bamboohr", "breezy", "keka", "zoho"):
             boards.append((kind, st))
     for kind, token in boards:
+        if not board_belongs(name, website, f"{kind}:{token}"):
+            continue
         posts = _ats_postings(kind, token)
         if not posts:
             continue
-        dev = [{"title": t, "url": u, "location": loc} for t, u, loc in posts
-               if u and title_relevant(t) and passes_hard_filters(t, name, u, "", rules)[0] and location_ok(loc or "", rules)[0]]
+        dev = [{"title": t, "url": u, "location": loc, "posted": _ATS_DATES.get(u, "")} for t, u, loc in posts
+               if u and title_relevant(t) and passes_hard_filters(t, name, u, "", rules)[0]
+               and not re.search(r"analyst|\btest\b|qa\b|sdet|support|sales|designer", t, re.I)
+               and not (_ATS_DATES.get(u) and (days_ago(_ATS_DATES[u]) or 0) > 365)]
         conn = get_db()
         try:
             if kind in ("greenhouse", "lever", "ashby", "keka", "zoho"):
@@ -4267,6 +6085,10 @@ def _startup_score(d: dict) -> int:
     d["tech"] = bool(_TECH_SECTORS.search(f"{d.get('sector', '')} {d.get('subsector', '')} {d.get('description', '')[:200]}"))
     sc += 2 if d["tech"] else 0
     sc += 1 if re.search(r"seed|series a|series b|pre-series", d.get("round", ""), re.I) else 0
+    n = (d.get("size") or {}).get("count") or 0
+    d["small"] = bool(n and n <= 50)
+    d["tiny"] = bool(n and n < 30)
+    sc += 2 if d["tiny"] else 1 if d["small"] else 0
     return min(sc, 10)
 
 
@@ -4284,6 +6106,8 @@ def _enrich_startup(d: dict, rules: dict) -> dict:
     if d.get("li_slug"):
         _li_register_company(d["li_slug"], d["name"])
         posts, _code = _li_company_page_posts(d["li_slug"])
+        if d["li_slug"] in _LI_SIZE:
+            d["size"] = _LI_SIZE[d["li_slug"]]
         for p in posts or []:
             if _HIRING_RE.search(p["text"][:600]) and re.search(r"engineer|developer|sde|full[\s-]?stack|front[\s-]?end|back[\s-]?end", p["text"], re.I):
                 d["hiring_posts"].append({"url": p["post_url"], "date": p["date"], "text": p["text"][:280]})
@@ -4321,7 +6145,7 @@ def collect_funded_startups(rules: dict) -> int:
                          (k, r["name"], r["funded_on"], json.dumps(r), now_utc()))
     conn.commit()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-    todo = conn.execute("SELECT key, data FROM startups WHERE enriched_at='' OR enriched_at < ? ORDER BY (enriched_at='') DESC, funded_on DESC LIMIT ?",
+    todo = conn.execute("SELECT key, data FROM startups WHERE (enriched_at='' OR enriched_at < ?) AND funded_on != '' ORDER BY (enriched_at='') DESC, funded_on DESC LIMIT ?",
                         (cutoff, STARTUP_ENRICH_PER_RUN)).fetchall()
     conn.close()
 
@@ -4346,11 +6170,136 @@ def collect_funded_startups(rules: dict) -> int:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+#  TECHREFERRALS.IN  — hiring posts by real employees / recruiters / founders (LinkedIn + X), with the poster's
+#  profile and/or e-mail. Public pages (robots.txt allows them; /api/ and /go/ are never touched).
+# ═══════════════════════════════════════════════════════════════════════════
+TR_BASE = "https://techreferrals.in"
+_TR_TITLE_OUT = re.compile(r"\b(?:senior|sr\.?|staff|principal|lead|architect|manager|head|director|vp|intern(?:ship)?|trainee|fresher|"
+                           r"data scientist|devops|sre|qa|test|ios|android|flutter|\.net|golang|php|salesforce|sap|mainframe|"
+                           r"security|network|embedded|hardware|designer|analyst|support|sales|marketing|recruiter)\b", re.I)
+_TR_FOUNDERS = ("harshit-jain", "akshita-kejriwal")
+
+
+def _tr_get(path: str) -> str:
+    time.sleep(0.5)
+    return http_get_text(TR_BASE + path, 25, quiet=True) or ""
+
+
+def _tr_list(category: str, pages: int, seen: set) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for pg in range(1, pages + 1):
+        h = _tr_get(f"/?category={urllib.parse.quote_plus(category)}&page={pg}")
+        found = re.findall(r'"url":"https://techreferrals\.in/p/([0-9a-f-]{36})","name":"([^"]+)"', h)
+        if not found:
+            break
+        fresh = [(i, n) for i, n in found if i not in seen]
+        out.extend(fresh)
+    return out
+
+
+def _tr_post(pid: str, name: str, rules: dict) -> dict | None:
+    h = _tr_get(f"/p/{pid}")
+    if not h:
+        return None
+    node = None
+    for m in re.finditer(r'<script type="application/ld\+json">(.*?)</script>', h, re.S):
+        try:
+            d = json.loads(m.group(1))
+        except ValueError:
+            continue
+        for n in (d.get("@graph") if isinstance(d, dict) and "@graph" in d else [d]):
+            if isinstance(n, dict) and n.get("@type") in ("JobPosting", "SocialMediaPosting"):
+                node = n
+    if not node:
+        return None
+    page = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", re.sub(r"<script.*?</script>|<style.*?</style>", "", h, flags=re.S)))
+    seg = page[page.find("Posted by"):] if "Posted by" in page else ""
+    seg = seg.split("Open original post")[0].split("Check it’s real")[0]
+    glance = re.search(r"At a glance (.*?)(?:Posted \d|Total Experience|Looking for|Check it|How to reach out)", page)
+    reach = re.search(r"How to reach out:\s*(.{10,400}?)(?:\s{2,}|Open original post|Contributed by| [A-Z][\w.+#]+(?: [A-Z][\w.+#]+){0,2} [A-Z][\w.+#]+ [A-Z][\w.+#]+ )", page)
+    desc = _html_to_text(htmllib.unescape(node.get("description", "") or ""))
+    org = ((node.get("hiringOrganization") or node.get("about") or {}) or {}).get("name", "")
+    headline = node.get("headline") or node.get("title") or name
+    au = node.get("author") or {}
+    poster_name = htmllib.unescape(au.get("name") or "").strip()
+    prof = (au.get("url") or "").strip()
+    if not prof:
+        links = re.findall(r'href="(https://www\.linkedin\.com/in/[^"]+)"', h)
+        prof = next((u for u in links if not any(f in u for f in _TR_FOUNDERS)), "")
+    if not poster_name:
+        wm = re.search(r"Who posted this opening\s+\S\s+(.+?)\s+Posted by", page)
+        poster_name = wm.group(1).strip() if wm else ""
+    if not poster_name:
+        pm = re.search(r"Posted by (?:an? )?(.{3,60}?) (?:Verified|at |Human|Talent|Recruit|HR|Founder|Co-?founder|CEO|CTO|Engineering|Senior|Software)", page)
+        poster_name = pm.group(1).strip() if pm else ""
+    role = ""
+    if "Who posted this opening" in page and not au.get("name"):
+        rm = re.search(r"Posted by (an? [^.]{3,50}?) (?:Verified|Hiring contact|Email|$)", page[page.find("Who posted this opening"):])
+        role = (rm.group(1) if rm else "employee")
+    elif poster_name and poster_name in seg:
+        role = seg.split(poster_name, 1)[1].strip()[:70]
+        role = re.split(r"\s{1,}(?:%s|is hiring|are hiring|At a glance)" % re.escape(org or "@@"), role)[0].strip()
+    skills = node.get("keywords") or ""
+    emails = [e for e in re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", (reach.group(1) if reach else "") + " " + desc + " " + seg)
+              if not e.lower().endswith(("techreferrals.in", ".png", ".webp"))]
+    orig = node.get("isBasedOn") or next(iter(re.findall(r'href="(https://www\.linkedin\.com/feed/update/[^"]+)"', h)), "")
+    parts = [f"{headline}.", desc]
+    if glance:
+        parts.append("At a glance: " + glance.group(1).replace("Experience ", "Experience: ").replace("Pay ", "Pay: ").replace("Where ", "Location: ").strip())
+    if poster_name:
+        parts.append(f"Posted by {poster_name}" + (f", {role}" if role else "") + ".")
+    reach_txt = (reach.group(1).strip() if reach else "")
+    if reach_txt:
+        parts.append("How to reach out: " + reach_txt)
+    if emails and not any(e in reach_txt for e in emails):
+        parts.append(f"Email: {emails[0]}")
+    if prof:
+        parts.append(f"Reach out to {poster_name or 'the poster'} on LinkedIn: {prof}")
+    if skills:
+        parts.append("Skills: " + skills)
+    text = "\n".join(x for x in parts if x)
+    mloc = re.search(r"Location: ([^\n]+?)(?: Looking for|$)", text)
+    role = htmllib.unescape(role)
+    return {"source": "TechReferrals", "poster_name": poster_name or org, "poster_role": role or "Employee",
+            "poster_url": prof, "post_url": orig or f"{TR_BASE}/p/{pid}", "post_text": text[:3500],
+            "skills_found": _extract_skills(text, rules), "location": (mloc.group(1) if mloc else "")[:60],
+            "posted_at": (node.get("datePublished") or node.get("datePosted") or "")[:10],
+            "_headline": None, "_tr_org": org, "_tr_id": pid}
+
+
+def collect_techreferrals(rules: dict) -> list[dict]:
+    if _kv_get("tr_version") != "3":                 # filters changed → look at every TechReferrals post again
+        _kv_set("tr_seen", "[]")
+        _kv_set("tr_version", "3")
+    try:
+        seen = set(json.loads(_kv_get("tr_seen") or "[]"))
+    except ValueError:
+        seen = set()
+    pages = int(os.environ.get("TR_PAGES", "40")) if not seen else int(os.environ.get("TR_PAGES_DAILY", "6"))
+    cands = []
+    for cat in ("Software Engineering",):
+        cands.extend(_tr_list(cat, pages, seen))
+    keep = [(i, n) for i, n in cands if not _TR_TITLE_OUT.search(n.split(" at ")[0])]
+    print(f"[techreferrals] {len(cands)} new posts listed → {len(keep)} after the title filter")
+    cap = int(os.environ.get("TR_DETAIL_CAP", "400"))
+    out: list[dict] = []
+    with ThreadPoolExecutor(2) as ex:
+        for p in ex.map(lambda x: _tr_post(x[0], x[1], rules), keep[:cap]):
+            if p:
+                out.append(p)
+    done = {i for i, _ in keep[:cap]}
+    seen.update(i for i, _ in cands if i in done or (i, _) not in keep)
+    _kv_set("tr_seen", json.dumps(sorted(seen)[-6000:]))
+    print(f"[techreferrals] {len(out)} readable posts")
+    return out
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 #  DISCOVERY ENGINE  (once a day: find NEW companies, detect their job board, add it to the polling list)
 #  Sources: YC directory (companies hiring India/remote), remote-company list (remoteintech), funding news,
 #  every company seen on LinkedIn Jobs, and weekly a Common Crawl sweep of ATS hostnames.
 # ═══════════════════════════════════════════════════════════════════════════
-DISCOVERY_PER_DAY = int(os.environ.get("DISCOVERY_COMPANIES_PER_DAY", "400"))
+DISCOVERY_PER_DAY = int(os.environ.get("DISCOVERY_COMPANIES_PER_DAY", "3000"))
 
 
 def _disc_add(conn: sqlite3.Connection, name: str, website: str, source: str, info: dict | None = None) -> bool:
@@ -4363,14 +6312,18 @@ def _disc_add(conn: sqlite3.Connection, name: str, website: str, source: str, in
 
 
 def _discover_yc() -> list[tuple[str, str, dict]]:
+    """Every Y Combinator company that is hiring (any country), queried batch by batch."""
     h = http_get_text("https://www.ycombinator.com/companies", 25, quiet=True)
     m = re.search(r"window\.AlgoliaOpts\s*=\s*(\{.*?\});", h or "")
     if not m:
         return []
     o = json.loads(m.group(1))
     out = []
-    for flt in ('isHiring:true AND regions:"India"', 'isHiring:true AND regions:"Remote"', 'isHiring:true AND regions:"Asia"'):
-        for page in range(0, 12):
+    seen_slugs: set = set()
+    batches = [f"{season} {year}" for year in range(2026, 2004, -1) for season in ("Winter", "Spring", "Summer", "Fall")]
+    for batch in batches + [None]:
+        flt = f'isHiring:true AND batch:"{batch}"' if batch else "isHiring:true"
+        for page in range(0, 10):
             body = json.dumps({"requests": [{"indexName": "YCCompany_production",
                                              "params": f"hitsPerPage=100&page={page}&filters={urllib.parse.quote(flt)}"}]}).encode()
             try:
@@ -4382,11 +6335,69 @@ def _discover_yc() -> list[tuple[str, str, dict]]:
             except Exception:
                 break
             for hit in res.get("hits", []):
+                sl = hit.get("slug", "")
+                if sl in seen_slugs:
+                    continue
+                seen_slugs.add(sl)
                 out.append((hit.get("name", ""), hit.get("website", ""),
                             {"yc": hit.get("batch", ""), "locations": hit.get("all_locations", ""), "team": hit.get("team_size", ""),
-                             "about": hit.get("one_liner", ""), "yc_url": f"https://www.ycombinator.com/companies/{hit.get('slug', '')}"}))
+                             "about": hit.get("one_liner", ""), "yc_url": f"https://www.ycombinator.com/companies/{sl}"}))
             if page >= res.get("nbPages", 1) - 1:
                 break
+    return out
+
+
+def _discover_hn() -> list[tuple[str, str, dict]]:
+    """Companies from the last 3 monthly 'Who is hiring?' threads — real, currently hiring startups."""
+    top = http_get("https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring&hitsPerPage=12", timeout=20)
+    threads = [h for h in (top.get("hits", []) if isinstance(top, dict) else []) if "who is hiring" in (h.get("title") or "").lower()][:3]
+    out, seen = [], set()
+    for th in threads:
+        tid = th.get("objectID", "")
+        for page in range(0, 8):
+            data = http_get(f"https://hn.algolia.com/api/v1/search_by_date?tags=comment,story_{tid}&hitsPerPage=500&page={page}", timeout=30)
+            hits = data.get("hits", []) if isinstance(data, dict) else []
+            for c in hits:
+                if str(c.get("parent_id")) != str(tid):
+                    continue
+                raw = c.get("comment_text", "") or ""
+                text = _hn_text(raw)
+                first = text.split("\n")[0]
+                name = re.split(r"\s*[|(\u2013\u2014]\s*", first)[0].strip(" .:-")[:60]
+                if not name or len(name) < 2 or name.lower() in seen or len(name.split()) > 5 or \
+                        re.search(r"seeking|freelance|early[- ]stage|stealth|hiring|startup\b|remote$|full[- ]?time|\bwanted\b", name, re.I):
+                    continue
+                seen.add(name.lower())
+                url = next((u for u in re.findall(r'href="(https?://[^"]+)"', raw) if "ycombinator" not in u and "linkedin" not in u), "")
+                out.append((name, url, {"about": first[:160], "hn": True}))
+            if len(hits) < 500:
+                break
+    return out
+
+
+def _discover_lists() -> list[tuple[str, str, dict]]:
+    """Curated public company lists on GitHub (README tables / bullet lists)."""
+    out = []
+    for url in ("https://raw.githubusercontent.com/poteto/hiring-without-whiteboards/master/README.md",
+                "https://raw.githubusercontent.com/yanirs/established-remote/master/README.md",
+                "https://raw.githubusercontent.com/lukasz-madon/awesome-remote-job/master/README.md"):
+        md = http_get_text(url, 30, quiet=True) or ""
+        for name, link in re.findall(r"\[([^\]]{2,50})\]\((https?://[^)\s]+)\)", md):
+            pu = urllib.parse.urlparse(link)
+            if any(x in link for x in ("github.com", "twitter.com", "linkedin.com", "medium.com", "youtube.com", "wikipedia", "ycombinator.com",
+                                       "archive.org", "reddit.com", "notion.", "docs.google")) or \
+                    len([p for p in pu.path.split("/") if p]) > 2 or re.search(r"\d{4}|how[- ]|hire|interview|blog|guide", name + pu.path, re.I):
+                continue
+            out.append((name.strip(), link, {"list": url.split("/")[4]}))
+    return out
+
+
+def _discover_layoffsandhires() -> list[tuple[str, str, dict]]:
+    """Company names with open jobs on their own career sites (layoffsandhires.com sitemap — public, allowed by robots.txt)."""
+    x = http_get_text("https://layoffsandhires.com/sitemaps/sitemap/companies-0.xml", 30, quiet=True) or ""
+    out = []
+    for slug in re.findall(r"/jobs/at/([a-z0-9-]+)</loc>", x):
+        out.append((slug.replace("-", " ").title(), "", {"lh_slug": slug}))
     return out
 
 
@@ -4448,11 +6459,30 @@ def _discover_commoncrawl() -> list[str]:
     return urls
 
 
+_VC_BOARD = re.compile(r"vc$|-vc\b|ventures?|capital|partners|portfolio|talent|network|accelerator|collective|fund\b|labs-jobs|combinator", re.I)
+
+
+def board_belongs(name: str, website: str, board: str) -> bool:
+    """True when the ATS token is the company's own (e.g. 'acme' for Acme Inc / acme.io) — not a VC portfolio board."""
+    kind, _, tok = (board or "").partition(":")
+    if kind == "workday":
+        return True
+    t = re.sub(r"[^a-z0-9]", "", tok.lower())
+    if not t or _VC_BOARD.search(tok):
+        return False
+    stems = {re.sub(r"[^a-z0-9]", "", x.lower()) for x in _slug_candidates(name)}
+    if website:
+        dom = _netloc(website if website.startswith("http") else "https://" + website).split(".")
+        stems.add(re.sub(r"[^a-z0-9]", "", dom[0] if dom[0] not in ("www", "app") else (dom[1] if len(dom) > 1 else "")))
+    stems = {x for x in stems if len(x) >= 3}
+    return any(t == x or t.startswith(x) or x.startswith(t) and len(t) >= 4 for x in stems)
+
+
 def detect_board(name: str, website: str, careers: str = "") -> str:
     """'kind:token' / 'workday:host|tenant|site' for the company's job board, or '' — careers link first, then name slugs."""
     for u in [careers] if careers else []:
         ab, wb = ats_board_from_url(u), workday_board_from_url(u)
-        if ab:
+        if ab and board_belongs(name, website, f"{ab[0]}:{ab[1]}"):
             return f"{ab[0]}:{ab[1]}"
         if wb:
             return "workday:" + "|".join(wb)
@@ -4463,7 +6493,7 @@ def detect_board(name: str, website: str, careers: str = "") -> str:
             for href in re.findall(r'href="([^"#]+)"', h or ""):
                 u = urllib.parse.urljoin(base + path, htmllib.unescape(href))
                 ab, wb = ats_board_from_url(u), workday_board_from_url(u)
-                if ab:
+                if ab and board_belongs(name, website, f"{ab[0]}:{ab[1]}"):
                     return f"{ab[0]}:{ab[1]}"
                 if wb:
                     return "workday:" + "|".join(wb)
@@ -4485,12 +6515,231 @@ def _register_detected(conn: sqlite3.Connection, board: str, source: str) -> Non
     # workable / recruitee / smartrecruiters are used for link resolution only (no bulk poller yet)
 
 
+_SIMPLE_ATS = ("greenhouse", "lever", "ashby", "workable", "recruitee", "smartrecruiters", "bamboohr", "breezy", "keka", "zoho")
+
+
+def _startup_from_board(name: str, website: str, source: str, info: dict, board: str, rules: dict) -> dict | None:
+    """A startup row for the Startups tab: only when its own job board lists a developer role that fits you.
+    Location: India / remote / worldwide / unstated roles stay; roles locked to another country are dropped."""
+    if not board_belongs(name, website, board):
+        return None
+    kind, _, token = board.partition(":")
+    posts = _ats_postings(kind, token)
+    if not posts:
+        return None
+    sen = re.compile(r"\b(?:senior|sr\.?|staff|principal|lead|architect|manager|head|director|vp|intern(?:ship)?|trainee|iii|iv|sde[\s-]?3|data scientist|"
+                     r"devops|sre|qa|ios|android|designer|analyst|support|sales|marketing|recruiter)\b", re.I)
+    dev = []
+    for t, u, loc in posts:
+        if not (u and title_relevant(t)) or sen.search(t):
+            continue
+        posted = _ATS_DATES.get(u, "")
+        if posted and (days_ago(posted) or 0) > 365:          # still listed but open > 1 year = evergreen / ghost posting
+            continue
+        if not re.search(r"engineer|developer|sde|programmer|full[\s-]?stack|front[\s-]?end|back[\s-]?end|software", t, re.I):
+            continue
+        ok_loc = bool(location_ok(loc or "", rules)[0])
+        dev.append({"title": t, "url": u, "location": loc, "remote_or_india": ok_loc, "posted": _ATS_DATES.get(u, "")})
+    if not dev:
+        return None
+    dev.sort(key=lambda r: not r["remote_or_india"])
+    team = info.get("team")
+    try:
+        team = int(team) if team not in (None, "") else 0
+    except (TypeError, ValueError):
+        team = 0
+    d = {"name": name, "website": website, "source": source, "description": info.get("about", ""), "round": info.get("yc", ""),
+         "hq": info.get("locations", ""), "funded_on": "", "tech": True, "yc_url": info.get("yc_url", ""),
+         "size": {"count": team, "range": ""} if team else {}, "roles": {"board": board, "total": len(posts), "dev": dev[:8]},
+         "emails": [], "profiles": [], "founders": [], "founder_links": [], "hiring_posts": []}
+    d["recruiter_search"] = "https://www.linkedin.com/search/results/people/?keywords=" + urllib.parse.quote(f"{name} recruiter OR talent acquisition OR HR")
+    d["any_remote"] = any(r["remote_or_india"] for r in dev)
+    d["score"] = _startup_score(d) + (1 if d["any_remote"] else 0)
+    d["score"] = min(d["score"], 10)
+    return d
+
+
+# typical SDE pay at the company, LPA. The estimate is the median of *all-levels* ranges from search snippets, which runs
+# ~3 LPA below what a 2–3 yr engineer actually earns there — so 7 on this scale ≈ the user's "about 10 LPA" rule.
+SALARY_FLOOR_EST = float(os.environ.get("SALARY_FLOOR_EST", "7"))
+
+
+def company_sde_salary(company: str) -> float | None:
+    """Typical software-engineer pay at `company` in India (LPA), from Google result snippets (Serper / Tavily — no
+    site is scraped). Cached 90–120 days (spread per company so old lookups don't all expire on one day).
+    None = unknown (no key, or nothing found)."""
+    if not company or not (SERPER_API_KEY or TAVILY_API_KEY):
+        return None
+    words = re.findall(r"[a-z0-9]+", company.lower())
+    if len(words) == 1 and len(words[0]) < 7:          # 'IMC', 'Safe', 'Plane' … too generic to search reliably
+        return None
+    ck = "sal:" + _skey(company)
+    cached = _kv_get(ck)
+    if cached:
+        try:
+            v, at = json.loads(cached)
+            if (days_ago(at) or 0) < 90 + int(hashlib.md5(ck.encode()).hexdigest(), 16) % 31:
+                return v
+        except ValueError:
+            pass
+    if SERPER_API_KEY and not serper_scan_ok("pay"):
+        return None
+    q = f'{company} software engineer salary India'
+    snippets = ""
+    try:
+        if SERPER_API_KEY:
+            req = urllib.request.Request("https://google.serper.dev/search", method="POST",
+                                         data=json.dumps({"q": q, "gl": "in"}).encode(),
+                                         headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=25) as r:
+                res = json.loads(r.read().decode())
+            snippets = [(x.get("title", "") + " | " + x.get("snippet", "")) for x in res.get("organic", [])]
+        else:
+            req = urllib.request.Request("https://api.tavily.com/search", method="POST",
+                                         data=json.dumps({"query": q, "max_results": 8, "search_depth": "basic"}).encode(),
+                                         headers={"Authorization": f"Bearer {TAVILY_API_KEY}", "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                res = json.loads(r.read().decode())
+            snippets = [(x.get("title", "") + " | " + x.get("content", "")) for x in res.get("results", [])]
+    except Exception as exc:
+        print(f"  [salary ✗] {company}: {str(exc)[:60]}")
+        return None
+    first = re.sub(r"[^a-z0-9]", "", " ".join(w for w in company.split() if not re.fullmatch(r"(?i)inc\.?|ltd\.?|llc|pvt\.?|private|limited|technologies|solutions|software|labs?|ai|tech", w)) .lower()) \
+        or re.sub(r"[^a-z0-9]", "", company.lower())
+    vals = []
+    for res_txt in snippets:
+        if first not in re.sub(r"[^a-z0-9 ]", "", res_txt.lower()).replace(" ", ""):
+            continue
+        if not re.search(r"salar", res_txt, re.I) or re.search(r"\bjobs? (?:in|vacanc)|hiring|years of experience|\d+\s*(?:-|to)\s*\d+\s*yrs", res_txt, re.I):
+            continue                                   # salary pages only — not job listings (those are senior-skewed)
+        for seg in re.split(r";|\s\|\s|\n|\.\s+(?=[A-Z])", res_txt):
+            if re.search(r"senior|sr\.|lead|manager|architect|principal|staff|director|head", seg, re.I):
+                continue
+            for a_, b_ in re.findall(r"₹?\s*(\d{1,2}(?:\.\d{1,2})?)\s*(?:L\b|LPA|lakhs?|L/yr)?\s*(?:-|–|to)\s*₹?\s*(\d{1,2}(?:\.\d{1,2})?)\s*(?:L\b|LPA|lakhs?|L/yr)", seg, re.I):
+                lo, hi = float(a_), float(b_)
+                if 1 <= lo <= hi <= 80:
+                    vals.append((lo + hi) / 2)
+    v = round(sorted(vals)[len(vals) // 2], 1) if vals else None
+    _kv_set(ck, json.dumps([v, now_utc()]))
+    return v
+
+
+def startup_visible(d: dict, funded_on: str) -> bool:
+    """User rule: show a startup only if it was funded in the last 6 months, OR it has a developer role that is OPEN RIGHT
+    NOW on its OWN job board (any location — founders can be cold-mailed). Roles are re-checked against the live board
+    every day; closed ones disappear. Big-company lists are not startups."""
+    if d.get("source") == "layoffsandhires":
+        return False
+    if d.get("pay_est") is not None and d["pay_est"] < SALARY_FLOOR_EST:
+        return False
+    if funded_on and (days_ago(funded_on) or 999) <= 183:
+        return True
+    return bool((d.get("roles") or {}).get("dev"))
+
+
+def revalidate_startups(rules: dict) -> dict:
+    """One pass over every stored startup: drop roles from boards that aren't the company's own (VC portfolio boards),
+    drop postings older than 6 months, then delete startups that no longer meet the visibility rule."""
+    conn = get_db()
+    rows = conn.execute("SELECT key, name, funded_on, data FROM startups").fetchall()
+    conn.close()
+
+    def work(r):
+        d = json.loads(r["data"])
+        if d.get("source") == "layoffsandhires":
+            return r["key"], None
+        board = (d.get("roles") or {}).get("board", "")
+        if r["funded_on"]:
+            if board or d.get("website"):
+                d["roles"] = _startup_roles(d["name"], d.get("website", ""), d.get("careers", ""), rules)
+        elif board:
+            info = {"team": (d.get("size") or {}).get("count", ""), "about": d.get("description", ""), "yc": d.get("round", ""),
+                    "locations": d.get("hq", ""), "yc_url": d.get("yc_url", "")}
+            fresh = _startup_from_board(d["name"], d.get("website", ""), d.get("source", ""), info, board, rules)
+            if not fresh:
+                return r["key"], None
+            for k in ("emails", "profiles", "founders", "founder_links", "company_linkedin", "careers"):
+                if d.get(k):
+                    fresh[k] = d[k]
+            d = fresh
+        if r["funded_on"] or re.search(r"india|bengaluru|bangalore|hyderabad|pune|mumbai|delhi|gurugram|noida|chennai", d.get("hq", "") or "", re.I):
+            d["pay_est"] = company_sde_salary(d["name"])
+        d["score"] = _startup_score(d)
+        return r["key"], d if startup_visible(d, r["funded_on"]) else None
+
+    with ThreadPoolExecutor(10) as ex:
+        res = list(ex.map(work, rows))
+    conn = get_db()
+    kept = removed = 0
+    for k, d in res:
+        if d is None:
+            conn.execute("DELETE FROM startups WHERE key=?", (k,))
+            removed += 1
+        else:
+            conn.execute("UPDATE startups SET data=?, score=? WHERE key=?", (json.dumps(d), d["score"], k))
+            kept += 1
+    conn.commit()
+    conn.close()
+    print(f"[startups] re-validated: kept {kept}, removed {removed}")
+    return {"kept": kept, "removed": removed}
+
+
+def _enrich_discovered(d: dict) -> dict:
+    """Founders (+ LinkedIn) from the YC page, hiring e-mails / team profiles from the company site."""
+    if d.get("yc_url"):
+        h = http_get_text(d["yc_url"], 25, quiet=True) or ""
+        m = re.search(r'data-page="([^"]+)"', h)
+        if m:
+            try:
+                c = json.loads(htmllib.unescape(m.group(1)))["props"]["company"]
+                d["founder_links"] = [{"name": f.get("full_name", ""), "url": f.get("linkedin_url") or "", "role": f.get("title", ""),
+                                       "search": "https://www.linkedin.com/search/results/people/?keywords=" + urllib.parse.quote(f"{f.get('full_name', '')} {d['name']}")}
+                                      for f in (c.get("founders") or []) if f.get("full_name")]
+                d["founders"] = [f["name"] for f in d["founder_links"]]
+                d["description"] = d.get("description") or c.get("one_liner", "")
+                if c.get("team_size") and not d.get("size"):
+                    d["size"] = {"count": int(c["team_size"]), "range": ""}
+                d["company_linkedin"] = c.get("linkedin_url", "")
+            except Exception:
+                pass
+    if d.get("website"):
+        d.update(_site_contacts(d["website"], d.get("founders", [])))
+    d["score"] = _startup_score(d)
+    return d
+
+
+def enrich_discovered_startups(limit: int = 150) -> int:
+    conn = get_db()
+    rows = conn.execute("SELECT key, data FROM startups WHERE enriched_at='' AND funded_on='' ORDER BY score DESC LIMIT ?", (limit,)).fetchall()
+    conn.close()
+
+    def work(r):
+        try:
+            return r["key"], _enrich_discovered(json.loads(r["data"]))
+        except Exception as exc:
+            print(f"  [enrich ✗] {r['key']}: {exc}")
+            return r["key"], None
+
+    with ThreadPoolExecutor(6) as ex:
+        res = list(ex.map(work, rows))
+    conn = get_db()
+    for k, d in res:
+        if d:
+            conn.execute("UPDATE startups SET data=?, score=?, enriched_at=? WHERE key=?", (json.dumps(d), d["score"], now_utc(), k))
+        else:
+            conn.execute("UPDATE startups SET enriched_at=? WHERE key=?", (now_utc(), k))
+    conn.commit()
+    conn.close()
+    return len(res)
+
+
 def run_discovery(rules: dict) -> dict:
     t0 = time.time()
     conn = get_db()
     before_boards = conn.execute("SELECT COUNT(*) FROM ats_boards").fetchone()[0] + conn.execute("SELECT COUNT(*) FROM workday_boards").fetchone()[0]
     added: dict[str, int] = {}
-    for src, fn in (("yc", _discover_yc), ("remoteintech", _discover_remoteintech), ("news", _discover_news)):
+    for src, fn in (("yc", _discover_yc), ("remoteintech", _discover_remoteintech), ("news", _discover_news),
+                    ("hn", _discover_hn), ("lists", _discover_lists), ("layoffsandhires", _discover_layoffsandhires)):
         try:
             rows = fn()
         except Exception as exc:
@@ -4516,22 +6765,37 @@ def run_discovery(rules: dict) -> dict:
         if urls:
             _kv_set("discovery_commoncrawl", now_utc())
     todo = conn.execute("""SELECT key, name, website, source, info FROM discovered_companies WHERE status='new'
-                           ORDER BY CASE source WHEN 'yc' THEN 0 WHEN 'remoteintech' THEN 1 WHEN 'news' THEN 2 ELSE 3 END, first_seen
+                           ORDER BY CASE source WHEN 'yc' THEN 0 WHEN 'remoteintech' THEN 1 WHEN 'hn' THEN 2 WHEN 'news' THEN 3 WHEN 'jobboards' THEN 4 WHEN 'lists' THEN 5 WHEN 'linkedin' THEN 6 ELSE 7 END, first_seen
                            LIMIT ?""", (DISCOVERY_PER_DAY,)).fetchall()
     conn.close()
 
     def work(r):
         try:
             info = json.loads(r["info"] or "{}")
-            return r["key"], r["source"], detect_board(r["name"], r["website"], info.get("careers", ""))
+            board = detect_board(r["name"], r["website"], info.get("careers", ""))
+            su = None
+            if board and r["source"] in ("yc", "remoteintech", "news", "linkedin", "hn", "lists", "jobboards") and board.split(":")[0] in _SIMPLE_ATS:
+                su = _startup_from_board(r["name"], r["website"], r["source"], info, board, rules)
+            return r["key"], r["source"], board, su
         except Exception:
-            return r["key"], r["source"], ""
+            return r["key"], r["source"], "", None
 
-    with ThreadPoolExecutor(12) as ex:
+    with ThreadPoolExecutor(14) as ex:
         results = list(ex.map(work, todo))
     conn = get_db()
     found = 0
-    for key, src, board in results:
+    new_startups = 0
+    for key, src, board, su in results:
+        if su:
+            sk = _skey(su["name"])
+            if sk and not conn.execute("SELECT 1 FROM startups WHERE key=?", (sk,)).fetchone():
+                conn.execute("INSERT INTO startups (key, name, funded_on, data, score, enriched_at, created_at) VALUES (?,?,?,?,?,?,?)",
+                             (sk, su["name"], "", json.dumps(su), su.get("score", 0), "", now_utc()))
+                new_startups += 1
+            elif sk:
+                old = json.loads(conn.execute("SELECT data FROM startups WHERE key=?", (sk,)).fetchone()["data"])
+                old["roles"] = su["roles"]
+                conn.execute("UPDATE startups SET data=?, score=? WHERE key=?", (json.dumps(old), _startup_score(old), sk))
         if board:
             _register_detected(conn, board, f"discovery:{src}")
             found += 1
@@ -4543,10 +6807,15 @@ def run_discovery(rules: dict) -> dict:
     conn.close()
     summary = {"date": now_utc()[:10], "new_companies": added, "checked": len(todo), "boards_found": found,
                "boards_added": after_boards - before_boards, "boards_total": after_boards, "pending": pending,
+               "startups_added": new_startups,
                "minutes": round((time.time() - t0) / 60, 1)}
     hist = json.loads(_kv_get("discovery_history") or "[]")[-29:] + [summary]
     _kv_set("discovery_history", json.dumps(hist))
     _kv_set("discovery_run", now_utc())
+    try:
+        summary["startups_enriched"] = enrich_discovered_startups(int(os.environ.get("STARTUP_ENRICH_DISCOVERED", "200")))
+    except Exception as exc:
+        print(f"  [!] startup enrichment failed: {exc}")
     print(f"[discovery] {summary}")
     return summary
 
@@ -4557,7 +6826,9 @@ def discovery_meta() -> dict:
         boards = conn.execute("SELECT COUNT(*) FROM ats_boards").fetchone()[0]
         wd = conn.execute("SELECT COUNT(*) FROM workday_boards").fetchone()[0]
         week = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-        new7 = conn.execute("SELECT COUNT(*) FROM ats_boards WHERE added_at >= ?", (week,)).fetchone()[0]
+        # "+N this week" = companies found by discovery; one-time bulk imports (dataset / seed lists) would show as 100k+
+        new7 = conn.execute("SELECT COUNT(*) FROM ats_boards WHERE added_at >= ? AND source NOT IN ('dataset', 'seed')",
+                            (week,)).fetchone()[0]
         disc = conn.execute("SELECT COUNT(*) FROM discovered_companies").fetchone()[0]
         li = conn.execute("SELECT COUNT(*) FROM li_companies").fetchone()[0]
     finally:
@@ -4811,6 +7082,54 @@ a.chip.search{background:#161b26;color:#94a3b8;border-color:#334155;}
 a.apply-btn.board{background:#92400e;}
 #scanBanner{display:none;background:#1e1b4b;border:1px solid #4338ca;color:#c7d2fe;border-radius:9px;
             padding:9px 13px;font-size:13px;margin-bottom:12px;}
+/* cold reach-out composer (Gmail-style) */
+#cmp{position:fixed;inset:0;background:rgba(3,6,12,.62);z-index:9000;display:none;align-items:center;justify-content:center;padding:18px;}
+#cmp.open{display:flex;}
+#syncM{position:fixed;inset:0;background:rgba(3,6,12,.62);z-index:9100;display:none;align-items:center;justify-content:center;padding:18px;}
+#syncM.open{display:flex;} #syncM .cmp-cloud button{color:#fff;border:0;padding:8px 16px;cursor:pointer;}
+.sub.sync a{color:#93c5fd;cursor:pointer;text-decoration:underline;} .sub.sync.warn{color:#fbbf24;}
+.cmp-win{background:#fff;color:#202124;width:min(860px,100%);max-height:96vh;border-radius:12px;display:flex;flex-direction:column;overflow-y:auto;
+         box-shadow:0 12px 48px rgba(0,0,0,.55);font-family:"Google Sans",Roboto,-apple-system,Arial,sans-serif;}
+.cmp-head{background:#f2f6fc;padding:11px 16px;display:flex;justify-content:space-between;align-items:center;font-size:14px;font-weight:600;}
+.cmp-head button{background:0;color:#444;font-size:18px;padding:0 6px;}
+.cmp-ctx{background:#f8fafd;border-bottom:1px solid #e3e8ef;padding:10px 16px;display:grid;gap:8px;
+         grid-template-columns:1fr 1fr;}
+.cmp-ctx label{font-size:11px;color:#5f6368;display:grid;gap:3px;}
+.cmp-ctx input,.cmp-ctx select{background:#fff;color:#202124;border:1px solid #dadce0;border-radius:6px;padding:7px 9px;font-size:13px;}
+.cmp-ctx .full{grid-column:1/-1;}
+.cmp-ctx .gen{grid-column:1/-1;display:flex;gap:10px;align-items:center;}
+.cmp-ctx .gen button{background:#0b57d0;border-radius:18px;padding:8px 18px;white-space:nowrap;flex:none;}
+.cmp-ctx .gen{flex-wrap:wrap;}
+.cmp-ctx .gen button:disabled{opacity:.55;cursor:wait;}
+.cmp-row{display:flex;align-items:center;border-bottom:1px solid #f1f3f4;padding:0 16px;min-height:38px;font-size:14px;}
+.cmp-row span.k{color:#5f6368;width:62px;flex:none;font-size:13px;}
+.cmp-row input{flex:1;border:0;background:transparent;color:#202124;padding:9px 0;font-size:14px;outline:none;min-width:0;}
+.cmp-row .v{color:#202124;font-size:14px;}
+#cmpBody{flex:1 0 auto;min-height:220px;overflow:auto;padding:14px 16px;font-size:14px;line-height:1.55;outline:none;color:#202124;}
+#cmpBody p{margin:0 0 11px;} #cmpBody ul{margin:0 0 11px 22px;} #cmpBody a{color:#0b57d0;}
+.cmp-att{padding:0 16px 8px;display:flex;gap:8px;align-items:center;font-size:13px;}
+.cmp-att label{background:#f1f3f4;border-radius:6px;padding:5px 10px;display:flex;gap:6px;align-items:center;cursor:pointer;}
+.cmp-flags{margin:0 16px 8px;background:#fef7e0;border:1px solid #f9e3a0;color:#5c4400;border-radius:8px;padding:8px 11px;font-size:12px;display:none;}
+.cmp-flags.show{display:block;} .cmp-flags ul{margin:4px 0 0 18px;} .cmp-flags a{color:#5c4400;}
+.cmp-warn{margin:0 16px 8px;background:#fce8e6;color:#a50e0e;border-radius:8px;padding:7px 11px;font-size:12px;display:none;}
+.cmp-warn.show{display:block;}
+.cmp-foot{padding:10px 16px 14px;display:flex;gap:9px;align-items:center;flex-wrap:wrap;border-top:1px solid #f1f3f4;}
+.cmp-foot .send{background:#0b57d0;border-radius:18px;padding:9px 22px;}
+.cmp-foot .lite{background:#fff;color:#0b57d0;border:1px solid #dadce0;border-radius:18px;}
+.cmp-foot button:disabled{opacity:.5;cursor:not-allowed;}
+#cmpStatus{font-size:12px;color:#5f6368;flex:1;min-width:160px;}
+.cmp-note{padding:8px 16px;background:#e8f0fe;color:#174ea6;font-size:12px;display:none;} .cmp-note.show{display:block;}
+.cmp-note a{color:#174ea6;font-weight:600;cursor:pointer;}
+button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2a1a4a;color:#d8b4fe;border:1px solid #6d28d9;font-weight:600;}
+.recs:empty{display:none;} .recs{display:grid;gap:5px;margin-top:4px;padding:8px 10px;background:#0b1220;border:1px solid var(--border);border-radius:8px;}
+.rec-row{font-size:12px;display:flex;flex-wrap:wrap;gap:7px;align-items:center;color:#a8bdd4;}
+.rec-row a b{color:#93c5fd;}
+.cmp-ctx .gen select{padding:7px 8px;}
+.cmp-cloud{display:none;padding:10px 16px;background:#f8fafd;border-bottom:1px solid #e3e8ef;font-size:12px;color:#3c4043;gap:7px;}
+.cmp-cloud.show{display:grid;} .cmp-cloud input{background:#fff;color:#202124;border:1px solid #dadce0;border-radius:6px;padding:7px 9px;font-size:13px;}
+.cmp-cloud button{background:#0b57d0;border-radius:18px;justify-self:start;}
+.cmp-cloud label{display:grid;gap:3px;font-size:11px;color:#5f6368;} .cmp-cloud code{background:#e8eaed;padding:1px 5px;border-radius:4px;}
+@media (max-width:640px){ .cmp-ctx{grid-template-columns:1fr;} }
 </style>
 </head>
 <body>
@@ -4818,6 +7137,7 @@ a.apply-btn.board{background:#92400e;}
 <header>
   <div>
     <h1>🎯 Job Hunter</h1>
+    <div class="sub sync" id="syncState" style="display:none"></div>
     <div class="sub" id="lastScan">GitHub scans in the cloud: light every 4 h, full twice a day · only direct company links or apply-by-email are shown</div>
   </div>
   <div class="hbtns">
@@ -4855,6 +7175,7 @@ a.apply-btn.board{background:#92400e;}
       <option value="saved">Saved</option>
       <option value="applied">Applied</option>
       <option value="rejected">Rejected</option>
+      <option value="deleted">Deleted</option>
     </select>
     <select id="catFilter" onchange="renderJobs()">
       <option value="all">All Roles</option>
@@ -4911,6 +7232,7 @@ a.apply-btn.board{background:#92400e;}
       <option value="new" selected>New</option>
       <option value="saved">Saved</option>
       <option value="contacted">Contacted</option>
+      <option value="deleted">Deleted</option>
     </select>
   </div>
   <div class="grid" id="posts"><div class="loader">Loading posts…</div></div>
@@ -4923,6 +7245,8 @@ a.apply-btn.board{background:#92400e;}
     <input type="text" id="sq" placeholder="Search startup, sector, investor, city…" oninput="renderStartups()"/>
     <select id="sTech" onchange="renderStartups()">
       <option value="tech" selected>Tech startups</option>
+      <option value="tiny">👥 Tiny: under 30 people</option>
+      <option value="small">👥 Small: 50 people or fewer</option>
       <option value="all">All sectors</option>
     </select>
     <select id="sHiring" onchange="renderStartups()">
@@ -4931,6 +7255,7 @@ a.apply-btn.board{background:#92400e;}
       <option value="any">Roles or hiring posts</option>
     </select>
     <select id="sAge" onchange="renderStartups()">
+      <option value="99999" selected>All startups (worldwide)</option>
       <option value="183">Funded in last 6 months</option>
       <option value="90">Last 3 months</option>
       <option value="30">Last 30 days</option>
@@ -4940,10 +7265,87 @@ a.apply-btn.board{background:#92400e;}
       <option value="new" selected>New</option>
       <option value="saved">Saved</option>
       <option value="contacted">Contacted</option>
+      <option value="rejected">Hidden</option>
     </select>
   </div>
   <div class="grid" id="startups"><div class="loader">Loading funded startups…</div></div>
 </div>
+</div>
+
+<!-- ─── SYNC ACROSS DEVICES (GitHub Pages copy) ─────────────── -->
+<div id="syncM" onclick="if(event.target===this) closeSync()">
+ <div class="cmp-win" style="width:min(600px,100%)">
+  <div class="cmp-head"><span>🔄 Sync across your devices</span><button onclick="closeSync()" title="Close">✕</button></div>
+  <div class="cmp-cloud show">
+    <span>Applied, saved, rejected, deleted and hidden items, your sent-email log and "Find recruiters" results are saved in your
+      repo, <b>encrypted with your compose key</b>, so your laptop and phone show the same list (a change reaches the other device in about a minute).
+      It uses the same GitHub token and compose key as the cold-email composer: a browser set up for the composer is already set up for sync.</span>
+    <b>1. This device</b> <span id="syHave"></span>
+    <span>GitHub token: <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">create a fine-grained token</a>.
+      Repository access: only <b id="syRepo">job-hunter</b>. Repository permissions: <b>Actions: Read and write</b>, <b>Contents: Read-only</b>.</span>
+    <label>GitHub token <input id="syGhTok" type="password" placeholder="github_pat_…" autocomplete="off"/></label>
+    <label>Compose key (the same on every device) <input id="syKey" type="password" placeholder="printed by setup_cloud_composer.sh" autocomplete="off"/></label>
+    <button onclick="saveSync()">Save and sync</button>
+    <b>2. Your phone or another computer</b>
+    <span>Copy a setup link, send it to yourself (WhatsApp "Message yourself", Notes, AirDrop) and open it there once.
+      The link carries your GitHub token and compose key: send it to nobody else, and delete the message after opening it.</span>
+    <button onclick="copySetupLink()">Copy setup link</button>
+    <label>…or paste a setup link here <input id="syPaste" placeholder="https://…/#setup=…" autocomplete="off"/></label>
+    <button onclick="pasteSetup()">Use this link</button>
+    <span id="syMsg" style="font-weight:600"></span>
+  </div>
+ </div>
+</div>
+
+<!-- ─── COLD REACH-OUT COMPOSER ──────────────────────────────── -->
+<div id="cmp" onclick="if(event.target===this) closeCompose()">
+ <div class="cmp-win">
+  <div class="cmp-head"><span>✉ Cold reach-out</span><button onclick="closeCompose()" title="Close">✕</button></div>
+  <div class="cmp-note" id="cmpNote"></div>
+  <div class="cmp-cloud" id="cmpCloud">
+    <b>Cloud composer setup (once per browser)</b>
+    <span>1. On your Mac, run <code>./setup_cloud_composer.sh</code> once. It prints your compose key.</span>
+    <span>2. Create a GitHub token: <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">github.com → fine-grained token</a>,
+      repository access: only <b id="cmpRepoName">job-hunter</b>; permissions: <b>Actions: Read and write</b>, <b>Contents: Read-only</b>.</span>
+    <label>GitHub token <input id="cmpGhTok" type="password" placeholder="github_pat_…" autocomplete="off"/></label>
+    <label>Compose key <input id="cmpKey" type="password" placeholder="printed by setup_cloud_composer.sh" autocomplete="off"/></label>
+    <span>Both stay in this browser only (localStorage). Generate and Send then run on GitHub Actions with your Claude plan and Gmail.</span>
+    <button onclick="saveCloudSetup()">Save</button>
+  </div>
+  <div class="cmp-ctx">
+    <label>Company<input id="cmpCompany"/></label>
+    <label>Role<input id="cmpRole"/></label>
+    <label class="full">Job link<input id="cmpLink" placeholder="https://…"/></label>
+    <label>Who you're writing to
+      <select id="cmpType">
+        <option value="founder">Founder / co-founder</option>
+        <option value="recruiter">Recruiter / HR</option>
+        <option value="referral">Employee (asking for a referral)</option>
+      </select></label>
+    <label>Their first name<input id="cmpName" placeholder="e.g. Priya"/></label>
+    <div class="gen"><button id="cmpGen" onclick="generateEmail()">✨ Generate</button>
+      <select id="cmpModel" title="Model that writes the email" onchange="localStorage.setItem('jh_cmp_model',this.value)">
+        <option value="sonnet">Sonnet</option><option value="opus">Opus</option><option value="haiku">Haiku</option></select>
+      <select id="cmpEffort" title="Effort level" onchange="localStorage.setItem('jh_cmp_effort',this.value)">
+        <option value="low">low effort</option><option value="medium">medium effort</option><option value="high">high effort</option>
+        <option value="xhigh">xhigh effort</option><option value="max">max effort</option></select>
+      <span id="cmpGenStatus" style="font-size:12px;color:#5f6368">Uses your ColdEmail rules; researches the company first (1–2 min).</span></div>
+  </div>
+  <div class="cmp-row"><span class="k">From</span><span class="v" id="cmpFrom">—</span></div>
+  <div class="cmp-row"><span class="k">To</span><input id="cmpTo" placeholder="name@company.com" oninput="checkRepeat()"/></div>
+  <div class="cmp-row"><span class="k">Subject</span><input id="cmpSubject"/></div>
+  <div class="cmp-warn" id="cmpWarn"></div>
+  <div id="cmpBody" contenteditable="true"></div>
+  <div class="cmp-flags" id="cmpFlags"></div>
+  <div class="cmp-att"><label><input type="checkbox" id="cmpAttach" checked/> 📎 <span id="cmpResume">resume</span></label></div>
+  <div class="cmp-foot">
+    <button class="send" id="cmpSend" onclick="sendEmail('send')">Send</button>
+    <button class="lite" id="cmpDraft" onclick="sendEmail('draft')" title="Puts it in your Gmail Drafts; you press Send in Gmail">Save as Gmail draft</button>
+    <button class="lite" onclick="openInGmail()" title="Opens Gmail's own compose window (plain text, no attachment)">Open in Gmail ↗</button>
+    <button class="lite" onclick="copyEmail()">Copy</button>
+    <span id="cmpStatus"></span>
+  </div>
+ </div>
 </div>
 
 <script>
@@ -4972,6 +7374,7 @@ function srcClass(src){
 
 function switchTab(t){
   tab=t;
+  try{ localStorage.setItem('jh_tab',t); if(location.hash!=='#'+t) history.replaceState(null,'','#'+t); }catch(e){}
   ['jobs','posts','startups'].forEach(x=>{
     document.getElementById('panel'+x[0].toUpperCase()+x.slice(1)).style.display = x===t?'':'none';
     document.getElementById('tab'+x[0].toUpperCase()+x.slice(1)).className='tab'+(x===t?' active':'');
@@ -5002,8 +7405,12 @@ function daysSince(d){ return d ? Math.floor((Date.now()-new Date(d).getTime())/
 function renderStartups(){
   const q=(document.getElementById('sq').value||'').toLowerCase(), tech=document.getElementById('sTech').value,
         hire=document.getElementById('sHiring').value, age=+document.getElementById('sAge').value, st=document.getElementById('sStFilter').value;
+  const live=allStartups.filter(s=>s.status!=='rejected');      // "✗ Hide" removes a startup from the list and from the counts
   const f=allStartups.filter(s=>{
+    if(s.status==='rejected' && st!=='rejected') return false;
     if(tech==='tech' && s.tech===false) return false;
+    if(tech==='tiny' && !s.tiny) return false;
+    if(tech==='small' && !s.small) return false;
     if(daysSince(s.funded_on)>age) return false;
     if(st!=='all' && (s.status||'new')!==st) return false;
     const dev=(s.roles&&s.roles.dev||[]).length;
@@ -5012,16 +7419,17 @@ function renderStartups(){
     if(q){ const hay=[s.name,s.sector,s.subsector,s.investors,s.lead,s.hq,s.description,(s.founders||[]).join(' ')].join(' ').toLowerCase(); if(!hay.includes(q)) return false; }
     return true;
   });
-  const withDev=allStartups.filter(s=>(s.roles&&s.roles.dev||[]).length).length;
+  const withDev=live.filter(s=>(s.roles&&s.roles.dev||[]).length).length;
   document.getElementById('stStats').innerHTML=`
-    <div class="stat"><div class="num">${allStartups.length}</div><div class="lbl">Funded (6 months)</div></div>
+    <div class="stat"><div class="num">${live.length}</div><div class="lbl">Startups</div></div>
     <div class="stat"><div class="num">${withDev}</div><div class="lbl">With open dev roles</div></div>
-    <div class="stat"><div class="num">${allStartups.filter(s=>(s.hiring_posts||[]).length).length}</div><div class="lbl">Posted hiring on LinkedIn</div></div>
+    <div class="stat"><div class="num">${live.filter(s=>(s.hiring_posts||[]).length).length}</div><div class="lbl">Posted hiring on LinkedIn</div></div>
     <div class="stat"><div class="num">${f.length}</div><div class="lbl">Shown</div></div>`;
   const el=document.getElementById('startups');
   if(!f.length){ el.innerHTML='<div class="post"><div class="sub">No startups match — they are enriched a batch at a time, more appear after each full scan.</div></div>'; return; }
   const link=(u,t)=>u?`<a class="view-btn" href="${esc(u)}" target="_blank" rel="noopener">${t} ↗</a>`:'';
-  el.innerHTML=f.slice(0,300).map(s=>{
+  const stPage=pageSlice('startups',f,[q,tech,hire,age,st].join('|'));
+  el.innerHTML=pagerHtml('startups',f.length,'renderStartups')+stPage.map(s=>{
     const dev=(s.roles&&s.roles.dev)||[];
     const founders=(s.founder_links||[]).map(x=> x.url ? `<a href="${esc(x.url)}" target="_blank">${esc(x.name)} (LinkedIn)</a>` : `${esc(x.name)} <a href="${esc(x.search)}" target="_blank" style="opacity:.7">(search)</a>`).join(' · ');
     const team=(s.profiles||[]).filter(p=>p.role!=='Founder').slice(0,4).map(p=>`<a href="${esc(p.url)}" target="_blank">${esc(p.name||'profile')}</a>`).join(' · ');
@@ -5031,8 +7439,8 @@ function renderStartups(){
     <div><div class="post-name">${esc(s.name)}</div>
       <div class="sub">${esc([s.sector,s.subsector,s.model].filter(Boolean).join(' · '))}${s.hq?' · 📍 '+esc(s.hq):''}${s.founded?' · since '+esc(s.founded):''}</div></div>
     <div class="badges"><span class="badge score">⭐ ${s.score||0}/10</span>
-      <span class="badge direct">💰 ${esc(s.amount||'undisclosed')} ${esc(s.round||'')}</span>
-      <span class="badge">📅 ${esc(s.funded_on||'')}</span>${statusBadge(s.status||'new')}</div>
+      ${s.funded_on?`<span class="badge direct">💰 ${esc(s.amount||'undisclosed')} ${esc(s.round||'')}</span><span class="badge">📅 ${esc(s.funded_on)}</span>`
+                   :`<span class="badge direct">${s.source==='yc'?'🟧 YC '+esc(s.round||''):esc(s.source||'startup')}</span>`}${s.size&&s.size.count?`<span class="badge" title="people on LinkedIn">👥 ${s.size.count}${s.size.range?' ('+esc(s.size.range)+')':''}</span>`:''}${statusBadge(s.status||'new')}${outreachBadge('startup',s.key)}</div>
   </div>
   ${s.description?`<div class="reason">${esc(s.description.slice(0,260))}</div>`:''}
   <div class="meta">${s.investors?`<span>🏦 ${esc(s.investors)}</span>`:''}</div>
@@ -5042,16 +7450,17 @@ function renderStartups(){
     ${emails?`<span>✉ ${emails}</span>`:''}
     <span>🔎 <a href="${esc(s.recruiter_search||'')}" target="_blank">Find their recruiter / HR on LinkedIn</a></span>
   </div>
-  ${dev.length?`<div class="notes">🟢 Open developer roles (${dev.length}${s.roles.total?` of ${s.roles.total} open`:''}): ${dev.map(r=>`<a href="${esc(r.url)}" target="_blank">${esc(r.title)}</a>${r.location?' ('+esc(r.location)+')':''}`).join(' · ')}</div>`
+  ${dev.length?`<div class="notes">🟢 Open developer roles (${dev.length}${s.roles.total?` of ${s.roles.total} open`:''}): ${dev.map(r=>`<a href="${esc(r.url)}" target="_blank">${esc(r.title)}</a>${r.location?' ('+esc(r.location)+')':''}${r.posted?' <span style="opacity:.7">· posted '+esc(r.posted)+'</span>':''}`).join(' · ')}</div>`
              : (s.roles&&s.roles.total?`<div class="notes">${s.roles.total} open roles on their careers board (none match your stack yet)</div>`:'')}
   ${(s.hiring_posts||[]).map(p=>`<div class="notes">📢 Hiring post ${esc(p.date||'')}: ${esc(p.text.slice(0,160))}… <a href="${esc(p.url)}" target="_blank">View ↗</a></div>`).join('')}
   <div class="actions">
     ${link(s.careers,'Careers page')}${link(s.website,'Website')}${link(s.linkedin,'LinkedIn')}${link(s.inc42,'Profile')}${link(s.article,'Funding news')}
+    ${reachBtn('startup',s.key)}
     <button class="ok"   onclick="setStartupStatus('${esc(s.key)}','contacted')">✉ Contacted</button>
     <button class="warn" onclick="setStartupStatus('${esc(s.key)}','saved')">★ Save</button>
     <button class="bad"  onclick="setStartupStatus('${esc(s.key)}','rejected')">✗ Hide</button>
   </div>
-</div>`;}).join('');
+</div>`;}).join('')+pagerHtml('startups',f.length,'renderStartups');
 }
 async function setStartupStatus(key,s){
   await fetch('/api/status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:key,status:s,type:'startup'})});
@@ -5061,10 +7470,11 @@ async function setStartupStatus(key,s){
 async function loadMeta(){ try{ META=await (await fetch('/api/meta')).json(); }catch(e){ META={}; } }
 
 async function refresh(){
-  await loadMeta();
+  await loadMeta(); await loadOutreach();
   await Promise.all([loadJobs(), loadPosts(), loadStartups()]);
   document.getElementById('lastScan').textContent =
     'Last refreshed: '+new Date().toLocaleTimeString()+' · '+(window.__jhNote ? window.__jhNote() : 'auto-syncs with the cloud every 10 min');
+  if(IS_STATIC) syncNow();
 }
 
 async function loadJobs(){
@@ -5077,10 +7487,11 @@ async function loadPosts(){
 }
 
 function renderJobStats(){
-  const c={total:allJobs.length,new:0,saved:0,applied:0,rejected:0};
-  allJobs.forEach(j=>{ if(c[j.status]!==undefined) c[j.status]++; });
-  const nDirect=allJobs.filter(j=>j.link_type==='direct').length;
-  const nEmail=allJobs.filter(j=>j.link_type==='email').length;
+  const live=allJobs.filter(j=>j.status!=='deleted');          // deleted jobs are gone from the dashboard, so they don't count
+  const c={total:live.length,new:0,saved:0,applied:0,rejected:0};
+  live.forEach(j=>{ if(c[j.status]!==undefined) c[j.status]++; });
+  const nDirect=live.filter(j=>(j.link_type||'direct')==='direct').length;
+  const nEmail=live.filter(j=>j.link_type==='email').length;
   document.getElementById('jobStats').innerHTML=`
     <div class="stat"><div class="num">${nDirect}</div><div class="lbl">Direct links</div></div>
     <div class="stat"><div class="num">${nEmail}</div><div class="lbl">Apply by email</div></div>
@@ -5092,8 +7503,9 @@ function renderJobStats(){
     <div class="stat"><div class="num">${c.rejected}</div><div class="lbl">Rejected</div></div>`;
 }
 function renderPostStats(){
-  const c={total:allPosts.length,new:0,saved:0,contacted:0};
-  allPosts.forEach(p=>{ if(c[p.status]!==undefined) c[p.status]++; });
+  const live=allPosts.filter(p=>p.status!=='deleted');
+  const c={total:live.length,new:0,saved:0,contacted:0};
+  live.forEach(p=>{ if(c[p.status]!==undefined) c[p.status]++; });
   document.getElementById('postStats').innerHTML=`
     <div class="stat"><div class="num">${c.total}</div><div class="lbl">Total Posts</div></div>
     <div class="stat"><div class="num">${c.new}</div><div class="lbl">New</div></div>
@@ -5102,6 +7514,21 @@ function renderPostStats(){
 }
 
 function esc(s){ return String(s||'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+const PAGE_SIZE=20, PG={jobs:1,posts:1,startups:1}, PSIG={};
+function pageSlice(key,arr,sig){
+  if(PSIG[key]!==sig){ PSIG[key]=sig; PG[key]=1; }
+  const pages=Math.max(1,Math.ceil(arr.length/PAGE_SIZE)); if(PG[key]>pages) PG[key]=pages;
+  return arr.slice((PG[key]-1)*PAGE_SIZE, PG[key]*PAGE_SIZE);
+}
+function pagerHtml(key,total,fn){
+  const pages=Math.max(1,Math.ceil(total/PAGE_SIZE)); if(pages<=1) return '';
+  const p=PG[key];
+  return `<div style="display:flex;gap:10px;align-items:center;justify-content:center;margin:12px 0">
+    <button class="sec" ${p<=1?'disabled':''} onclick="goPage('${key}',-1,'${fn}')">← Prev</button>
+    <span style="font-size:13px">Page ${p} of ${pages} · ${total} results</span>
+    <button class="sec" ${p>=pages?'disabled':''} onclick="goPage('${key}',1,'${fn}')">Next →</button></div>`;
+}
+function goPage(key,d,fn){ PG[key]+=d; window[fn](); window.scrollTo({top:0,behavior:'smooth'}); }
 function statusBadge(s){ return `<span class="badge s${s[0]}">${esc(s.toUpperCase())}</span>`; }
 
 function renderJobs(){
@@ -5113,6 +7540,7 @@ function renderJobs(){
   const lk  = document.getElementById('linkFilter').value;
 
   const f = allJobs.filter(j=>{
+    if(j.status==='deleted' && st!=='deleted') return false;
     if(st!=='all' && j.status!==st) return false;
     if(cat!=='all' && j.role_category!==cat) return false;
     if(src!=='all' && !j.discovery_source.toLowerCase().includes(src)) return false;
@@ -5128,7 +7556,8 @@ function renderJobs(){
   const el=document.getElementById('jobs');
   if(!f.length){ el.innerHTML='<div class="job"><div class="sub">No jobs match current filter.</div></div>'; return; }
 
-  el.innerHTML=f.map(j=>`
+  const jobsPage=pageSlice('jobs',f,[q,st,cat,src,minScore,lk].join('|'));
+  el.innerHTML=pagerHtml('jobs',f.length,'renderJobs')+jobsPage.map(j=>`
 <div class="job">
   <div class="jt">
     <div>
@@ -5147,7 +7576,7 @@ function renderJobs(){
       <span class="badge ${j.link_type==='email'?'board':'direct'}">${j.link_type==='email'?'✉ apply by email':'✅ direct link'}</span>
       ${j.locked?'<span class="badge lock">🔒 may need login</span>':''}
       <span class="badge">${esc(j.role_category)}</span>
-      ${statusBadge(j.status)}
+      ${statusBadge(j.status)}${outreachBadge('job',j.id)}
       <span class="badge ${srcClass(j.discovery_source)}" style="font-size:10px">${esc(j.discovery_source.split(':')[0])}</span>
     </div>
   </div>
@@ -5158,18 +7587,21 @@ function renderJobs(){
     ${j.posted_date?`<span>📅 ${esc(j.posted_date)}</span>`:''}
   </div>
   <div class="reason">${esc(j.match_reason)}</div>
-  ${renderContacts(j.contacts)}
+  ${(j.also||[]).length?`<div class="meta"><span>🔁 Also listed: ${j.also.map((a,i)=>`<a href="${esc(a.url)}" target="_blank" rel="noopener">link ${i+2}</a>${a.location?' ('+esc(a.location.slice(0,40))+')':''}`).join(' · ')}</span></div>`:''}
+  ${jobPeople(j)}
   ${j.notes?`<div class="notes">${esc(j.notes)}</div>`:''}
   <div class="actions">
     ${j.link_type==='email'
       ? `<a class="apply-btn" href="mailto:${esc(j.apply_email)}?subject=${encodeURIComponent('Application: '+j.title)}">✉ Email ${esc(j.apply_email)}</a>`
       : `<a class="apply-btn" href="${esc(j.direct_apply_url)}" target="_blank" rel="noopener">Direct Apply ↗</a>${j.apply_email?`<a class="view-btn" href="mailto:${esc(j.apply_email)}">✉ ${esc(j.apply_email)}</a>`:''}`}
     ${j.link_status==='unverified'?'<span class="badge">couldn\'t verify page is live</span>':''}
+    ${reachBtn('job',j.id)}
     <button class="ok"   onclick="setJobStatus(${j.id},'applied')">✓ Applied</button>
     <button class="warn" onclick="setJobStatus(${j.id},'saved')">★ Save</button>
     <button class="bad"  onclick="setJobStatus(${j.id},'rejected')">✗ Reject</button>
+    <button class="sec"  onclick="setJobStatus(${j.id},'deleted')" title="Remove from the dashboard">🗑 Delete</button>
   </div>
-</div>`).join('');
+</div>`).join('')+pagerHtml('jobs',f.length,'renderJobs');
 }
 
 function renderPosts(){
@@ -5178,6 +7610,7 @@ function renderPosts(){
   const st  = document.getElementById('pStFilter').value;
 
   const f = allPosts.filter(p=>{
+    if(p.status==='deleted' && st!=='deleted') return false;
     if(st!=='all' && p.status!==st) return false;
     if(src!=='all' && !p.source.includes(src)) return false;
     if(q){
@@ -5190,11 +7623,12 @@ function renderPosts(){
   const el=document.getElementById('posts');
   if(!f.length){ el.innerHTML='<div class="post"><div class="sub">No posts match current filter.</div></div>'; return; }
 
-  el.innerHTML=f.map(p=>`
+  const postsPage=pageSlice('posts',f,[q,src,st].join('|'));
+  el.innerHTML=pagerHtml('posts',f.length,'renderPosts')+postsPage.map(p=>`
 <div class="post">
   <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
     <div class="post-src">${esc(p.source)}${p.posted_at?' · '+esc(p.posted_at):''}</div>
-    ${statusBadge(p.status)}
+    <div class="badges">${statusBadge(p.status)}${outreachBadge('post',p.id)}</div>
   </div>
   <div class="post-name">${esc(p.poster_name||'Anonymous')}</div>
   <div class="post-role">${esc(p.poster_role)}</div>
@@ -5204,11 +7638,396 @@ function renderPosts(){
   <div class="pactions">
     <a class="view-btn" href="${esc(p.post_url)}" target="_blank" rel="noopener">View Post ↗</a>
     ${p.poster_url&&p.poster_url!==p.post_url?`<a class="view-btn" href="${esc(p.poster_url)}" target="_blank">Profile ↗</a>`:''}
+    ${reachBtn('post',p.id)}
     <button class="ok"   onclick="setPStatus(${p.id},'contacted')" style="font-size:12px">✉ Contacted</button>
     <button class="warn" onclick="setPStatus(${p.id},'saved')"     style="font-size:12px">★ Save</button>
     <button class="sec"  onclick="document.getElementById('pb${p.id}').classList.toggle('exp')" style="font-size:12px">▼ More</button>
+    <button class="sec"  onclick="setPStatus(${p.id},'deleted')" style="font-size:12px">🗑 Delete</button>
   </div>
-</div>`).join('');
+</div>`).join('')+pagerHtml('posts',f.length,'renderPosts');
+}
+
+/* ─── cold reach-out composer ─── */
+let CMP_CFG=null, OUTREACH=[], CMP={};
+const IS_STATIC = typeof window.__jhNote === 'function';          // the GitHub Pages copy (no server behind it)
+async function loadOutreach(){
+  if(IS_STATIC){ try{ OUTREACH=JSON.parse(localStorage.getItem('jh_outreach')||'[]'); }catch(e){ OUTREACH=[]; } return; }
+  try{ const d=await (await fetch('/api/outreach')).json(); OUTREACH=Array.isArray(d)?d:[]; }catch(e){ OUTREACH=[]; } }
+/* cloud composer: encrypted request → GitHub Actions → encrypted result on the `compose` branch */
+function ghRepo(){ const saved=localStorage.getItem('jh_gh_repo'); if(saved) return saved;
+  const owner=location.hostname.split('.')[0], name=location.pathname.split('/').filter(Boolean)[0]||'job-hunter';
+  return owner+'/'+name; }
+function cloudReady(){ return IS_STATIC && !!localStorage.getItem('jh_gh_token') && !!localStorage.getItem('jh_compose_key'); }
+function saveCloudSetup(){
+  const t=document.getElementById('cmpGhTok').value.trim(), k=document.getElementById('cmpKey').value.trim();
+  if(t) localStorage.setItem('jh_gh_token',t); if(k) localStorage.setItem('jh_compose_key',k);
+  document.getElementById('cmpCloud').className='cmp-cloud'; syncNow();
+  openCompose(CMP.type,CMP.id,true);
+}
+function toggleCloudSetup(){ const c=document.getElementById('cmpCloud'); c.className=c.className.includes('show')?'cmp-cloud':'cmp-cloud show';
+  document.getElementById('cmpRepoName').textContent=ghRepo(); }
+const _b64=u=>{ let s=''; for(let i=0;i<u.length;i+=0x8000) s+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000)); return btoa(s); }, _unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+async function _ckKey(pass,salt,iter){ const base=await crypto.subtle.importKey('raw',new TextEncoder().encode(pass),'PBKDF2',false,['deriveKey']);
+  return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:iter,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']); }
+async function ckEnc(obj,pass){ const salt=crypto.getRandomValues(new Uint8Array(16)), iv=crypto.getRandomValues(new Uint8Array(12)), iter=100000;
+  const k=await _ckKey(pass,salt,iter); const ct=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv},k,new TextEncoder().encode(JSON.stringify(obj))));
+  return JSON.stringify({v:1,iter,salt:_b64(salt),iv:_b64(iv),ct:_b64(ct)}); }
+async function ckDec(b,pass){ const k=await _ckKey(pass,_unb64(b.salt),b.iter||250000);
+  return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:_unb64(b.iv)},k,_unb64(b.ct)))); }
+async function cloudCall(action,payload,onTick){
+  const tok=localStorage.getItem('jh_gh_token'), key=localStorage.getItem('jh_compose_key'), repo=ghRepo();
+  const req=(Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10)).toLowerCase();
+  const enc=await ckEnc({...payload,action,req},key);
+  const H={'Authorization':'Bearer '+tok,'X-GitHub-Api-Version':'2022-11-28'};
+  const r=await fetch(`https://api.github.com/repos/${repo}/actions/workflows/compose.yml/dispatches`,
+    {method:'POST',headers:{...H,'Accept':'application/vnd.github+json','Content-Type':'application/json'},body:JSON.stringify({ref:'main',inputs:{req,payload:enc}})});
+  if(r.status!==204) throw new Error(`GitHub didn't start the run (${r.status}): ${(await r.text()).slice(0,160)}`);
+  const t0=Date.now();
+  while(Date.now()-t0<12*60*1000){
+    await new Promise(res=>setTimeout(res,5000)); if(onTick) onTick(Math.round((Date.now()-t0)/1000));
+    const q=await fetch(`https://api.github.com/repos/${repo}/contents/results/${req}.json?ref=compose&_=${Date.now()}`,
+      {headers:{...H,'Accept':'application/vnd.github.raw+json'},cache:'no-store'});
+    if(q.status===200){ const blob=JSON.parse(await q.text()); return blob.ct ? await ckDec(blob,key) : blob; }
+    if(q.status===401||q.status===403) throw new Error('GitHub token rejected ('+q.status+'): check its permissions');
+  }
+  throw new Error('no result after 12 minutes: look at the "Cold email composer" runs in the repo\'s Actions tab');
+}
+/* ─── cross-device sync (GitHub Pages copy) ───
+   Applied / saved / rejected / deleted / hidden marks, the sent-email log and "Find recruiters" results live in ONE file,
+   sync/state.json on the repo's `compose` branch, encrypted with your compose key. Browsers read it with the same GitHub
+   token the composer uses; changes are written by the "Dashboard sync" workflow (the token never needs write access).
+   Each mark carries the time it changed; when two devices disagree, the newer change wins. */
+const GH_API=()=>localStorage.getItem('jh_gh_api')||'https://api.github.com';      // jh_gh_api: only for local tests
+let SYNC={busy:false,again:false,at:0,err:'',timer:null,pending:0,sent:'',sentAt:0,check:null};
+window.__jhSyncSoon=()=>{ if(!IS_STATIC) return; clearTimeout(SYNC.timer); SYNC.timer=setTimeout(syncNow,2500); };       // a burst of clicks → one batch
+const _lsj=(k,d)=>{ try{ const v=JSON.parse(localStorage.getItem(k)); return v==null?d:v; }catch(e){ return d; } };
+function syncLocal(){
+  const marks=_lsj('jh_marks',{}), ts=_lsj('jh_mark_ts',{}), del=new Set(_lsj('jh_deleted_urls',[])), m={};
+  for(const k in marks) m[k]=[marks[k], ts[k]||1];                        // marks from before sync existed count as oldest
+  for(const k in ts) if(k[0]==='u') m[k]=[del.has(k.slice(1))?'deleted':'kept', ts[k]];
+  for(const u of del) if(!m['u'+u]) m['u'+u]=['deleted',1];
+  return {v:1, m, o:_lsj('jh_outreach',[]), r:_lsj('jh_recruiters',{})};
+}
+function syncWriteLocal(st){
+  const marks={}, ts={}, del=[];
+  for(const k in st.m){ const [s,t]=st.m[k]; ts[k]=t; if(k[0]==='u'){ if(s==='deleted') del.push(k.slice(1)); } else marks[k]=s; }
+  localStorage.setItem('jh_marks',JSON.stringify(marks)); localStorage.setItem('jh_mark_ts',JSON.stringify(ts));
+  localStorage.setItem('jh_deleted_urls',JSON.stringify(del)); localStorage.setItem('jh_outreach',JSON.stringify(st.o));
+  localStorage.setItem('jh_recruiters',JSON.stringify(st.r));
+}
+const _oid=e=>[e.ref_type,e.ref_id,e.to_email,e.mode,e.at].join('|');
+function syncMerge(a,b){
+  const m={...(a.m||{})}; for(const k in (b.m||{})) if(!m[k] || b.m[k][1]>m[k][1]) m[k]=b.m[k];
+  const seen=new Set(), o=[]; for(const e of [...(a.o||[]),...(b.o||[])]){ const id=_oid(e); if(!seen.has(id)){ seen.add(id); o.push(e); } }
+  o.sort((x,y)=>String(y.at||'').localeCompare(String(x.at||'')));
+  const r={}, cut=Date.now()-REC_TTL;
+  for(const src of [a.r||{},b.r||{}]) for(const k in src){ const v=src[k]; if(v && (v.t||0)>cut && (!r[k] || v.t>r[k].t)) r[k]=v; }
+  return {v:1, m, o:o.slice(0,2000), r};
+}
+function syncSig(st){ return JSON.stringify([Object.keys(st.m).sort().map(k=>[k,st.m[k]]), st.o.map(_oid), Object.keys(st.r).sort().map(k=>[k,st.r[k].t])]); }
+async function _gz(s){ if(!window.CompressionStream) return null;
+  return _b64(new Uint8Array(await new Response(new Blob([s]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer())); }
+async function _gunz(b){ return await new Response(new Blob([_unb64(b)]).stream().pipeThrough(new DecompressionStream('gzip'))).text(); }
+function gh(path,opt={}){
+  return fetch(GH_API()+path,{...opt,cache:'no-store',headers:{'Authorization':'Bearer '+localStorage.getItem('jh_gh_token'),
+    'Accept':opt.accept||'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',...(opt.body?{'Content-Type':'application/json'}:{})}}); }
+function ghErr(r,what){
+  if(r.status===401) return new Error('GitHub rejected the token (401). Paste a new one in Sync setup');
+  if(r.status===403) return new Error(`GitHub refused to ${what} (403): the token needs Actions: Read and write and Contents: Read-only`);
+  return new Error(`GitHub answered ${r.status} when trying to ${what}`); }
+const SYNC_PATH='sync/state.json';                     // on the `compose` branch, written only by the "Dashboard sync" workflow
+async function syncRead(){                             // → the shared state, or null before the first save
+  const r=await gh(`/repos/${ghRepo()}/contents/${SYNC_PATH}?ref=compose&_=${Date.now()}`,{accept:'application/vnd.github.raw+json'});
+  if(r.status===404) return null;
+  if(r.status!==200) throw ghErr(r,'read the synced data');
+  let obj; try{ obj=await ckDec(JSON.parse(await r.text()), localStorage.getItem('jh_compose_key')); }
+  catch(e){ throw new Error("can't unlock the synced data: this browser's compose key is different from your other device's"); }
+  return obj.z ? JSON.parse(await _gunz(obj.z)) : obj;
+}
+function syncDelta(remote,st){                         // what this browser has that the shared copy doesn't (yet)
+  const d={v:1,m:{},o:[],r:{}}, rm=remote.m||{}, rr=remote.r||{};
+  for(const k in st.m) if(!rm[k] || st.m[k][1]>rm[k][1]) d.m[k]=st.m[k];
+  const ids=new Set((remote.o||[]).map(_oid)), full=(remote.o||[]).length>=2000, oldest=full?String(remote.o[remote.o.length-1].at||''):'';
+  for(const e of st.o) if(!ids.has(_oid(e)) && !(full && String(e.at||'')<=oldest)) d.o.push(e);
+  for(const k in st.r) if(!rr[k] || st.r[k].t>rr[k].t) d.r[k]=st.r[k];
+  return d;
+}
+const syncCount=d=>Object.keys(d.m).length+d.o.length+Object.keys(d.r).length;
+async function syncEncode(d){ let z=null; try{ z=await _gz(JSON.stringify(d)); }catch(e){}
+  return await ckEnc(z?{z}:d, localStorage.getItem('jh_compose_key')); }
+function syncSplit(d){
+  const items=[...Object.keys(d.m).map(k=>['m',k]),...d.o.map((e,i)=>['o',i]),...Object.keys(d.r).map(k=>['r',k])], h=Math.ceil(items.length/2);
+  const mk=part=>{ const x={v:1,m:{},o:[],r:{}}; for(const [t,k] of part){ if(t==='m') x.m[k]=d.m[k]; else if(t==='o') x.o.push(d.o[k]); else x.r[k]=d.r[k]; } return x; };
+  return [mk(items.slice(0,h)), mk(items.slice(h))];
+}
+async function syncPush(d){                            // one encrypted batch → the "Dashboard sync" workflow merges it in
+  const enc=await syncEncode(d);
+  if(enc.length>60000 && syncCount(d)>1){ for(const part of syncSplit(d)) await syncPush(part); return; }
+  const req=(Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10)).toLowerCase();
+  const r=await gh(`/repos/${ghRepo()}/actions/workflows/sync.yml/dispatches`,{method:'POST',body:JSON.stringify({ref:'main',inputs:{req,payload:enc}})});
+  if(r.status!==204) throw ghErr(r,'start the sync run');
+}
+async function syncNow(){
+  if(!IS_STATIC) return;
+  if(!cloudReady()){ syncBadge(); return; }
+  if(SYNC.busy){ SYNC.again=true; return; }
+  SYNC.busy=true; syncBadge();
+  try{
+    const remote=(await syncRead()) || {v:1,m:{},o:[],r:{}};
+    const local=syncLocal(), merged=syncMerge(remote,local), sig=syncSig(merged);   // no await from here to the local write,
+    const changedHere=sig!==syncSig(local); if(changedHere) syncWriteLocal(merged);  // so a click can't be lost in between
+    if(changedHere) await syncRedraw();
+    const delta=syncDelta(remote,merged); SYNC.pending=syncCount(delta);
+    if(SYNC.pending){                                  // send it; resend if the shared copy still lacks it 2 minutes later
+      const dsig=syncSig(syncMerge(delta,{}));
+      if(dsig!==SYNC.sent || Date.now()-SYNC.sentAt>120000){ await syncPush(delta); SYNC.sent=dsig; SYNC.sentAt=Date.now(); }
+      clearTimeout(SYNC.check); SYNC.check=setTimeout(syncNow,45000);
+    }
+    SYNC.at=Date.now(); SYNC.err='';
+  }catch(e){ SYNC.err=String(e && e.message || e); }
+  SYNC.busy=false; syncBadge();
+  if(SYNC.again){ SYNC.again=false; syncNow(); }
+}
+async function syncRedraw(){ await loadOutreach(); await Promise.all([loadJobs(), loadPosts(), loadStartups()]); }
+function syncBadge(){
+  const el=document.getElementById('syncState'); if(!el) return;
+  if(!IS_STATIC){ el.style.display='none'; return; }
+  el.style.display='';
+  const link='<a onclick="openSync()">Sync setup</a>';
+  el.innerHTML = !cloudReady() ? `📱 Your marks are saved in this browser only. <a onclick="openSync()">Sync across your devices</a>`
+    : SYNC.busy ? '🔄 Syncing…'
+    : SYNC.err ? `⚠️ Not synced: ${esc(SYNC.err)} · ${link}`
+    : SYNC.pending ? `⏳ Saving ${SYNC.pending} change${SYNC.pending>1?'s':''} for your other devices (about a minute) · ${link}`
+    : SYNC.at ? `✅ Synced across your devices · ${new Date(SYNC.at).toLocaleTimeString()} · ${link}` : `🔄 Sync starting… · ${link}`;
+  el.className='sub sync'+(SYNC.err||!cloudReady()?' warn':'');
+}
+function openSync(){
+  document.getElementById('syRepo').textContent=ghRepo(); document.getElementById('syMsg').textContent='';
+  document.getElementById('syGhTok').value=''; document.getElementById('syKey').value='';
+  document.getElementById('syHave').textContent = cloudReady() ? 'This browser is set up. Paste new values only to replace them.' : 'This browser is not set up yet.';
+  document.getElementById('syncM').classList.add('open');
+}
+function closeSync(){ document.getElementById('syncM').classList.remove('open'); }
+function saveSync(){
+  const t=document.getElementById('syGhTok').value.trim(), k=document.getElementById('syKey').value.trim();
+  if(t) localStorage.setItem('jh_gh_token',t); if(k) localStorage.setItem('jh_compose_key',k);
+  if(!cloudReady()){ document.getElementById('syMsg').textContent='Both the GitHub token and the compose key are needed.'; return; }
+  closeSync(); syncNow();
+}
+function setupLink(){ return location.origin+location.pathname+'#setup='+encodeURIComponent(btoa(JSON.stringify({t:localStorage.getItem('jh_gh_token'),k:localStorage.getItem('jh_compose_key')}))); }
+async function copySetupLink(){
+  const msg=document.getElementById('syMsg');
+  if(!cloudReady()){ msg.textContent='Set this browser up first (token + compose key above).'; return; }
+  const u=setupLink();
+  try{ await navigator.clipboard.writeText(u); msg.textContent='✅ Copied. Send it to yourself and open it on your other device.'; }
+  catch(e){ const i=document.getElementById('syPaste'); i.value=u; i.select(); msg.textContent='Copy the link from the box below.'; }
+}
+function useSetup(s){                             // s: a setup link or just its #setup=… part
+  const m=String(s||'').match(/#setup=([^&\s]+)/); if(!m) return false;
+  try{ const o=JSON.parse(atob(decodeURIComponent(m[1]))); if(!o.t||!o.k) return false;
+       localStorage.setItem('jh_gh_token',o.t); localStorage.setItem('jh_compose_key',o.k); return true; }catch(e){ return false; }
+}
+function pasteSetup(){
+  if(!useSetup(document.getElementById('syPaste').value)){ document.getElementById('syMsg').textContent="That isn't a setup link."; return; }
+  document.getElementById('syPaste').value=''; closeSync(); syncNow();
+}
+if((location.hash||'').startsWith('#setup=')){                  // opened from a setup link: store it, then drop it from the address bar
+  const ok=useSetup(location.hash); history.replaceState(null,'',location.pathname+location.search);
+  if(ok) setTimeout(()=>alert('✅ This device is set up. Your marks will now sync with your other devices.'),300);
+}
+document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible') syncNow(); });
+function outreachFor(type,id){ return OUTREACH.find(o=>o.ref_type===type && String(o.ref_id)===String(id)); }
+function outreachBadge(type,id){ const o=outreachFor(type,id); if(!o) return '';
+  return `<span class="badge sa" title="${esc(o.subject)} → ${esc(o.to_email)}">✉ ${o.mode==='sent'?'emailed':'draft'} ${esc((o.at||'').slice(5,10))}</span>`; }
+function reachBtn(type,id){ return `<button class="purple" onclick="openCompose('${type}','${esc(String(id))}')" title="Write and send a cold email for this">✉ Cold reach-out</button>`; }
+const EMAIL_RE=/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+function firstEmail(t){ const m=(t||'').match(EMAIL_RE)||[]; return m.find(e=>!/(example|domain|email)\.com$|\.(png|jpg|gif)$/i.test(e))||''; }
+function guessType(role){ const r=(role||'').toLowerCase();
+  if(/founder|\bceo\b|\bcto\b|owner|director/.test(r)) return 'founder';
+  if(/recruit|talent|\bhr\b|human resources|people|hiring|acquisition/.test(r)) return 'recruiter';
+  return 'recruiter'; }
+function firstName(n){ n=(n||'').trim(); if(!n||/anonymous|^u\/|^@/i.test(n)) return ''; return n.split(/\s+/)[0].replace(/[^A-Za-zÀ-ɏ'-]/g,''); }
+
+async function openCompose(type,id,keep){
+  if(!CMP_CFG){ try{ CMP_CFG=IS_STATIC?{}:await (await fetch('/api/compose/config')).json(); }catch(e){ CMP_CFG={}; } }
+  const local=!!CMP_CFG.local, cloud=cloudReady();
+  if(keep){ applyComposeState(local,cloud); return; }
+  let d={company:'',role:'',link:'',type:'recruiter',name:'',to:'',context:''};
+  if(type==='job'){ const j=allJobs.find(x=>String(x.id)===String(id)); if(!j) return;
+    d={company:j.company,role:j.title,link:j.direct_apply_url,type:j.founder_email&&!j.apply_email?'founder':'recruiter',
+       name:j.founder_email&&!j.apply_email?firstName(j.founder_name):'', to:j.apply_email||j.founder_email||'',
+       context:[`${j.title} at ${j.company}`, j.location&&('Location: '+j.location), j.experience_req&&('Experience: '+j.experience_req), j.salary&&('Salary: '+j.salary), j.match_reason].filter(Boolean).join('\n')};
+  } else if(type==='post'){ const p=allPosts.find(x=>String(x.id)===String(id)); if(!p) return;
+    const isCo=/company page|^@|hiring$/i.test(p.poster_role||'') || /^[a-z0-9.-]+$/.test(p.poster_name||'');   // a company account, not a person
+    d={company:isCo?(p.poster_name||''):'',role:'',link:p.post_url,type:guessType(p.poster_role),name:isCo?'':firstName(p.poster_name),to:firstEmail(p.post_text),
+       context:`Hiring post by ${p.poster_name||'someone'}${p.poster_role?' ('+p.poster_role+')':''} on ${p.source}:\n${p.post_text}`};
+  } else { const s=allStartups.find(x=>String(x.key)===String(id)); if(!s) return;
+    const dev=(s.roles&&s.roles.dev)||[], f=(s.founder_links||[])[0];
+    d={company:s.name,role:dev[0]?dev[0].title:'Software Engineer (React / Node.js)',link:dev[0]?dev[0].url:(s.careers||s.website||''),
+       type:'founder',name:f?firstName(f.name):'',to:((s.emails||[])[0]||{}).email||'',
+       context:[`${s.name}: ${s.description||''}`, s.sector&&('Sector: '+s.sector), s.funded_on&&(`Funding: ${s.amount||''} ${s.round||''} on ${s.funded_on}`), s.investors&&('Investors: '+s.investors), dev.length&&('Open developer roles: '+dev.map(r=>r.title).join(', '))].filter(Boolean).join('\n')};
+  }
+  CMP={type,id,context:d.context};
+  const g=x=>document.getElementById(x);
+  g('cmpCompany').value=d.company||''; g('cmpRole').value=d.role||''; g('cmpLink').value=d.link||'';
+  g('cmpType').value=d.type; g('cmpName').value=d.name||''; g('cmpTo').value=d.to||'';
+  g('cmpSubject').value=''; g('cmpBody').innerHTML=''; g('cmpFlags').className='cmp-flags'; g('cmpStatus').textContent='';
+  g('cmpModel').value=localStorage.getItem('jh_cmp_model')||CMP_CFG.model||'sonnet';
+  g('cmpEffort').value=localStorage.getItem('jh_cmp_effort')||CMP_CFG.effort||'medium';
+  applyComposeState(local,cloud);
+  checkRepeat();
+  g('cmp').classList.add('open');
+  (d.to?g('cmpName'):g('cmpTo')).focus();
+}
+function applyComposeState(local,cloud){
+  const g=x=>document.getElementById(x), note=g('cmpNote');
+  g('cmpFrom').textContent = CMP_CFG.from ? `${CMP_CFG.from_name||''} <${CMP_CFG.from}>` : (local?'set GMAIL_ADDRESS in .env':'your Gmail (from the GMAIL_ADDRESS repo secret)');
+  g('cmpResume').textContent = CMP_CFG.resume || 'your resume (from the ColdEmail kit)';
+  if(IS_STATIC && !cloud){ note.innerHTML='To write and send from this page, connect the cloud composer once. <a onclick="toggleCloudSetup()">Set it up</a>. Until then, use "Open in Gmail" or "Copy".'; note.className='cmp-note show'; }
+  else if(IS_STATIC){ note.innerHTML='Runs on GitHub Actions with your Claude plan and Gmail (about 2–3 min). <a onclick="toggleCloudSetup()">Cloud settings</a>'; note.className='cmp-note show'; }
+  else if(!CMP_CFG.can_send){ note.textContent='To send from here, add GMAIL_ADDRESS and GMAIL_APP_PASSWORD (a Gmail App Password) to .env and restart the dashboard. Until then use "Open in Gmail" or "Copy".'; note.className='cmp-note show'; }
+  else if(!CMP_CFG.can_generate){ note.textContent='Generate needs the Claude Code CLI and ~/ClaudeProjects/ColdEmail/CLAUDE.md on this Mac.'; note.className='cmp-note show'; }
+  else note.className='cmp-note';
+  g('cmpGen').disabled=!((local&&CMP_CFG.can_generate)||cloud);
+  g('cmpSend').disabled=g('cmpDraft').disabled=!((local&&CMP_CFG.can_send)||cloud);
+  g('cmpAttach').disabled=!(CMP_CFG.resume||cloud);
+}
+function closeCompose(){ document.getElementById('cmp').classList.remove('open'); }
+document.addEventListener('keydown',e=>{ if(e.key==='Escape' && document.getElementById('cmp').classList.contains('open')) closeCompose(); });
+function checkRepeat(){
+  const to=document.getElementById('cmpTo').value.trim().toLowerCase(), w=document.getElementById('cmpWarn');
+  const prev=to && OUTREACH.find(o=>o.mode==='sent' && (o.to_email||'').toLowerCase()===to);
+  const same=outreachFor(CMP.type,CMP.id);
+  if(prev){ w.textContent=`You already emailed ${prev.to_email} on ${prev.at.slice(0,10)} ("${prev.subject}").`; w.className='cmp-warn show'; }
+  else if(same){ w.textContent=`You already ${same.mode==='sent'?'emailed':'drafted an email to'} ${same.to_email} for this on ${same.at.slice(0,10)}.`; w.className='cmp-warn show'; }
+  else w.className='cmp-warn';
+}
+async function generateEmail(){
+  const g=x=>document.getElementById(x), btn=g('cmpGen'), st=g('cmpGenStatus');
+  btn.disabled=true; const t0=Date.now(); btn.textContent='✨ Writing…';
+  const tick=IS_STATIC?null:setInterval(()=>{ st.textContent=`Researching the company and writing… ${Math.round((Date.now()-t0)/1000)} s`; },1000);
+  if(IS_STATIC) st.textContent='Starting a GitHub Actions run…';
+  try{
+    const body={company:g('cmpCompany').value, role:g('cmpRole').value, job_link:g('cmpLink').value, recipient_type:g('cmpType').value,
+      first_name:g('cmpName').value, to:g('cmpTo').value, context:(CMP.context||'').slice(0,4000), model:g('cmpModel').value, effort:g('cmpEffort').value};
+    const d = IS_STATIC
+      ? await cloudCall('generate', body, s=>{ st.textContent=`Running on GitHub Actions… ${s} s (usually 2–3 min)`; })
+      : await (await fetch('/api/compose/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
+    if(!d.ok){ st.textContent='⚠️ '+(d.error||'failed'); return; }
+    g('cmpSubject').value=d.subject||''; g('cmpBody').innerHTML=d.body_html||'';
+    if(!g('cmpCompany').value && d.company) g('cmpCompany').value=d.company;
+    if(!g('cmpRole').value && d.role) g('cmpRole').value=d.role;
+    const fl=g('cmpFlags');
+    if((d.flags||[]).length || (d.sources||[]).length){
+      fl.innerHTML=(d.flags.length?'<b>Before you send</b><ul>'+d.flags.map(f=>`<li>${esc(f)}</li>`).join('')+'</ul>':'')+
+        (d.sources.length?'<div style="margin-top:4px">Sources: '+d.sources.map((u,i)=>`<a href="${esc(u)}" target="_blank" rel="noopener">${i+1}</a>`).join(' · ')+'</div>':'');
+      fl.className='cmp-flags show';
+    }
+    st.textContent=`Done in ${Math.round((Date.now()-t0)/1000)} s with ${d.model||''} ${d.effort?'('+d.effort+')':''}. Edit anything before sending.`;
+  }catch(e){ st.textContent='⚠️ '+e; }
+  finally{ if(tick) clearInterval(tick); btn.disabled=false; btn.textContent='✨ Generate again'; }
+}
+async function sendEmail(mode,confirmRepeat){
+  const g=x=>document.getElementById(x), st=g('cmpStatus');
+  const payload={mode, to:g('cmpTo').value.trim(), subject:g('cmpSubject').value.trim(), body_html:g('cmpBody').innerHTML,
+    attach_resume:g('cmpAttach').checked, company:g('cmpCompany').value, role:g('cmpRole').value, job_link:g('cmpLink').value,
+    recipient_type:g('cmpType').value, first_name:g('cmpName').value, ref:{type:CMP.type,id:CMP.id}, confirm_repeat:!!confirmRepeat};
+  if(/\[First name\]/i.test(g('cmpBody').innerText) && !confirm('The email still says "[First name]". Send anyway?')) return;
+  if(IS_STATIC && mode==='send' && !confirmRepeat){
+    const prev=OUTREACH.find(o=>o.mode==='sent' && (o.to_email||'').toLowerCase()===payload.to.toLowerCase());
+    if(prev && !confirm(`You already emailed ${prev.to_email} on ${prev.at.slice(0,10)}. Send again?`)) return;
+  }
+  g('cmpSend').disabled=g('cmpDraft').disabled=true; st.textContent=mode==='send'?'Sending…':'Saving to Gmail Drafts…';
+  try{
+    const d = IS_STATIC
+      ? await cloudCall(mode, payload, s=>{ st.textContent=`${mode==='send'?'Sending':'Saving the draft'} via GitHub Actions… ${s} s`; })
+      : await (await fetch('/api/compose/send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})).json();
+    if(IS_STATIC && d.ok){
+      const log=JSON.parse(localStorage.getItem('jh_outreach')||'[]');
+      log.unshift({ref_type:CMP.type,ref_id:String(CMP.id),to_email:payload.to,subject:payload.subject,mode:d.mode,at:new Date().toISOString()});
+      localStorage.setItem('jh_outreach',JSON.stringify(log.slice(0,2000))); window.__jhSyncSoon();
+      if(d.mode==='sent' && (CMP.type==='post'||CMP.type==='startup'))
+        await fetch('/api/status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:CMP.type==='post'?Number(CMP.id):CMP.id,status:'contacted',type:CMP.type})});
+    }
+    if(d.repeat){ g('cmpSend').disabled=g('cmpDraft').disabled=false;
+      if(confirm(d.error+'. Send again?')) return sendEmail(mode,true); st.textContent='Not sent.'; return; }
+    if(!d.ok){ st.textContent='⚠️ '+(d.error||'failed'); g('cmpSend').disabled=g('cmpDraft').disabled=false; return; }
+    st.textContent = d.mode==='sent' ? `✅ Sent to ${payload.to}` : '✅ Saved in your Gmail Drafts';
+    await loadOutreach();
+    if(CMP.type==='post') await loadPosts(); else if(CMP.type==='startup') await loadStartups(); else renderJobs();
+    setTimeout(closeCompose,1400);
+  }catch(e){ st.textContent='⚠️ '+e; g('cmpSend').disabled=g('cmpDraft').disabled=false; }
+}
+function openInGmail(){
+  const g=x=>document.getElementById(x);
+  const u='https://mail.google.com/mail/?view=cm&fs=1&to='+encodeURIComponent(g('cmpTo').value.trim())+
+          '&su='+encodeURIComponent(g('cmpSubject').value)+'&body='+encodeURIComponent(g('cmpBody').innerText);
+  window.open(u,'_blank','noopener');
+}
+function copyEmail(){
+  const body=document.getElementById('cmpBody').cloneNode(true);
+  body.querySelectorAll('*').forEach(n=>{ n.removeAttribute('style'); n.removeAttribute('class'); });
+  const html=body.innerHTML, text=document.getElementById('cmpBody').innerText;
+  const h=e=>{ e.clipboardData.setData('text/html',html); e.clipboardData.setData('text/plain',text); e.preventDefault(); };
+  document.addEventListener('copy',h); const ok=document.execCommand('copy'); document.removeEventListener('copy',h);
+  if(!ok && navigator.clipboard && window.ClipboardItem)
+    navigator.clipboard.write([new ClipboardItem({'text/html':new Blob([html],{type:'text/html'}),'text/plain':new Blob([text],{type:'text/plain'})})]);
+  document.getElementById('cmpStatus').textContent='Copied the body (links kept). Subject: '+document.getElementById('cmpSubject').value;
+}
+
+/* ─── who to contact: filtered LinkedIn people searches + on-demand "Find recruiters" ─── */
+const LI_INDIA='102713980';
+function liPeople(ids,kw,india){ const p=new URLSearchParams();
+  if(ids&&ids.length) p.set('currentCompany',JSON.stringify(ids)); if(india) p.set('geoUrn',JSON.stringify([LI_INDIA]));
+  p.set('keywords',kw); p.set('origin','FACETED_SEARCH'); return 'https://www.linkedin.com/search/results/people/?'+p.toString(); }
+function isIndiaLoc(l){ return /india|\(in\)|,\s*in\b|bengal|bangalore|hyderabad|mumbai|pune|chennai|delhi|gurgaon|gurugram|noida|kolkata|ahmedabad|kochi|jaipur|indore|chandigarh|coimbatore|mohali|trivandrum|karnataka|telangana|maharashtra|tamil|kerala|goa/i.test(l||''); }
+function smallCo(size){ const m=(size||'').match(/^(\d[\d,]*)/); return m ? (+m[1].replace(/,/g,''))<=200 : null; }   // "51-200 employees" → small; unknown → null
+function jobPeople(j){
+  const ids=j.li_ids||[], india=isIndiaLoc(j.location), co=j.company||'', pre=ids.length?'':`"${co}" `, where=india?' (India)':'';
+  const chips=[[`Recruiters at ${co}${where}`, liPeople(ids, pre+'recruiter OR "talent acquisition"', india)],
+               [`Engineering managers${where}`, liPeople(ids, pre+'"engineering manager" OR "head of engineering" OR "tech lead"', india)]];
+  const small=smallCo(j.li_size);
+  if(small!==false) chips.push([small?'Founders':'Founders (if a startup)', liPeople(ids, pre+'founder OR co-founder OR CEO OR CTO', false)]);
+  let prof=[]; try{ prof=JSON.parse(j.contacts||'[]').filter(c=>c.kind==='profile'); }catch(e){}
+  return `<div class="contacts"><span class="clabel" title="${ids.length?'Filtered to the company\'s LinkedIn page'+(j.li_size?' ('+esc(j.li_size)+')':''):'Company page not matched yet: searching by name'}">👥 LinkedIn${ids.length?'':' (by name)'}:</span>`+
+    chips.map(([l,u])=>`<a class="chip" href="${esc(u)}" target="_blank" rel="noopener">${esc(l)} ↗</a>`).join('')+
+    prof.map(c=>`<a class="chip" href="${esc(c.url)}" target="_blank" rel="noopener" title="${esc(c.note)}">${c.role==='Company page'?'Company page':esc(c.role)+': '+esc(c.name||'profile')} ↗</a>`).join('')+
+    `<button class="chip-btn" onclick="findRecruiters(${j.id})" title="One Google search (1 Serper credit) for this company's recruiters">🔎 Find recruiters</button></div>`+
+    `<div class="recs" id="rec${j.id}">${savedRecruiters(j)}</div>`;
+}
+const REC_TTL=30*864e5;
+const recKey=j=>(j.company||'').toLowerCase().replace(/[^a-z0-9]/g,'')+'|'+(j.location||'').toLowerCase().slice(0,40);
+function savedRecruiters(j){ try{ const c=JSON.parse(localStorage.getItem('jh_recruiters')||'{}')[recKey(j)];
+  return c && Date.now()-c.t<REC_TTL ? recruitersHtml(c.d,j,true) : ''; }catch(e){ return ''; } }
+async function findRecruiters(id){
+  const j=allJobs.find(x=>x.id===id); if(!j) return; const box=document.getElementById('rec'+id);
+  const ck=recKey(j);
+  let cache={}; try{ cache=JSON.parse(localStorage.getItem('jh_recruiters')||'{}'); }catch(e){}
+  if(cache[ck] && Date.now()-cache[ck].t<REC_TTL) return showRecruiters(box,cache[ck].d,j,true);
+  if(IS_STATIC && !cloudReady()){ box.innerHTML='<div class="notes">Connect the cloud composer first: ✉ Cold reach-out → Set it up.</div>'; return; }
+  box.innerHTML='<div class="notes">🔎 Searching…</div>';
+  try{
+    const body={company:j.company, location:j.location||''};
+    const d = IS_STATIC
+      ? await cloudCall('recruiters', body, s=>{ box.innerHTML=`<div class="notes">🔎 Searching via GitHub Actions… ${s} s</div>`; })
+      : await (await fetch('/api/recruiters',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
+    if(!d.ok){ box.innerHTML=`<div class="notes">⚠️ ${esc(d.error||'failed')}</div>`; return; }
+    cache[ck]={t:Date.now(),d}; localStorage.setItem('jh_recruiters',JSON.stringify(cache)); window.__jhSyncSoon();
+    showRecruiters(box,d,j,false);
+  }catch(e){ box.innerHTML=`<div class="notes">⚠️ ${esc(String(e.message||e))}</div>`; }
+}
+function showRecruiters(box,d,j,cached){ box.innerHTML=recruitersHtml(d,j,cached); }
+function recruitersHtml(d,j,cached){
+  const head=`<div class="notes">Recruiters / talent acquisition at ${esc(j.company)}${d.city?' · '+esc(d.city):''}${cached?' · saved result':''}${d.credits_left!=null?` · ${d.credits_left} searches left`:''}</div>`;
+  if(!(d.people||[]).length) return head+`<div class="notes">Google found nobody matching. Use the LinkedIn links above.</div>`;
+  return head+d.people.map(p=>`<div class="rec-row"><a href="${esc(p.url)}" target="_blank" rel="noopener" title="Opens their LinkedIn profile"><b>${esc(p.name)}</b></a>
+    <span>${esc(p.title)}</span>
+    <a class="chip search" href="${esc(p.search_url)}" target="_blank" rel="noopener" title="If the profile link doesn't open, search their name on LinkedIn">search ↗</a>
+    <button class="chip-btn" data-job="${j.id}" data-name="${esc(firstName(p.name))}" onclick="writeTo(this)">✉ Write</button></div>`).join('');
+}
+async function writeTo(btn){
+  await openCompose('job', btn.dataset.job);
+  document.getElementById('cmpName').value=btn.dataset.name||''; document.getElementById('cmpType').value='recruiter';
 }
 
 async function setJobStatus(id,s){
@@ -5268,6 +8087,8 @@ async function triggerAutoScan(){
   watchScan();
 }
 
+{ let t0=''; try{ t0=(location.hash||'').slice(1)||localStorage.getItem('jh_tab')||''; }catch(e){}
+  if(['jobs','posts','startups'].includes(t0)) switchTab(t0); }      // a refresh stays on the tab you were on
 refresh();
 pollScan().then(r=>{ if(r) watchScan(); });
 setInterval(()=>{ if(!scanTimer) refresh(); }, 60000);   // auto-refresh so new jobs show up without a reload
@@ -5275,6 +8096,429 @@ setInterval(()=>{ if(!scanTimer) refresh(); }, 60000);   // auto-refresh so new 
 </body>
 </html>
 """
+
+
+# ─────────────────────────── cold reach-out composer ────────────────────────
+#  "Cold reach-out" on a job / post / startup card opens a Gmail-style composer in the dashboard.
+#  Generate → the Claude Code CLI on this Mac (`claude -p`) writes the email with the rules in your ColdEmail project
+#  (~/ClaudeProjects/ColdEmail/CLAUDE.md + Chetan_CV.pdf), researching the company the way that project does.
+#  Send / Save draft → your Gmail over SMTP / IMAP with a Gmail App Password (GMAIL_ADDRESS + GMAIL_APP_PASSWORD in .env).
+#  Every email is logged in the `outreach` table so the same address is never emailed twice by accident.
+#  Works only in the dashboard on your Mac (start.command); the public GitHub Pages copy can't hold a password.
+
+COLD_EMAIL_DIR     = Path(os.path.expanduser(os.environ.get("COLD_EMAIL_DIR", "~/ClaudeProjects/ColdEmail")))
+RESUME_PATH        = Path(os.path.expanduser(os.environ.get("RESUME_PATH", str(COLD_EMAIL_DIR / "Chetan_CV.pdf"))))
+GMAIL_ADDRESS      = os.environ.get("GMAIL_ADDRESS", "").strip()
+GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "")
+GMAIL_FROM_NAME    = os.environ.get("GMAIL_FROM_NAME", "Chetan Sai")
+COLD_EMAIL_MODEL   = os.environ.get("COLD_EMAIL_MODEL", "sonnet")    # default model for writing emails (user choice 2026-11-28)
+COLD_EMAIL_EFFORT  = os.environ.get("COLD_EMAIL_EFFORT", "medium")
+COMPOSE_MODELS     = ("sonnet", "opus", "haiku")
+COMPOSE_EFFORTS    = ("low", "medium", "high", "xhigh", "max")
+_RECIPIENT_TYPES   = {"founder": "Founder / co-founder", "recruiter": "Recruiter / HR / talent acquisition",
+                      "referral": "Employee, for a referral"}
+
+
+def _claude_bin() -> str | None:
+    import shutil
+    return shutil.which("claude") or next((p for p in (os.path.expanduser("~/.local/bin/claude"), "/opt/homebrew/bin/claude",
+                                                       "/usr/local/bin/claude") if os.path.exists(p)), None)
+
+
+def compose_config() -> dict:
+    return {"local": True, "from": GMAIL_ADDRESS, "from_name": GMAIL_FROM_NAME,
+            "can_send": bool(GMAIL_ADDRESS and GMAIL_APP_PASSWORD),
+            "can_generate": bool(_claude_bin() and (COLD_EMAIL_DIR / "CLAUDE.md").exists()),
+            "resume": RESUME_PATH.name if RESUME_PATH.exists() else "",
+            "rules": str(COLD_EMAIL_DIR / "CLAUDE.md"), "models": list(COMPOSE_MODELS), "efforts": list(COMPOSE_EFFORTS),
+            "model": COLD_EMAIL_MODEL, "effort": COLD_EMAIL_EFFORT}
+
+
+_MD_LINK = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+
+
+def email_text_to_html(text: str) -> str:
+    """Plain email text from the writer → simple Gmail-friendly HTML: paragraphs, '- ' bullets, [word](url) links."""
+    import html as _h
+    def inline(s: str) -> str:
+        def plain(t: str) -> str:           # bare URLs (e.g. the "Job link:" line) become links too
+            return re.sub(r"https?://[^\s<]+[^\s<.,;:)]", lambda u: f'<a href="{u.group(0)}">{u.group(0)}</a>', _h.escape(t))
+        out, last = [], 0
+        for m in _MD_LINK.finditer(s):
+            out.append(plain(s[last:m.start()]))
+            out.append(f'<a href="{_h.escape(m.group(2), quote=True)}">{_h.escape(m.group(1))}</a>')
+            last = m.end()
+        out.append(plain(s[last:]))
+        return "".join(out)
+    blocks, cur = [], []
+    for line in text.replace("\r", "").split("\n"):
+        if line.strip():
+            cur.append(line.rstrip())
+        elif cur:
+            blocks.append(cur); cur = []
+    if cur:
+        blocks.append(cur)
+    html_parts = []
+    for b in blocks:
+        bullets = [l for l in b if re.match(r"\s*[-•*]\s+", l)]
+        if bullets and len(bullets) == len(b):
+            html_parts.append("<ul>" + "".join(f"<li>{inline(re.sub(r'^\s*[-•*]\s+', '', l))}</li>" for l in b) + "</ul>")
+        elif bullets:                         # a lead-in line followed by bullets
+            head = [l for l in b if l not in bullets]
+            html_parts.append("<p>" + "<br>".join(inline(l) for l in head) + "</p>")
+            html_parts.append("<ul>" + "".join(f"<li>{inline(re.sub(r'^\s*[-•*]\s+', '', l))}</li>" for l in bullets) + "</ul>")
+        else:
+            html_parts.append("<p>" + "<br>".join(inline(l) for l in b) + "</p>")
+    return "".join(html_parts)
+
+
+def email_html_to_text(html: str) -> str:
+    import html as _h
+    s = re.sub(r'<a [^>]*href="([^"]+)"[^>]*>(.*?)</a>', r"\2 (\1)", html, flags=re.S | re.I)
+    s = re.sub(r"<li[^>]*>", "- ", s, flags=re.I)
+    s = re.sub(r"</(p|ul|h\d)>", "\n\n", s, flags=re.I)
+    s = re.sub(r"</(div|li)>|<br\s*/?>", "\n", s, flags=re.I)
+    s = re.sub(r"<[^>]+>", "", s)
+    s = _h.unescape(s)
+    return re.sub(r"\n{3,}", "\n\n", s).strip()
+
+
+def _clean_email_html(html: str) -> str:
+    """The composer is contenteditable: keep text, links and lists, drop scripts, styles and event handlers."""
+    html = re.sub(r"<(script|style|iframe|object)[^>]*>.*?</\1>", "", html, flags=re.S | re.I)
+    html = re.sub(r"\s(on\w+|style|class|id)\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", "", html, flags=re.I)
+    html = re.sub(r'href\s*=\s*"\s*javascript:[^"]*"', 'href="#"', html, flags=re.I)
+    return html
+
+
+def generate_cold_email(p: dict) -> dict:
+    """Run `claude -p` inside the ColdEmail project folder so its CLAUDE.md rules (and the CV) apply as they do there."""
+    import subprocess
+    cfg = compose_config()
+    if not cfg["can_generate"]:
+        return {"ok": False, "error": "Claude Code CLI or ~/ClaudeProjects/ColdEmail/CLAUDE.md not found on this Mac"}
+    rtype = p.get("recipient_type") if p.get("recipient_type") in _RECIPIENT_TYPES else "recruiter"
+    first = (p.get("first_name") or "").strip()
+    ctx = (p.get("context") or "").strip()[:4000]
+    prompt = f"""Write one cold email following this project's CLAUDE.md rules exactly (recipient-type tone and closing ask,
+hard rules, style rules learned from feedback, under ~150 words, the links line, "Regards," / "Chetan Sai").
+
+Company: {p.get('company') or '(work it out from the job link / context)'}
+Role: {p.get('role') or '(work it out from the job link / context)'}
+Job link: {p.get('job_link') or '(none)'}
+Recipient type: {_RECIPIENT_TYPES[rtype]}
+Recipient first name: {first or ('(none: this is a shared inbox, so greet "Hi <Company> team")' if re.match(r"(hello|hi|careers?|jobs?|hr|hiring|talent|recruit\w*|people|team|info|contact)@", (p.get("to") or "").lower()) else '(unknown: greet with "Hi [First name]" so I can fill it in)')}
+Recipient email: {p.get('to') or '(not given)'}
+{('Context we already have (job post / hiring post text):' + chr(10) + ctx) if ctx else ''}
+
+Research the company as the project says (its site, product, recent news; read the job link if it helps).
+You are running headless inside the job dashboard, so ignore the "one-click copy" widget instructions and do not
+create any files. Reply with ONLY one JSON object, no code fence, no commentary:
+{{"subject": "...", "body": "plain-text email body; bullets start with '- '; the links line uses markdown [LinkedIn](url) | [GitHub](url) | [Portfolio](url)",
+  "company": "...", "role": "...", "flags": ["2-4 short 'before you send' flags"], "sources": ["urls you used"]}}"""
+    model = p.get("model") if p.get("model") in COMPOSE_MODELS else COLD_EMAIL_MODEL
+    effort = p.get("effort") if p.get("effort") in COMPOSE_EFFORTS else COLD_EMAIL_EFFORT
+    cmd = [_claude_bin(), "-p", prompt, "--output-format", "json", "--no-session-persistence",
+           "--allowedTools", "WebSearch", "WebFetch", "Read"]
+    if model:
+        cmd += ["--model", model]
+    if effort:
+        cmd += ["--effort", effort]
+    try:
+        r = subprocess.run(cmd, cwd=str(COLD_EMAIL_DIR), capture_output=True, text=True, timeout=300,
+                           stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "the writer took over 5 minutes, try again"}
+    try:
+        out = json.loads(r.stdout)
+        text = out.get("result", "") if isinstance(out, dict) else ""
+        if isinstance(out, dict) and out.get("is_error"):
+            return {"ok": False, "error": (text or "Claude Code returned an error")[:300]}
+    except Exception:
+        return {"ok": False, "error": (r.stderr or r.stdout or "no output from claude")[-300:]}
+    m = re.search(r"\{.*\}", text, re.S)
+    try:
+        em = json.loads(m.group(0)) if m else None
+    except Exception:
+        em = None
+    if not em or not em.get("body"):
+        return {"ok": False, "error": "the writer didn't return an email", "raw": text[-1500:]}
+    body = str(em["body"]).strip()
+    return {"ok": True, "subject": str(em.get("subject", "")).strip(), "body_text": body,
+            "body_html": email_text_to_html(body), "company": em.get("company", ""), "role": em.get("role", ""),
+            "flags": [str(f) for f in (em.get("flags") or [])][:6], "sources": [str(s) for s in (em.get("sources") or [])][:8],
+            "model": model, "effort": effort, "cost_usd": out.get("total_cost_usd") if isinstance(out, dict) else None}
+
+
+def _build_message(to: str, subject: str, html: str, attach: bool):
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg["From"] = email.utils.formataddr((GMAIL_FROM_NAME, GMAIL_ADDRESS))
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg["Date"] = email.utils.formatdate(localtime=True)
+    msg["Message-ID"] = email.utils.make_msgid(domain=GMAIL_ADDRESS.split("@")[-1] or "localhost")
+    msg.set_content(email_html_to_text(html))
+    msg.add_alternative(f'<div dir="ltr" style="font-family:Arial,sans-serif;font-size:14px">{html}</div>', subtype="html")
+    if attach and RESUME_PATH.exists():
+        msg.add_attachment(RESUME_PATH.read_bytes(), maintype="application", subtype="pdf", filename=RESUME_PATH.name)
+    return msg
+
+
+def _gmail_drafts_box(imap) -> str:
+    typ, boxes = imap.list()
+    for b in boxes or []:
+        line = b.decode(errors="replace") if isinstance(b, bytes) else str(b)
+        if "\\Drafts" in line:
+            name = line.rsplit(' "/" ', 1)[-1].strip()
+            return name if name.startswith('"') else f'"{name}"'
+    return '"[Gmail]/Drafts"'
+
+
+_EMAIL_OK = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[a-z]{2,}$", re.I)
+
+
+def send_cold_email(p: dict) -> dict:
+    """mode 'send' → SMTP (Gmail keeps a copy in Sent); mode 'draft' → IMAP APPEND into Gmail Drafts."""
+    import smtplib
+    import imaplib
+    import time as _t
+    if not (GMAIL_ADDRESS and GMAIL_APP_PASSWORD):
+        return {"ok": False, "error": "set GMAIL_ADDRESS and GMAIL_APP_PASSWORD in .env, then restart the dashboard"}
+    to, subject = (p.get("to") or "").strip(), (p.get("subject") or "").strip()
+    html = _clean_email_html(p.get("body_html") or "")
+    mode = "draft" if p.get("mode") == "draft" else "send"
+    if not _EMAIL_OK.match(to):
+        return {"ok": False, "error": "the To address doesn't look like one email address"}
+    if not subject or len(email_html_to_text(html)) < 20:
+        return {"ok": False, "error": "subject or body is empty"}
+    conn = get_db()
+    prev = conn.execute("SELECT at, mode FROM outreach WHERE lower(to_email)=lower(?) AND mode='sent' ORDER BY id DESC LIMIT 1",
+                        (to,)).fetchone()
+    if prev and mode == "send" and not p.get("confirm_repeat"):
+        conn.close()
+        return {"ok": False, "repeat": True, "error": f"you already emailed {to} on {prev['at'][:10]}"}
+    msg = _build_message(to, subject, html, bool(p.get("attach_resume", True)))
+    try:
+        if mode == "send":
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=40) as s:
+                s.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+                s.send_message(msg)
+        else:
+            im = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=40)
+            try:
+                im.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+                typ, resp = im.append(_gmail_drafts_box(im), "(\\Draft)", imaplib.Time2Internaldate(_t.time()), msg.as_bytes())
+                if typ != "OK":
+                    raise RuntimeError(f"Gmail refused the draft: {resp}")
+            finally:
+                try: im.logout()
+                except Exception: pass
+    except (smtplib.SMTPAuthenticationError, smtplib.SMTPServerDisconnected):
+        conn.close()
+        return {"ok": False, "error": "Gmail rejected the login: the App Password must be created while signed in to "
+                                      f"{GMAIL_ADDRESS} (run ./setup_cloud_composer.sh --gmail)"}
+    except Exception as e:
+        conn.close()
+        return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+    ref = p.get("ref") or {}
+    conn.execute("INSERT INTO outreach (ref_type, ref_id, company, role, job_link, to_email, recipient_type, first_name, "
+                 "subject, mode, at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                 (str(ref.get("type", "")), str(ref.get("id", "")), p.get("company", ""), p.get("role", ""),
+                  p.get("job_link", ""), to, p.get("recipient_type", ""), p.get("first_name", ""), subject,
+                  "sent" if mode == "send" else "draft", now_utc()))
+    if mode == "send":                     # posts and startups have a "contacted" status; jobs keep theirs (you may still apply)
+        if ref.get("type") == "post" and str(ref.get("id", "")).isdigit():
+            conn.execute("UPDATE posts SET status='contacted' WHERE id=?", (int(ref["id"]),))
+        elif ref.get("type") == "startup":
+            conn.execute("UPDATE startups SET status='contacted' WHERE key=?", (str(ref.get("id")),))
+    conn.commit(); conn.close()
+    return {"ok": True, "mode": "sent" if mode == "send" else "draft"}
+
+
+# ── the same composer from the GitHub Pages dashboard ───────────────────────
+#  The public page can't hold secrets, so it starts the "compose" GitHub Actions workflow with an ENCRYPTED request
+#  (key = COMPOSE_KEY: a repo secret + typed once into the dashboard). The runner unpacks the encrypted ColdEmail kit
+#  (compose/kit.enc: your CLAUDE.md rules + resume), runs the same generate / send code, and writes the encrypted
+#  result to the `compose` branch, where the page picks it up. Nothing readable ever lands in the public repo.
+COMPOSE_KIT = BASE_DIR / "compose" / "kit.enc"
+_REQ_OK = re.compile(r"^[a-z0-9-]{8,40}$")
+
+
+def _decrypt_payload(blob: dict, password: str) -> object:
+    import base64
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    d = lambda x: base64.b64decode(x)
+    key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), d(blob["salt"]), int(blob.get("iter", 250_000)), 32)
+    return json.loads(AESGCM(key).decrypt(d(blob["iv"]), d(blob["ct"]), None).decode("utf-8"))
+
+
+def pack_compose_kit() -> bool:
+    """Encrypt ~/ClaudeProjects/ColdEmail/CLAUDE.md + the resume into compose/kit.enc for the cloud composer."""
+    key = os.environ.get("COMPOSE_KEY", "")
+    rules_f = COLD_EMAIL_DIR / "CLAUDE.md"
+    if not key or not rules_f.exists() or not RESUME_PATH.exists():
+        print(f"need COMPOSE_KEY in .env, {rules_f} and {RESUME_PATH}")
+        return False
+    import base64
+    kit = {"rules": rules_f.read_text(), "resume_name": RESUME_PATH.name,
+           "resume_b64": base64.b64encode(RESUME_PATH.read_bytes()).decode(), "packed": now_utc()}
+    COMPOSE_KIT.parent.mkdir(exist_ok=True)
+    COMPOSE_KIT.write_text(json.dumps(_encrypt_payload(kit, key)))
+    print(f"packed {rules_f.name} + {RESUME_PATH.name} → {COMPOSE_KIT} (encrypted)")
+    return True
+
+
+SYNC_PATH = "sync/state.json"           # on the `compose` branch; encrypted with COMPOSE_KEY
+
+
+def _sync_open(obj: dict) -> dict:
+    """Decrypted sync blob → state. The browser gzips it ({"z": base64}) when it can."""
+    import base64, gzip as _gz
+    if isinstance(obj, dict) and "z" in obj:
+        obj = json.loads(_gz.decompress(base64.b64decode(obj["z"])).decode("utf-8"))
+    return obj if isinstance(obj, dict) else {}
+
+
+def sync_merge(a: dict, b: dict) -> dict:
+    """Same rules as the dashboard's syncMerge: per mark the newer change wins; emailed log = union (newest 2000);
+    saved recruiter results: newer wins, older than 30 days dropped."""
+    m = dict(a.get("m") or {})
+    for k, v in (b.get("m") or {}).items():
+        if k not in m or (v[1] or 0) > (m[k][1] or 0):
+            m[k] = v
+    seen, o = set(), []
+    for e in list(a.get("o") or []) + list(b.get("o") or []):
+        oid = "|".join(str(e.get(x, "")) for x in ("ref_type", "ref_id", "to_email", "mode", "at"))
+        if oid not in seen:
+            seen.add(oid); o.append(e)
+    o.sort(key=lambda e: str(e.get("at") or ""), reverse=True)
+    cut = (time.time() - 30 * 86400) * 1000
+    r = {}
+    for src in (a.get("r") or {}, b.get("r") or {}):
+        for k, v in src.items():
+            if v and (v.get("t") or 0) > cut and (k not in r or v["t"] > r[k]["t"]):
+                r[k] = v
+    return {"v": 1, "m": m, "o": o[:2000], "r": r}
+
+
+def sync_store_run() -> int:
+    """GitHub Actions entry point (sync.yml): merge one encrypted batch of dashboard changes into sync/state.json.
+    Uses the workflow's own token, so the browser's GitHub token never needs write access. Retries on a race."""
+    import base64
+    key, payload = os.environ.get("COMPOSE_KEY", ""), os.environ.get("SYNC_PAYLOAD", "")
+    repo, gh_token = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GH_TOKEN", "")
+    try:
+        delta = _sync_open(_decrypt_payload(json.loads(payload), key))
+    except Exception:
+        print("could not decrypt the batch (different compose key?)"); return 1
+    api = f"https://api.github.com/repos/{repo}/contents/{SYNC_PATH}"
+    H = {"Authorization": f"Bearer {gh_token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    for attempt in range(6):
+        sha, cur = None, {}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(api + "?ref=compose", headers=H), timeout=30) as r:
+                f = json.loads(r.read().decode())
+            sha = f["sha"]
+            raw = base64.b64decode(f["content"]) if f.get("content") else b""
+            if not raw and f.get("download_url"):
+                with urllib.request.urlopen(f["download_url"], timeout=30) as r2:
+                    raw = r2.read()
+            cur = _sync_open(_decrypt_payload(json.loads(raw.decode()), key))
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                print(f"read failed: {e.code}"); time.sleep(3); continue
+        except Exception as e:
+            print(f"stored state unreadable ({type(e).__name__}); starting fresh")
+        merged = sync_merge(cur, delta)
+        import gzip as _gz
+        blob = _encrypt_payload({"z": base64.b64encode(_gz.compress(json.dumps(merged).encode())).decode()}, key)
+        body = {"message": "sync", "branch": "compose",
+                "content": base64.b64encode(json.dumps(blob).encode()).decode()}
+        if sha:
+            body["sha"] = sha
+        try:
+            req = urllib.request.Request(api, data=json.dumps(body).encode(), method="PUT", headers={**H, "Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=30).close()
+            print(f"stored: {len(merged['m'])} marks, {len(merged['o'])} emails, {len(merged['r'])} recruiter results")
+            return 0
+        except urllib.error.HTTPError as e:
+            print(f"write race ({e.code}), retrying"); time.sleep(2 + attempt * 2)
+    return 1
+
+
+def compose_run(out_path: str) -> None:
+    """GitHub Actions entry point: decrypt the request, run generate / send, write the encrypted result."""
+    import base64
+    import tempfile
+    key, req = os.environ.get("COMPOSE_KEY", ""), os.environ.get("COMPOSE_REQ", "")
+    def done(res: dict) -> None:
+        body = json.dumps(_encrypt_payload(res, key)) if key else json.dumps({"ok": False, "error": res.get("error", "")})
+        Path(out_path).write_text(body)
+    if not key:
+        return done({"ok": False, "error": "the COMPOSE_KEY repo secret is missing: run setup_cloud_composer.sh on your Mac"})
+    if not _REQ_OK.match(req):
+        return done({"ok": False, "error": "bad request id"})
+    try:
+        p = _decrypt_payload(json.loads(os.environ.get("COMPOSE_PAYLOAD", "{}")), key)
+    except Exception:
+        return done({"ok": False, "error": "couldn't decrypt the request: the compose key in the dashboard doesn't match the repo secret"})
+    if not isinstance(p, dict) or p.get("req") != req:
+        return done({"ok": False, "error": "request id mismatch"})
+    try:
+        kit = _decrypt_payload(json.loads(COMPOSE_KIT.read_text()), key)
+    except Exception:
+        return done({"ok": False, "error": "compose/kit.enc is missing or was packed with another key: run setup_cloud_composer.sh --kit"})
+    tmp = Path(tempfile.mkdtemp(prefix="coldemail-"))
+    (tmp / "CLAUDE.md").write_text(kit["rules"])
+    (tmp / kit.get("resume_name", "resume.pdf")).write_bytes(base64.b64decode(kit["resume_b64"]))
+    g = globals()
+    g["COLD_EMAIL_DIR"], g["RESUME_PATH"] = tmp, tmp / kit.get("resume_name", "resume.pdf")
+    g["DB_PATH"] = tmp / "compose.db"                 # throwaway: the outreach log lives in your browser, not the public repo
+    init_db()
+    action = p.get("action")
+    if action == "check":                              # setup test: log in to Gmail and ask Claude one word, send nothing
+        res = {"ok": True, "gmail": "", "claude": ""}
+        try:
+            import smtplib
+            import base64
+            sm = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30); sm.ehlo()
+            code, msg = sm.docmd("AUTH", "PLAIN " + base64.b64encode(f"\0{GMAIL_ADDRESS}\0{GMAIL_APP_PASSWORD}".encode()).decode())
+            res["gmail"] = "ok" if code == 235 else f"{code} {msg.decode(errors='replace')[:90]}"
+        except Exception as e:
+            res["gmail"] = f"{type(e).__name__}: {str(e)[:160]}"
+        import subprocess
+        tok = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+        shape = "sk-ant-oat token" if re.fullmatch(r"sk-ant-oat\d\d-[A-Za-z0-9_-]{20,}", tok) else \
+                f"not a valid token shape ({len(tok)} chars, starts '{tok[:7]}', non-ASCII: {any(ord(c) > 127 for c in tok)})"
+        try:
+            r = subprocess.run([_claude_bin() or "claude", "-p", "Reply with the word ok", "--model", "haiku",
+                                "--no-session-persistence", "--output-format", "json"], capture_output=True, text=True, timeout=120,
+                               stdin=subprocess.DEVNULL)
+            o = json.loads(r.stdout or "{}")
+            res["claude"] = "ok" if not o.get("is_error") and o.get("result") else f"{(o.get('result') or r.stderr or '')[:160]}"
+        except Exception as e:
+            res["claude"] = f"{type(e).__name__}: {str(e)[:160]}"
+        res["claude_token"] = shape
+        res["gmail_address"] = re.sub(r"^(.).*(.)@", r"\1***\2@", GMAIL_ADDRESS)
+        res["gmail_password_len"] = len(GMAIL_APP_PASSWORD)
+    elif action == "recruiters":
+        res = find_recruiters(p)
+    elif action == "generate":
+        res = generate_cold_email(p)
+    elif action in ("send", "draft"):
+        res = send_cold_email({**p, "mode": action, "confirm_repeat": True})   # repeat check runs in the browser
+    else:
+        res = {"ok": False, "error": f"unknown action {action!r}"}
+    res["kit_packed"] = kit.get("packed", "")
+    done(res)
+
+
+def outreach_log() -> list[dict]:
+    conn = get_db()
+    rows = conn.execute("SELECT ref_type, ref_id, to_email, subject, mode, at FROM outreach ORDER BY id DESC LIMIT 2000").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
 
 
 # ─────────────────────────── HTTP server ────────────────────────────────────
@@ -5324,8 +8568,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             rows = conn.execute(
                 "SELECT * FROM jobs WHERE link_type!='board' ORDER BY match_score DESC, id DESC"
             ).fetchall()
+            out = collapse_duplicates(attach_li(conn, [dict(r) for r in rows]))
             conn.close()
-            self._json([dict(r) for r in rows])
+            self._json(out)
             return
 
         if path == "/api/meta":
@@ -5335,10 +8580,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/startups":
             conn = get_db()
             rows = conn.execute("SELECT key, name, funded_on, data, score, status FROM startups "
-                                "WHERE funded_on >= ? ORDER BY score DESC, funded_on DESC",
-                                ((datetime.now() - timedelta(days=183)).strftime("%Y-%m-%d"),)).fetchall()
+                                "ORDER BY score DESC, funded_on DESC LIMIT 8000").fetchall()
             conn.close()
-            self._json([{**json.loads(r["data"]), "key": r["key"], "score": r["score"], "status": r["status"]} for r in rows])
+            self._json([{**json.loads(r["data"]), "key": r["key"], "score": r["score"], "status": r["status"]} for r in rows
+                        if startup_visible(json.loads(r["data"]), r["funded_on"])])
             return
 
         if path == "/api/posts":
@@ -5363,6 +8608,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._json(dict(SCAN_STATE))
             return
 
+        if path == "/api/compose/config":
+            self._json(compose_config())
+            return
+
+        if path == "/api/outreach":
+            self._json(outreach_log())
+            return
+
         # Serve dashboard for all other GET paths
         body = DASHBOARD_HTML.encode()
         self.send_response(200)
@@ -5382,7 +8635,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(length).decode() or "{}")
 
         if self.path == "/api/status":
-            if payload.get("status") not in ("new", "saved", "applied", "rejected", "contacted"):
+            if payload.get("status") not in ("new", "saved", "applied", "rejected", "contacted", "deleted"):
                 self._json({"error": "bad status"}, 400)
                 return
             conn = get_db()
@@ -5393,6 +8646,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 conn.execute("UPDATE posts SET status=? WHERE id=?",
                              (payload["status"], int(payload["id"])))
             else:
+                if payload["status"] == "deleted":
+                    r = conn.execute("SELECT direct_apply_url FROM jobs WHERE id=?", (int(payload["id"]),)).fetchone()
+                    if r:
+                        conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (norm_url(r["direct_apply_url"]), now_utc()))
                 conn.execute("UPDATE jobs SET status=? WHERE id=?",
                              (payload["status"], int(payload["id"])))
             conn.commit(); conn.close()
@@ -5405,6 +8662,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "output": f"+{res['new_jobs']} jobs, +{res['new_posts']} posts, {res['removed']} closed/removed"})
             else:
                 self._json({"ok": False, "error": res.get("error", "sync failed")})
+            return
+
+        if self.path == "/api/compose/generate":
+            self._json(generate_cold_email(payload))
+            return
+
+        if self.path == "/api/recruiters":
+            self._json(find_recruiters(payload))
+            return
+
+        if self.path == "/api/compose/send":
+            self._json(send_cold_email(payload))
             return
 
         if self.path == "/api/scan":
@@ -5430,10 +8699,21 @@ def main() -> None:
     parser.add_argument("--discover",   action="store_true", help="Run the daily discovery step now and exit")
     parser.add_argument("--startups",   action="store_true", help="Collect + enrich funded startups and exit")
     parser.add_argument("--posts",      action="store_true", help="Pull + vet hiring posts only (LinkedIn via Apify) and exit")
+    parser.add_argument("--compose-run", metavar="OUT", help="(GitHub Actions) run one encrypted composer request, write the result to OUT")
+    parser.add_argument("--sync-store", action="store_true", help="(GitHub Actions) merge one encrypted batch of dashboard marks")
+    parser.add_argument("--pack-compose-kit", action="store_true", help="Encrypt the ColdEmail rules + resume into compose/kit.enc")
     parser.add_argument("--port",       type=int, default=SERVE_PORT)
     parser.add_argument("--host",       default=SERVE_HOST,
                         help="Bind host (use 0.0.0.0 for cloud/public access)")
     args = parser.parse_args()
+
+    if args.compose_run:
+        compose_run(args.compose_run)
+        return
+    if args.sync_store:
+        sys.exit(sync_store_run())
+    if args.pack_compose_kit:
+        sys.exit(0 if pack_compose_kit() else 1)
 
     init_db()
 
