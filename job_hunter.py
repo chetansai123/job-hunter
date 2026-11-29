@@ -4915,6 +4915,20 @@ def fix_oracle_jobs(limit: int = 60) -> dict:
     return {"renamed": renamed, "removed": removed, "merged": merged}
 
 
+# Career-site codes that read badly on the dashboard (Workday / Keka / Zoho tenant slugs) → the company's real name.
+_DISPLAY_NAMES = {"q2ebanking": "Q2", "hpinc": "HP", "hp": "HP", "hpe": "HPE", "bristolmyerssquibb": "Bristol Myers Squibb",
+                  "fulcrumdigital": "Fulcrum Digital", "rojointegrations": "Roj Integrations", "ncr": "NCR", "dbs": "DBS",
+                  "irsl": "IRSL", "mmc": "Marsh McLennan", "eabw": "Mouser", "edbz": "Texas Instruments", "hdpc": "Goldman Sachs",
+                  "hcbt": "Kotak Mahindra Bank", "hczw": "CSC", "ejta": "Fortive", "iaaviz": "Icertis", "hdga": "Lucy Group",
+                  "ebfr": "Oceaneering", "ebwi": "Liquidity Services", "goldmansachs.com": "Goldman Sachs", "kotak.com": "Kotak Mahindra Bank",
+                  "fa-ewdg-saasfaprod1": "Cyncly", "fa-ertb-saasfaprod1": "Photon", "fa-euxc-saasfaprod1": "Citco",
+                  "fa-etvl-saasfaprod1": "Zensar", "fa-eumz-saasfaprod1": "Quess", "beyondkey": "Beyond Key", "pwc": "PwC"}
+
+
+def display_name(company: str) -> str:
+    return _DISPLAY_NAMES.get((company or "").strip().lower(), company)
+
+
 def collapse_duplicates(jobs: list[dict]) -> list[dict]:
     """Rule 12: one card per opening. The same company + title showing up twice (the same requisition on two of the
     company's career sites, or the same role posted once per city) becomes ONE listing with the cities combined and the
@@ -4926,6 +4940,7 @@ def collapse_duplicates(jobs: list[dict]) -> list[dict]:
     groups: dict[tuple, dict] = {}
     out: list[dict] = []
     for j in order:
+        j = {**j, "company": display_name(j.get("company") or "")}
         k = (_company_key(j.get("company") or ""), tkey(j.get("title") or ""))
         if not k[0] or not k[1]:
             out.append(j); continue
