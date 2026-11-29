@@ -3015,6 +3015,12 @@ def collect_linkedin_search(rules: dict) -> list[dict]:
     """Free route to LinkedIn hiring posts: Serper / Tavily (free tiers) find URLs, the public page gives the full text."""
     if not (SERPER_API_KEY or TAVILY_API_KEY) and os.environ.get("DDG_FALLBACK", "1") != "1":
         return []
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if _kv_get("li_search_day") == today:             # the phrases only change daily: repeating them re-finds the same posts
+        print("[linkedin-search] already searched today, skipped")
+        return []
+    if not serper_scan_ok("linkedin-search"):
+        return []
     day = datetime.now().toordinal()
     n = int(os.environ.get("LI_SEARCH_QUERIES", "6"))
     phrases = [LI_SEARCH_PHRASES[(day * n + i) % len(LI_SEARCH_PHRASES)] for i in range(n)]      # rotate through the list daily
@@ -3027,6 +3033,7 @@ def collect_linkedin_search(rules: dict) -> list[dict]:
             if u not in known and u not in urls:
                 urls.append(u)
         time.sleep(0.5)
+    _kv_set("li_search_day", today)
     print(f"[linkedin-search] {len(phrases)} searches → {len(urls)} new post URLs "
           f"({'Serper' if SERPER_API_KEY else 'Tavily' if TAVILY_API_KEY else 'keyless'})")
     out = []
@@ -4355,6 +4362,47 @@ def resolve_bigco(company: str, title: str, rules: dict | None = None) -> tuple[
 
 
 SERPER_RESOLVE_PER_DAY = int(os.environ.get("SERPER_RESOLVE_PER_DAY", "40"))
+# Serper's free searches are a one-time grant. Scheduled scans stop using them below this many, so the dashboard's
+# on-demand "Find recruiters" (find_recruiters, never gated) keeps working.
+SERPER_SCAN_FLOOR = int(os.environ.get("SERPER_SCAN_FLOOR", "100"))
+_SERPER_BALANCE: list = []          # [balance or None], read once per process (= once per scan)
+_SERPER_GATE_NOTED: set = set()
+
+
+def serper_balance() -> int | None:
+    """Serper credits left (one free /account call, cached for the rest of this run). None = unknown."""
+    if not SERPER_API_KEY:
+        return None
+    if not _SERPER_BALANCE:
+        bal = None
+        try:
+            req = urllib.request.Request("https://google.serper.dev/account", headers={"X-API-KEY": SERPER_API_KEY})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                bal = int(json.loads(r.read().decode()).get("balance"))
+        except Exception:
+            bal = None
+        _SERPER_BALANCE.append(bal)
+    return _SERPER_BALANCE[0]
+
+
+def serper_scan_ok(what: str = "") -> bool:
+    """May a SCAN spend a Serper search now? No when the balance is under SERPER_SCAN_FLOOR, or when this is a full
+    scan started less than 2 h after the previous full scan ended (GitHub's backup timer firing late)."""
+    if not SERPER_API_KEY:
+        return True                                      # Tavily / keyless paths are not metered here
+    why = ""
+    if SCAN_MODE == "full" and not _due("last_full_scan", 2):
+        why = "a full scan already ran less than 2 h ago"
+    else:
+        bal = serper_balance()
+        if bal is not None and bal < SERPER_SCAN_FLOOR:
+            why = f"only {bal} Serper searches left (floor {SERPER_SCAN_FLOOR}, kept for Find recruiters)"
+    if why:
+        if why not in _SERPER_GATE_NOTED:
+            _SERPER_GATE_NOTED.add(why)
+            print(f"[serper] scan searches skipped: {why}")
+        return False
+    return True
 _JOB_SITE_NOISE = ("linkedin.", "indeed.", "glassdoor.", "naukri.", "foundit.", "monster", "shine.com", "timesjobs.", "iimjobs.",
                    "hirist.", "instahyre.", "cutshort.", "wellfound.", "angel.co", "ziprecruiter.", "simplyhired.", "jooble.",
                    "talent.com", "startup.jobs", "sorce.jobs", "jobspri.", "huntyourtribe.", "builtin.", "ambitionbox.", "apna.co",
@@ -4385,6 +4433,8 @@ def resolve_by_search(company: str, title: str, rules: dict | None = None) -> tu
                 return (c["url"], c.get("loc", "")) if c.get("url") else None
         except ValueError:
             pass
+    if not serper_scan_ok("resolve"):
+        return None
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with _RESOLVE_LOCK:
         used = int(_kv_get(f"serper_resolve:{day}") or 0)
@@ -5853,6 +5903,8 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
                "candidates": len(candidates), "jd_read": len(fresh), "sources": per_source,
                "rejected": dict(top), "post_rejects": post_rejects}
     print(f"[scan complete] {summary}")
+    if SCAN_MODE == "full" and not custom_urls:
+        _kv_set("last_full_scan", now_utc())          # a full scan starting < 2 h later skips its Serper searches
     return summary
 
 
@@ -6499,7 +6551,8 @@ SALARY_FLOOR_EST = float(os.environ.get("SALARY_FLOOR_EST", "7"))
 
 def company_sde_salary(company: str) -> float | None:
     """Typical software-engineer pay at `company` in India (LPA), from Google result snippets (Serper / Tavily — no
-    site is scraped). Cached 30 days. None = unknown (no key, or nothing found)."""
+    site is scraped). Cached 90–120 days (spread per company so old lookups don't all expire on one day).
+    None = unknown (no key, or nothing found)."""
     if not company or not (SERPER_API_KEY or TAVILY_API_KEY):
         return None
     words = re.findall(r"[a-z0-9]+", company.lower())
@@ -6510,10 +6563,12 @@ def company_sde_salary(company: str) -> float | None:
     if cached:
         try:
             v, at = json.loads(cached)
-            if (days_ago(at) or 0) < 30:
+            if (days_ago(at) or 0) < 90 + int(hashlib.md5(ck.encode()).hexdigest(), 16) % 31:
                 return v
         except ValueError:
             pass
+    if SERPER_API_KEY and not serper_scan_ok("pay"):
+        return None
     q = f'{company} software engineer salary India'
     snippets = ""
     try:
