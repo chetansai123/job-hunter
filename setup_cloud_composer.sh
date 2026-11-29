@@ -95,7 +95,6 @@ git push -q origin HEAD:main || echo "Push failed: run 'git pull --rebase && git
 echo
 echo "Done. In the dashboard (https://$(echo "$REPO" | cut -d/ -f1).github.io/$(echo "$REPO" | cut -d/ -f2)/), open any"
 echo "✉ Cold reach-out → 'Set it up', and paste:"
-echo "  • a GitHub fine-grained token: only $REPO, Actions: Read and write, Contents: Read-only,"
-echo "    and under Account permissions Gists: Read and write (keeps your marks in sync across devices)"
+echo "  • a GitHub fine-grained token: only $REPO, Actions: Read and write, Contents: Read-only"
 echo "    (create it at https://github.com/settings/personal-access-tokens/new)"
 echo "  • this compose key: $KEY"

@@ -753,6 +753,9 @@ _ROLE_WORDS = re.compile(
 
 # Titles that are clearly a different discipline. (Stack is NOT checked on titles.)
 _NEGATIVE_TITLE = [
+    # niche platforms / non-software roles that slipped through (2026-11-29 audit)
+    "siebel", "pl/sql", "plsql", "avaloq", "uv developer", "universe developer", "nc programmer", "cnc",
+    "test specialist", "tester", "software test", "spark developer", "big data", "integration developer",
     "data scientist", "data analyst", "devops", "sre", "site reliability",
     "machine learning", "ml engineer", "quality assurance", "test engineer",
     "security engineer", "sales", "solutions engineer", "support engineer", "customer",
@@ -762,7 +765,7 @@ _NEGATIVE_TITLE = [
     "dba", "database administrator", "mainframe", "servicenow", "qa", "project engineer",
     "quality", "growth", "gtm", "interviewer", "ecosystem", "infrastructure", "technical services",
     "wordpress", "hubspot", "seo", "automotive", "vehicle", "solar", "creative", "annotation",
-    "trainer", "tutor", "content", "writer", "reviewer", "contractor", "freelance",
+    "trainer", "tutor", "content", "writer", "reviewer", "freelance",          # contract roles are fine (user, 2026-11-29)
     "systems engineer", "forward deployed", "developer relations", "devrel", "field engineer",
     "integration engineer", "deployment engineer", "solutions", "technical account", "new grad",
     "graduate engineer", "data security", "support", "implementation", "consultant", "architect",
@@ -775,7 +778,7 @@ _NEGATIVE_TITLE = [
     "snowflake", "sitecore", "dynamics 365", "pega", "appian", "outsystems", "mulesoft", "servicenow developer",
 ]
 _SOFT_NEG = {"customer", "marketing", "growth", "content", "creative", "solutions", "implementation", "consultant", "support",
-             "account", "quality", "infrastructure", "ecosystem", "technical services", "contractor", "freelance", "reviewer",
+             "account", "quality", "infrastructure", "ecosystem", "technical services", "freelance", "reviewer",
              "writer", "trainer", "tutor", "architect", "integration engineer", "deployment engineer", "field engineer"}
 
 
@@ -790,6 +793,9 @@ def is_staffing_company(company: str, rules: dict) -> str | None:
     for pat in rules.get("staffing_filter", {}).get("company_name_patterns", []):
         if pat.lower() in c:
             return pat
+    for name in rules.get("staffing_filter", {}).get("company_names", []):      # well-known staffing firms by name
+        if _has(name.lower(), c):
+            return name
     return None
 
 
@@ -888,6 +894,8 @@ def passes_hard_filters(title: str, company: str, url: str, body: str, rules: di
         return False, "Senior level in title (3+/III+)"
     strong_dev = bool(re.search(r"software (?:engineer|developer)|full[\s-]?stack|front[\s-]?end|back[\s-]?end|\bsde\b|\bswe\b|"
                                 r"react|node|javascript|typescript|next\.?js|web developer|mern", t))
+    if re.search(r"\bangular\b", t) and not re.search(r"react|node|next\.?js|vue|javascript|typescript|full[\s-]?stack|mern", t):
+        return False, "Angular role (not your stack)"
     for bad in _NEGATIVE_TITLE:
         if bad.strip() in _SOFT_NEG and strong_dev:
             continue
@@ -2467,13 +2475,13 @@ _SEEKER_TEXT = re.compile(r"refer me|can anyone refer|my resume|available for hi
                           r"i(?:'m| am) (?:currently )?(?:looking|available|seeking)", re.I)
 _FEED_TEXT = re.compile(r"\bclient\s*:|\bw-?2\b|\b1099\b|#?job ?alert|like,? (?:share|comment)|tag (?:someone|a friend)|"
                         r"follow (?:me|us|the page) for|join (?:my|our) (?:whatsapp|telegram|community|group)|walk[- ]?in|"
-                        r"our client|client requirement|\bbench\b|\bc2c\b|corp[- ]to[- ]corp|\bc2h\b|contract[- ]to[- ]hire", re.I)
+                        r"our client|client requirement|\bbench\b|\bc2c\b|corp[- ]to[- ]corp", re.I)
 _POSTER_TITLE = re.compile(r"founder|co-?founder|\bceo\b|\bcto\b|\bcpo\b|\bcoo\b|chief|owner|president|"
                            r"head of|\bvp\b|director|recruit|talent|\bhr\b|human resources|people (?:ops|operations|partner|team|and culture)|"
                            r"hiring manager|engineering manager|tech lead|\bengineer\b|\bdeveloper\b|\bsde\b|\bswe\b|"
                            r"\bengineering\b|\blead(?:er|ing)?\b|\bhead\b|\bmanager\b|\bpartner\b|\bstaff\b|\barchitect\b", re.I)
 _POST_NEG = ["designer", "ui/ux", "ux", "sales", "marketing", "devops", "data scientist", "ml engineer", "qa", "tester",
-             "intern", "interns", "internship", "internships", "freelance", "freelancer", "contract", "contractor", "robotics",
+             "intern", "interns", "internship", "internships", "freelance", "freelancer", "robotics",
              "embedded", "firmware", "ai engineer", "machine learning", "data engineer", "cloud engineer", "forward deployed",
              "security engineer", "project manager", "product manager", "customer success", "solutions engineer", "support engineer",
              "video editor", "artist", "blender", "seo", "bde", "telecaller", "graphic", "content writer", "react native"]
@@ -2550,7 +2558,8 @@ _ONSITE = re.compile(r"face[- ]to[- ]face|walk[- ]in|local (?:candidates|applica
 _REMOTE_OK = re.compile(r"\bremote\b|work from home|\bwfh\b|hybrid|anywhere", re.I)
 _NOT_INDIA = re.compile(r"\b(?:egypt|saudi|riyadh|jeddah|uae|dubai|abu dhabi|qatar|kuwait|bahrain|oman|nigeria|philippines|pakistan|bangladesh|"
                         r"sri lanka|poland|brazil|mexico|turkey|israel|germany|france|netherlands|singapore|malaysia|australia)\b|#egypt", re.I)
-_GIG = re.compile(r"\btrial (?:period|task|basis|project)|\bpaid trial|contract basis|stipend|part[- ]time|unpaid|per hour|\bfreelance|internship|\bintern\b|"
+# Contract roles are welcome (user, 2026-11-29) — only trials, stipends, part-time, unpaid, commission and internships are gigs.
+_GIG = re.compile(r"\btrial (?:period|task|basis|project)|\bpaid trial|stipend|part[- ]time|unpaid|\bfreelance|internship|\bintern\b|"
                   r"project[- ]based|commission[- ]based|\bon commission\b|commission only", re.I)
 # The author is the one hiring ("we're hiring", "my team is hiring", "I'm looking for a React developer to join…",
 # "DM me for a referral"). Used to keep these apart from job SEEKERS, whose posts also say "I'm looking…" / "I am a developer".
@@ -2766,8 +2775,8 @@ def _vet_post_base(p: dict, rules: dict) -> tuple[bool, str]:
         return False, "announcement / marketing / agency post, not a hiring post"
     if "[removed]" in low or "[deleted]" in low:
         return False, "post body removed"
-    if re.search(r"\bu\.?s\.?[- ]based\b|\bus[- ]only\b|\bper hour\b|/\s*(?:hour|hr)\b|\bai training\b|\bproject-based\b", low):
-        return False, "US-only / hourly gig post"
+    if re.search(r"\bu\.?s\.?[- ]based\b|\bus[- ]only\b|\bai training\b|\bproject-based\b", low):
+        return False, "US-only / AI-training gig post"      # hourly-paid contracts are fine when open to India / worldwide
     if not (_HIRING_RE.search(low[:400]) or structured):
         return False, "not clearly a hiring announcement"
     role = (p.get("poster_role") or "")
@@ -4856,6 +4865,38 @@ def fix_oracle_jobs(limit: int = 60) -> dict:
     return {"renamed": renamed, "removed": removed, "merged": merged}
 
 
+def collapse_duplicates(jobs: list[dict]) -> list[dict]:
+    """Rule 12: one card per opening. The same company + title showing up twice (the same requisition on two of the
+    company's career sites, or the same role posted once per city) becomes ONE listing with the cities combined and the
+    other apply links kept under `also`. Display only: nothing is deleted, so a later run never loses a job."""
+    def tkey(t: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", (t or "").lower()).strip()
+    rank = {"direct": 0, "email": 1}
+    order = sorted(jobs, key=lambda j: (rank.get(j.get("link_type") or "direct", 2), -(j.get("match_score") or 0), j.get("id") or 0))
+    groups: dict[tuple, dict] = {}
+    out: list[dict] = []
+    for j in order:
+        k = (_company_key(j.get("company") or ""), tkey(j.get("title") or ""))
+        if not k[0] or not k[1]:
+            out.append(j); continue
+        if k not in groups:
+            j = dict(j); j["also"] = []
+            groups[k] = j; out.append(j); continue
+        g = groups[k]
+        g["also"].append({"url": j.get("direct_apply_url") or "", "location": j.get("location") or "", "id": j.get("id")})
+        def city(x: str) -> str:
+            c = re.sub(r"^(?:in|ind|india)\s+", "", x.split(",")[0].strip().lower())
+            return {"bengaluru": "bangalore", "gurugram": "gurgaon", "bombay": "mumbai", "pune city": "pune"}.get(c, c)
+        locs = [x.strip() for x in re.split(r"\s*(?:;|/|\|)\s*", g.get("location") or "") if x.strip()]
+        for x in re.split(r"\s*(?:;|/|\|)\s*", j.get("location") or ""):
+            x = x.strip()
+            if x and city(x) not in {city(l) for l in locs}:
+                locs.append(x)
+        g["location"] = " / ".join(locs)
+    keep = {id(x) for x in out}
+    return [x for x in sorted(out, key=lambda j: (-(j.get("match_score") or 0), -(j.get("id") or 0))) if id(x) in keep]
+
+
 LI_INDIA_GEO = "102713980"
 LI_LOOKUPS_PER_SCAN = int(os.environ.get("LI_LOOKUPS_PER_SCAN", "40"))
 
@@ -5375,7 +5416,7 @@ def export_static(outdir: str) -> bool:
     """Write index.html + data.enc.json (+ vercel.json / robots.txt) to `outdir`."""
     password = os.environ.get("DASH_PASSWORD", "")      # empty → open (unencrypted) dashboard
     conn = get_db()
-    jobs = attach_li(conn, [dict(r) for r in conn.execute("SELECT * FROM jobs WHERE link_type!='board' ORDER BY match_score DESC, id DESC")])
+    jobs = collapse_duplicates(attach_li(conn, [dict(r) for r in conn.execute("SELECT * FROM jobs WHERE link_type!='board' ORDER BY match_score DESC, id DESC")]))
     posts = [dict(r) for r in conn.execute("SELECT * FROM posts ORDER BY id DESC")]
     startups = [{**json.loads(r["data"]), "key": r["key"], "score": r["score"]} for r in conn.execute(
         "SELECT key, data, score, funded_on FROM startups ORDER BY score DESC, funded_on DESC LIMIT 8000")
@@ -5703,9 +5744,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        if _kv_get("jobs_rejudged") != "v-2026-11-28-remote2":
+        if _kv_get("jobs_rejudged") != "v-2026-11-29-contract-stack":
             revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
-            _kv_set("jobs_rejudged", "v-2026-11-28-remote2")
+            _kv_set("jobs_rejudged", "v-2026-11-29-contract-stack")
         else:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()
@@ -7166,12 +7207,12 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
  <div class="cmp-win" style="width:min(600px,100%)">
   <div class="cmp-head"><span>🔄 Sync across your devices</span><button onclick="closeSync()" title="Close">✕</button></div>
   <div class="cmp-cloud show">
-    <span>Applied, saved, rejected, deleted and hidden items, your sent-email log and "Find recruiters" results are kept in one
-      <b>secret gist</b> on your GitHub account, <b>encrypted with your compose key</b>, so your laptop and phone show the same list.</span>
+    <span>Applied, saved, rejected, deleted and hidden items, your sent-email log and "Find recruiters" results are saved in your
+      repo, <b>encrypted with your compose key</b>, so your laptop and phone show the same list (a change reaches the other device in about a minute).
+      It uses the same GitHub token and compose key as the cold-email composer: a browser set up for the composer is already set up for sync.</span>
     <b>1. This device</b> <span id="syHave"></span>
     <span>GitHub token: <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">create a fine-grained token</a>.
-      Repository access: only <b id="syRepo">job-hunter</b>. Repository permissions: <b>Actions: Read and write</b>, <b>Contents: Read-only</b>.
-      Account permissions: <b>Gists: Read and write</b>.</span>
+      Repository access: only <b id="syRepo">job-hunter</b>. Repository permissions: <b>Actions: Read and write</b>, <b>Contents: Read-only</b>.</span>
     <label>GitHub token <input id="syGhTok" type="password" placeholder="github_pat_…" autocomplete="off"/></label>
     <label>Compose key (the same on every device) <input id="syKey" type="password" placeholder="printed by setup_cloud_composer.sh" autocomplete="off"/></label>
     <button onclick="saveSync()">Save and sync</button>
@@ -7195,7 +7236,7 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
     <b>Cloud composer setup (once per browser)</b>
     <span>1. On your Mac, run <code>./setup_cloud_composer.sh</code> once. It prints your compose key.</span>
     <span>2. Create a GitHub token: <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">github.com → fine-grained token</a>,
-      repository access: only <b id="cmpRepoName">job-hunter</b>; permissions: <b>Actions: Read and write</b>, <b>Contents: Read-only</b>, and under Account permissions <b>Gists: Read and write</b> (for syncing across devices).</span>
+      repository access: only <b id="cmpRepoName">job-hunter</b>; permissions: <b>Actions: Read and write</b>, <b>Contents: Read-only</b>.</span>
     <label>GitHub token <input id="cmpGhTok" type="password" placeholder="github_pat_…" autocomplete="off"/></label>
     <label>Compose key <input id="cmpKey" type="password" placeholder="printed by setup_cloud_composer.sh" autocomplete="off"/></label>
     <span>Both stay in this browser only (localStorage). Generate and Send then run on GitHub Actions with your Claude plan and Gmail.</span>
@@ -7476,6 +7517,7 @@ function renderJobs(){
     ${j.posted_date?`<span>📅 ${esc(j.posted_date)}</span>`:''}
   </div>
   <div class="reason">${esc(j.match_reason)}</div>
+  ${(j.also||[]).length?`<div class="meta"><span>🔁 Also listed: ${j.also.map((a,i)=>`<a href="${esc(a.url)}" target="_blank" rel="noopener">link ${i+2}</a>${a.location?' ('+esc(a.location.slice(0,40))+')':''}`).join(' · ')}</span></div>`:''}
   ${jobPeople(j)}
   ${j.notes?`<div class="notes">${esc(j.notes)}</div>`:''}
   <div class="actions">
@@ -7581,13 +7623,13 @@ async function cloudCall(action,payload,onTick){
   throw new Error('no result after 12 minutes: look at the "Cold email composer" runs in the repo\'s Actions tab');
 }
 /* ─── cross-device sync (GitHub Pages copy) ───
-   Applied / saved / rejected / deleted / hidden marks, the sent-email log and "Find recruiters" results live in ONE secret gist
-   on your GitHub account, encrypted with your compose key, so every browser you set up shows the same dashboard.
+   Applied / saved / rejected / deleted / hidden marks, the sent-email log and "Find recruiters" results live in ONE file,
+   sync/state.json on the repo's `compose` branch, encrypted with your compose key. Browsers read it with the same GitHub
+   token the composer uses; changes are written by the "Dashboard sync" workflow (the token never needs write access).
    Each mark carries the time it changed; when two devices disagree, the newer change wins. */
-const SYNC_FILE='job-hunter-sync.json';
 const GH_API=()=>localStorage.getItem('jh_gh_api')||'https://api.github.com';      // jh_gh_api: only for local tests
-let SYNC={busy:false,again:false,at:0,err:'',timer:null};
-window.__jhSyncSoon=()=>{ if(!IS_STATIC) return; clearTimeout(SYNC.timer); SYNC.timer=setTimeout(syncNow,800); };
+let SYNC={busy:false,again:false,at:0,err:'',timer:null,pending:0,sent:'',sentAt:0,check:null};
+window.__jhSyncSoon=()=>{ if(!IS_STATIC) return; clearTimeout(SYNC.timer); SYNC.timer=setTimeout(syncNow,2500); };       // a burst of clicks → one batch
 const _lsj=(k,d)=>{ try{ const v=JSON.parse(localStorage.getItem(k)); return v==null?d:v; }catch(e){ return d; } };
 function syncLocal(){
   const marks=_lsj('jh_marks',{}), ts=_lsj('jh_mark_ts',{}), del=new Set(_lsj('jh_deleted_urls',[])), m={};
@@ -7618,39 +7660,42 @@ async function _gz(s){ if(!window.CompressionStream) return null;
 async function _gunz(b){ return await new Response(new Blob([_unb64(b)]).stream().pipeThrough(new DecompressionStream('gzip'))).text(); }
 function gh(path,opt={}){
   return fetch(GH_API()+path,{...opt,cache:'no-store',headers:{'Authorization':'Bearer '+localStorage.getItem('jh_gh_token'),
-    'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',...(opt.body?{'Content-Type':'application/json'}:{})}}); }
-function ghErr(r){
+    'Accept':opt.accept||'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',...(opt.body?{'Content-Type':'application/json'}:{})}}); }
+function ghErr(r,what){
   if(r.status===401) return new Error('GitHub rejected the token (401). Paste a new one in Sync setup');
-  if(r.status===403||r.status===404) return new Error("this GitHub token can't use gists. Make a token with Gists: Read and write (Sync setup explains)");
-  return new Error('GitHub answered '+r.status); }
-async function syncGist(){                       // → {id, g} for the sync gist, or null if there isn't one yet
-  let id=localStorage.getItem('jh_sync_gist');
-  if(id){ const r=await gh('/gists/'+id); if(r.status===200) return {id, g:await r.json()};
-          if(r.status!==404) throw ghErr(r); localStorage.removeItem('jh_sync_gist'); }
-  for(let p=1;p<=10;p++){
-    const r=await gh(`/gists?per_page=100&page=${p}`); if(r.status!==200) throw ghErr(r);
-    const list=await r.json(), hit=list.find(g=>g.files && g.files[SYNC_FILE]);
-    if(hit){ const r2=await gh('/gists/'+hit.id); if(r2.status!==200) throw ghErr(r2);
-             localStorage.setItem('jh_sync_gist',hit.id); return {id:hit.id, g:await r2.json()}; }
-    if(list.length<100) break;
-  }
-  return null;
-}
-async function syncRead(g){
-  const f=g.files && g.files[SYNC_FILE]; if(!f) return null;
-  const txt=f.truncated ? await (await fetch(f.raw_url,{cache:'no-store'})).text() : f.content;
-  let obj; try{ obj=await ckDec(JSON.parse(txt), localStorage.getItem('jh_compose_key')); }
+  if(r.status===403) return new Error(`GitHub refused to ${what} (403): the token needs Actions: Read and write and Contents: Read-only`);
+  return new Error(`GitHub answered ${r.status} when trying to ${what}`); }
+const SYNC_PATH='sync/state.json';                     // on the `compose` branch, written only by the "Dashboard sync" workflow
+async function syncRead(){                             // → the shared state, or null before the first save
+  const r=await gh(`/repos/${ghRepo()}/contents/${SYNC_PATH}?ref=compose&_=${Date.now()}`,{accept:'application/vnd.github.raw+json'});
+  if(r.status===404) return null;
+  if(r.status!==200) throw ghErr(r,'read the synced data');
+  let obj; try{ obj=await ckDec(JSON.parse(await r.text()), localStorage.getItem('jh_compose_key')); }
   catch(e){ throw new Error("can't unlock the synced data: this browser's compose key is different from your other device's"); }
   return obj.z ? JSON.parse(await _gunz(obj.z)) : obj;
 }
-async function syncWrite(id,st){
-  let z=null; try{ z=await _gz(JSON.stringify(st)); }catch(e){}
-  const content=await ckEnc(z?{z}:st, localStorage.getItem('jh_compose_key'));
-  const files={[SYNC_FILE]:{content}};
-  const r=await gh(id?'/gists/'+id:'/gists',{method:id?'PATCH':'POST',
-    body:JSON.stringify(id?{files}:{description:'Job Hunter dashboard sync (encrypted with your compose key)',public:false,files})});
-  if(r.status!==200 && r.status!==201) throw ghErr(r);
-  if(!id) localStorage.setItem('jh_sync_gist',(await r.json()).id);
+function syncDelta(remote,st){                         // what this browser has that the shared copy doesn't (yet)
+  const d={v:1,m:{},o:[],r:{}}, rm=remote.m||{}, rr=remote.r||{};
+  for(const k in st.m) if(!rm[k] || st.m[k][1]>rm[k][1]) d.m[k]=st.m[k];
+  const ids=new Set((remote.o||[]).map(_oid)), full=(remote.o||[]).length>=2000, oldest=full?String(remote.o[remote.o.length-1].at||''):'';
+  for(const e of st.o) if(!ids.has(_oid(e)) && !(full && String(e.at||'')<=oldest)) d.o.push(e);
+  for(const k in st.r) if(!rr[k] || st.r[k].t>rr[k].t) d.r[k]=st.r[k];
+  return d;
+}
+const syncCount=d=>Object.keys(d.m).length+d.o.length+Object.keys(d.r).length;
+async function syncEncode(d){ let z=null; try{ z=await _gz(JSON.stringify(d)); }catch(e){}
+  return await ckEnc(z?{z}:d, localStorage.getItem('jh_compose_key')); }
+function syncSplit(d){
+  const items=[...Object.keys(d.m).map(k=>['m',k]),...d.o.map((e,i)=>['o',i]),...Object.keys(d.r).map(k=>['r',k])], h=Math.ceil(items.length/2);
+  const mk=part=>{ const x={v:1,m:{},o:[],r:{}}; for(const [t,k] of part){ if(t==='m') x.m[k]=d.m[k]; else if(t==='o') x.o.push(d.o[k]); else x.r[k]=d.r[k]; } return x; };
+  return [mk(items.slice(0,h)), mk(items.slice(h))];
+}
+async function syncPush(d){                            // one encrypted batch → the "Dashboard sync" workflow merges it in
+  const enc=await syncEncode(d);
+  if(enc.length>60000 && syncCount(d)>1){ for(const part of syncSplit(d)) await syncPush(part); return; }
+  const req=(Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10)).toLowerCase();
+  const r=await gh(`/repos/${ghRepo()}/actions/workflows/sync.yml/dispatches`,{method:'POST',body:JSON.stringify({ref:'main',inputs:{req,payload:enc}})});
+  if(r.status!==204) throw ghErr(r,'start the sync run');
 }
 async function syncNow(){
   if(!IS_STATIC) return;
@@ -7658,12 +7703,16 @@ async function syncNow(){
   if(SYNC.busy){ SYNC.again=true; return; }
   SYNC.busy=true; syncBadge();
   try{
-    const found=await syncGist();
-    const remote=(found && await syncRead(found.g)) || {v:1,m:{},o:[],r:{}};
+    const remote=(await syncRead()) || {v:1,m:{},o:[],r:{}};
     const local=syncLocal(), merged=syncMerge(remote,local), sig=syncSig(merged);   // no await from here to the local write,
     const changedHere=sig!==syncSig(local); if(changedHere) syncWriteLocal(merged);  // so a click can't be lost in between
     if(changedHere) await syncRedraw();
-    if(!found || sig!==syncSig(syncMerge(remote,{}))) await syncWrite(found && found.id, merged);
+    const delta=syncDelta(remote,merged); SYNC.pending=syncCount(delta);
+    if(SYNC.pending){                                  // send it; resend if the shared copy still lacks it 2 minutes later
+      const dsig=syncSig(syncMerge(delta,{}));
+      if(dsig!==SYNC.sent || Date.now()-SYNC.sentAt>120000){ await syncPush(delta); SYNC.sent=dsig; SYNC.sentAt=Date.now(); }
+      clearTimeout(SYNC.check); SYNC.check=setTimeout(syncNow,45000);
+    }
     SYNC.at=Date.now(); SYNC.err='';
   }catch(e){ SYNC.err=String(e && e.message || e); }
   SYNC.busy=false; syncBadge();
@@ -7678,6 +7727,7 @@ function syncBadge(){
   el.innerHTML = !cloudReady() ? `📱 Your marks are saved in this browser only. <a onclick="openSync()">Sync across your devices</a>`
     : SYNC.busy ? '🔄 Syncing…'
     : SYNC.err ? `⚠️ Not synced: ${esc(SYNC.err)} · ${link}`
+    : SYNC.pending ? `⏳ Saving ${SYNC.pending} change${SYNC.pending>1?'s':''} for your other devices (about a minute) · ${link}`
     : SYNC.at ? `✅ Synced across your devices · ${new Date(SYNC.at).toLocaleTimeString()} · ${link}` : `🔄 Sync starting… · ${link}`;
   el.className='sub sync'+(SYNC.err||!cloudReady()?' warn':'');
 }
@@ -8249,6 +8299,84 @@ def pack_compose_kit() -> bool:
     return True
 
 
+SYNC_PATH = "sync/state.json"           # on the `compose` branch; encrypted with COMPOSE_KEY
+
+
+def _sync_open(obj: dict) -> dict:
+    """Decrypted sync blob → state. The browser gzips it ({"z": base64}) when it can."""
+    import base64, gzip as _gz
+    if isinstance(obj, dict) and "z" in obj:
+        obj = json.loads(_gz.decompress(base64.b64decode(obj["z"])).decode("utf-8"))
+    return obj if isinstance(obj, dict) else {}
+
+
+def sync_merge(a: dict, b: dict) -> dict:
+    """Same rules as the dashboard's syncMerge: per mark the newer change wins; emailed log = union (newest 2000);
+    saved recruiter results: newer wins, older than 30 days dropped."""
+    m = dict(a.get("m") or {})
+    for k, v in (b.get("m") or {}).items():
+        if k not in m or (v[1] or 0) > (m[k][1] or 0):
+            m[k] = v
+    seen, o = set(), []
+    for e in list(a.get("o") or []) + list(b.get("o") or []):
+        oid = "|".join(str(e.get(x, "")) for x in ("ref_type", "ref_id", "to_email", "mode", "at"))
+        if oid not in seen:
+            seen.add(oid); o.append(e)
+    o.sort(key=lambda e: str(e.get("at") or ""), reverse=True)
+    cut = (time.time() - 30 * 86400) * 1000
+    r = {}
+    for src in (a.get("r") or {}, b.get("r") or {}):
+        for k, v in src.items():
+            if v and (v.get("t") or 0) > cut and (k not in r or v["t"] > r[k]["t"]):
+                r[k] = v
+    return {"v": 1, "m": m, "o": o[:2000], "r": r}
+
+
+def sync_store_run() -> int:
+    """GitHub Actions entry point (sync.yml): merge one encrypted batch of dashboard changes into sync/state.json.
+    Uses the workflow's own token, so the browser's GitHub token never needs write access. Retries on a race."""
+    import base64
+    key, payload = os.environ.get("COMPOSE_KEY", ""), os.environ.get("SYNC_PAYLOAD", "")
+    repo, gh_token = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GH_TOKEN", "")
+    try:
+        delta = _sync_open(_decrypt_payload(json.loads(payload), key))
+    except Exception:
+        print("could not decrypt the batch (different compose key?)"); return 1
+    api = f"https://api.github.com/repos/{repo}/contents/{SYNC_PATH}"
+    H = {"Authorization": f"Bearer {gh_token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    for attempt in range(6):
+        sha, cur = None, {}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(api + "?ref=compose", headers=H), timeout=30) as r:
+                f = json.loads(r.read().decode())
+            sha = f["sha"]
+            raw = base64.b64decode(f["content"]) if f.get("content") else b""
+            if not raw and f.get("download_url"):
+                with urllib.request.urlopen(f["download_url"], timeout=30) as r2:
+                    raw = r2.read()
+            cur = _sync_open(_decrypt_payload(json.loads(raw.decode()), key))
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                print(f"read failed: {e.code}"); time.sleep(3); continue
+        except Exception as e:
+            print(f"stored state unreadable ({type(e).__name__}); starting fresh")
+        merged = sync_merge(cur, delta)
+        import gzip as _gz
+        blob = _encrypt_payload({"z": base64.b64encode(_gz.compress(json.dumps(merged).encode())).decode()}, key)
+        body = {"message": "sync", "branch": "compose",
+                "content": base64.b64encode(json.dumps(blob).encode()).decode()}
+        if sha:
+            body["sha"] = sha
+        try:
+            req = urllib.request.Request(api, data=json.dumps(body).encode(), method="PUT", headers={**H, "Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=30).close()
+            print(f"stored: {len(merged['m'])} marks, {len(merged['o'])} emails, {len(merged['r'])} recruiter results")
+            return 0
+        except urllib.error.HTTPError as e:
+            print(f"write race ({e.code}), retrying"); time.sleep(2 + attempt * 2)
+    return 1
+
+
 def compose_run(out_path: str) -> None:
     """GitHub Actions entry point: decrypt the request, run generate / send, write the encrypted result."""
     import base64
@@ -8370,7 +8498,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             rows = conn.execute(
                 "SELECT * FROM jobs WHERE link_type!='board' ORDER BY match_score DESC, id DESC"
             ).fetchall()
-            out = attach_li(conn, [dict(r) for r in rows])
+            out = collapse_duplicates(attach_li(conn, [dict(r) for r in rows]))
             conn.close()
             self._json(out)
             return
@@ -8502,6 +8630,7 @@ def main() -> None:
     parser.add_argument("--startups",   action="store_true", help="Collect + enrich funded startups and exit")
     parser.add_argument("--posts",      action="store_true", help="Pull + vet hiring posts only (LinkedIn via Apify) and exit")
     parser.add_argument("--compose-run", metavar="OUT", help="(GitHub Actions) run one encrypted composer request, write the result to OUT")
+    parser.add_argument("--sync-store", action="store_true", help="(GitHub Actions) merge one encrypted batch of dashboard marks")
     parser.add_argument("--pack-compose-kit", action="store_true", help="Encrypt the ColdEmail rules + resume into compose/kit.enc")
     parser.add_argument("--port",       type=int, default=SERVE_PORT)
     parser.add_argument("--host",       default=SERVE_HOST,
@@ -8511,6 +8640,8 @@ def main() -> None:
     if args.compose_run:
         compose_run(args.compose_run)
         return
+    if args.sync_store:
+        sys.exit(sync_store_run())
     if args.pack_compose_kit:
         sys.exit(0 if pack_compose_kit() else 1)
 
