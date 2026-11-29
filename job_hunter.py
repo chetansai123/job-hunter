@@ -6671,7 +6671,9 @@ def discovery_meta() -> dict:
         boards = conn.execute("SELECT COUNT(*) FROM ats_boards").fetchone()[0]
         wd = conn.execute("SELECT COUNT(*) FROM workday_boards").fetchone()[0]
         week = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-        new7 = conn.execute("SELECT COUNT(*) FROM ats_boards WHERE added_at >= ?", (week,)).fetchone()[0]
+        # "+N this week" = companies found by discovery; one-time bulk imports (dataset / seed lists) would show as 100k+
+        new7 = conn.execute("SELECT COUNT(*) FROM ats_boards WHERE added_at >= ? AND source NOT IN ('dataset', 'seed')",
+                            (week,)).fetchone()[0]
         disc = conn.execute("SELECT COUNT(*) FROM discovered_companies").fetchone()[0]
         li = conn.execute("SELECT COUNT(*) FROM li_companies").fetchone()[0]
     finally:
@@ -7071,6 +7073,7 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
       <option value="new" selected>New</option>
       <option value="saved">Saved</option>
       <option value="contacted">Contacted</option>
+      <option value="deleted">Deleted</option>
     </select>
   </div>
   <div class="grid" id="posts"><div class="loader">Loading posts…</div></div>
@@ -7103,6 +7106,7 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
       <option value="new" selected>New</option>
       <option value="saved">Saved</option>
       <option value="contacted">Contacted</option>
+      <option value="rejected">Hidden</option>
     </select>
   </div>
   <div class="grid" id="startups"><div class="loader">Loading funded startups…</div></div>
@@ -7217,7 +7221,9 @@ function daysSince(d){ return d ? Math.floor((Date.now()-new Date(d).getTime())/
 function renderStartups(){
   const q=(document.getElementById('sq').value||'').toLowerCase(), tech=document.getElementById('sTech').value,
         hire=document.getElementById('sHiring').value, age=+document.getElementById('sAge').value, st=document.getElementById('sStFilter').value;
+  const live=allStartups.filter(s=>s.status!=='rejected');      // "✗ Hide" removes a startup from the list and from the counts
   const f=allStartups.filter(s=>{
+    if(s.status==='rejected' && st!=='rejected') return false;
     if(tech==='tech' && s.tech===false) return false;
     if(tech==='tiny' && !s.tiny) return false;
     if(tech==='small' && !s.small) return false;
@@ -7229,11 +7235,11 @@ function renderStartups(){
     if(q){ const hay=[s.name,s.sector,s.subsector,s.investors,s.lead,s.hq,s.description,(s.founders||[]).join(' ')].join(' ').toLowerCase(); if(!hay.includes(q)) return false; }
     return true;
   });
-  const withDev=allStartups.filter(s=>(s.roles&&s.roles.dev||[]).length).length;
+  const withDev=live.filter(s=>(s.roles&&s.roles.dev||[]).length).length;
   document.getElementById('stStats').innerHTML=`
-    <div class="stat"><div class="num">${allStartups.length}</div><div class="lbl">Startups</div></div>
+    <div class="stat"><div class="num">${live.length}</div><div class="lbl">Startups</div></div>
     <div class="stat"><div class="num">${withDev}</div><div class="lbl">With open dev roles</div></div>
-    <div class="stat"><div class="num">${allStartups.filter(s=>(s.hiring_posts||[]).length).length}</div><div class="lbl">Posted hiring on LinkedIn</div></div>
+    <div class="stat"><div class="num">${live.filter(s=>(s.hiring_posts||[]).length).length}</div><div class="lbl">Posted hiring on LinkedIn</div></div>
     <div class="stat"><div class="num">${f.length}</div><div class="lbl">Shown</div></div>`;
   const el=document.getElementById('startups');
   if(!f.length){ el.innerHTML='<div class="post"><div class="sub">No startups match — they are enriched a batch at a time, more appear after each full scan.</div></div>'; return; }
@@ -7296,10 +7302,11 @@ async function loadPosts(){
 }
 
 function renderJobStats(){
-  const c={total:allJobs.length,new:0,saved:0,applied:0,rejected:0};
-  allJobs.forEach(j=>{ if(c[j.status]!==undefined) c[j.status]++; });
-  const nDirect=allJobs.filter(j=>j.link_type==='direct').length;
-  const nEmail=allJobs.filter(j=>j.link_type==='email').length;
+  const live=allJobs.filter(j=>j.status!=='deleted');          // deleted jobs are gone from the dashboard, so they don't count
+  const c={total:live.length,new:0,saved:0,applied:0,rejected:0};
+  live.forEach(j=>{ if(c[j.status]!==undefined) c[j.status]++; });
+  const nDirect=live.filter(j=>(j.link_type||'direct')==='direct').length;
+  const nEmail=live.filter(j=>j.link_type==='email').length;
   document.getElementById('jobStats').innerHTML=`
     <div class="stat"><div class="num">${nDirect}</div><div class="lbl">Direct links</div></div>
     <div class="stat"><div class="num">${nEmail}</div><div class="lbl">Apply by email</div></div>
@@ -7311,8 +7318,9 @@ function renderJobStats(){
     <div class="stat"><div class="num">${c.rejected}</div><div class="lbl">Rejected</div></div>`;
 }
 function renderPostStats(){
-  const c={total:allPosts.length,new:0,saved:0,contacted:0};
-  allPosts.forEach(p=>{ if(c[p.status]!==undefined) c[p.status]++; });
+  const live=allPosts.filter(p=>p.status!=='deleted');
+  const c={total:live.length,new:0,saved:0,contacted:0};
+  live.forEach(p=>{ if(c[p.status]!==undefined) c[p.status]++; });
   document.getElementById('postStats').innerHTML=`
     <div class="stat"><div class="num">${c.total}</div><div class="lbl">Total Posts</div></div>
     <div class="stat"><div class="num">${c.new}</div><div class="lbl">New</div></div>
