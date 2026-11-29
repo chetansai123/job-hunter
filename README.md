@@ -58,7 +58,15 @@ The public page can't hold secrets, so Generate and Send there start the **Cold 
 One-time setup:
 
 1. On your Mac run `./setup_cloud_composer.sh`. It asks for your Gmail address and App Password and runs `claude setup-token` (sign in, paste the token). It saves them as repo secrets (`GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`, `CLAUDE_CODE_OAUTH_TOKEN`, `COMPOSE_KEY`), packs and pushes the encrypted kit, and prints your compose key.
-2. Create a fine-grained GitHub token at github.com/settings/personal-access-tokens/new: only this repository, **Actions: Read and write**, **Contents: Read-only**.
+2. Create a fine-grained GitHub token at github.com/settings/personal-access-tokens/new: only this repository, **Actions: Read and write**, **Contents: Read-only**, and under Account permissions **Gists: Read and write** (for syncing across devices).
 3. In the dashboard, open any ✉ Cold reach-out → **Set it up**, paste the token and the compose key, and press Save. They stay in that browser only.
 
-After you change your resume or `~/ClaudeProjects/ColdEmail/CLAUDE.md`, run `./setup_cloud_composer.sh --kit` to re-pack and push the kit. On the Pages copy, the "emailed" log lives in that browser.
+After you change your resume or `~/ClaudeProjects/ColdEmail/CLAUDE.md`, run `./setup_cloud_composer.sh --kit` to re-pack and push the kit.
+
+### Sync across devices (GitHub Pages copy)
+
+Applied / saved / rejected / deleted jobs, deleted posts, hidden startups, the "emailed" log and saved "Find recruiters" results are kept in one **secret gist** on your GitHub account (`job-hunter-sync.json`), encrypted with your compose key. Every browser you set up reads and writes it, so your laptop and phone show the same list. Each change carries its time; when two devices disagree, the newer change wins. The page syncs when it loads, after each change (within a second), every minute while open, and when you switch back to the tab.
+
+- The header line says whether this browser is synced. **Sync setup** there takes the token (it needs **Gists: Read and write**) and the compose key.
+- **Copy setup link** puts both into one link: send it to yourself, open it on your phone once, and delete the message. The page removes it from the address bar after reading it.
+- Marks made in a browser before it was set up are merged in; anything another device changed later wins.

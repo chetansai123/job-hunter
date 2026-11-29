@@ -5269,12 +5269,14 @@ _STATIC_SHIM = r"""<style>#scanAllBtn,#syncBtn,button[onclick="toggleScan()"]{di
     if(u==='/api/startups') return json((DATA.startups||[]).map(s=>({...s,status:m['s'+s.key]||'new'})));
     if(u==='/api/meta') return json(DATA.meta.discovery||{});
     if(u==='/api/status'){ const b=JSON.parse(opts.body);
-      if(b.type==='startup'){ m['s'+b.id]=b.status; LS.setItem('jh_marks',JSON.stringify(m)); return json({ok:true}); }
+      const ts=JSON.parse(LS.getItem('jh_mark_ts')||'{}'), now=Date.now();      // when each mark changed: the newest wins when devices sync
+      const done=()=>{ LS.setItem('jh_mark_ts',JSON.stringify(ts)); if(window.__jhSyncSoon) window.__jhSyncSoon(); return json({ok:true}); };
+      if(b.type==='startup'){ m['s'+b.id]=b.status; ts['s'+b.id]=now; LS.setItem('jh_marks',JSON.stringify(m)); return done(); }
       const row=(b.type==='post'?DATA.posts:DATA.jobs).find(r=>r.id===b.id);
-      if(row){ m[(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash)]=b.status; LS.setItem('jh_marks',JSON.stringify(m));
+      if(row){ const k=(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash); m[k]=b.status; ts[k]=now; LS.setItem('jh_marks',JSON.stringify(m));
         if(b.type!=='post'){ const d=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]'));
           if(b.status==='deleted') d.add(row.direct_apply_url); else d.delete(row.direct_apply_url);
-          LS.setItem('jh_deleted_urls',JSON.stringify([...d])); } } return json({ok:true}); }
+          ts['u'+row.direct_apply_url]=now; LS.setItem('jh_deleted_urls',JSON.stringify([...d])); } } return done(); }
     if(u==='/api/stats') return json({total_jobs:DATA.jobs.length,last_scan:{finished_at:DATA.meta.generated_at},scan:{running:false}});
     if(u==='/api/scan-status') return json({running:false,stage:''});
     return json({ok:true,started:false});
@@ -5306,12 +5308,14 @@ _STATIC_SHIM_OPEN = r"""<style>#scanAllBtn,#syncBtn,button[onclick="toggleScan()
     if(u==='/api/startups') return json((DATA.startups||[]).map(s=>({...s,status:m['s'+s.key]||'new'})));
     if(u==='/api/meta') return json(DATA.meta.discovery||{});
     if(u==='/api/status'){ const b=JSON.parse(opts.body);
-      if(b.type==='startup'){ m['s'+b.id]=b.status; LS.setItem('jh_marks',JSON.stringify(m)); return json({ok:true}); }
+      const ts=JSON.parse(LS.getItem('jh_mark_ts')||'{}'), now=Date.now();      // when each mark changed: the newest wins when devices sync
+      const done=()=>{ LS.setItem('jh_mark_ts',JSON.stringify(ts)); if(window.__jhSyncSoon) window.__jhSyncSoon(); return json({ok:true}); };
+      if(b.type==='startup'){ m['s'+b.id]=b.status; ts['s'+b.id]=now; LS.setItem('jh_marks',JSON.stringify(m)); return done(); }
       const row=(b.type==='post'?DATA.posts:DATA.jobs).find(r=>r.id===b.id);
-      if(row){ m[(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash)]=b.status; LS.setItem('jh_marks',JSON.stringify(m));
+      if(row){ const k=(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash); m[k]=b.status; ts[k]=now; LS.setItem('jh_marks',JSON.stringify(m));
         if(b.type!=='post'){ const d=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]'));
           if(b.status==='deleted') d.add(row.direct_apply_url); else d.delete(row.direct_apply_url);
-          LS.setItem('jh_deleted_urls',JSON.stringify([...d])); } } return json({ok:true}); }
+          ts['u'+row.direct_apply_url]=now; LS.setItem('jh_deleted_urls',JSON.stringify([...d])); } } return done(); }
     if(u==='/api/stats') return json({total_jobs:DATA.jobs.length,last_scan:{finished_at:DATA.meta.generated_at},scan:{running:false}});
     if(u==='/api/scan-status') return json({running:false,stage:''});
     return json({ok:true,started:false});
@@ -6930,6 +6934,9 @@ a.apply-btn.board{background:#92400e;}
 /* cold reach-out composer (Gmail-style) */
 #cmp{position:fixed;inset:0;background:rgba(3,6,12,.62);z-index:9000;display:none;align-items:center;justify-content:center;padding:18px;}
 #cmp.open{display:flex;}
+#syncM{position:fixed;inset:0;background:rgba(3,6,12,.62);z-index:9100;display:none;align-items:center;justify-content:center;padding:18px;}
+#syncM.open{display:flex;} #syncM .cmp-cloud button{color:#fff;border:0;padding:8px 16px;cursor:pointer;}
+.sub.sync a{color:#93c5fd;cursor:pointer;text-decoration:underline;} .sub.sync.warn{color:#fbbf24;}
 .cmp-win{background:#fff;color:#202124;width:min(860px,100%);max-height:96vh;border-radius:12px;display:flex;flex-direction:column;overflow-y:auto;
          box-shadow:0 12px 48px rgba(0,0,0,.55);font-family:"Google Sans",Roboto,-apple-system,Arial,sans-serif;}
 .cmp-head{background:#f2f6fc;padding:11px 16px;display:flex;justify-content:space-between;align-items:center;font-size:14px;font-weight:600;}
@@ -6979,6 +6986,7 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
 <header>
   <div>
     <h1>🎯 Job Hunter</h1>
+    <div class="sub sync" id="syncState" style="display:none"></div>
     <div class="sub" id="lastScan">GitHub scans in the cloud: light every 4 h, full twice a day · only direct company links or apply-by-email are shown</div>
   </div>
   <div class="hbtns">
@@ -7113,6 +7121,31 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
 </div>
 </div>
 
+<!-- ─── SYNC ACROSS DEVICES (GitHub Pages copy) ─────────────── -->
+<div id="syncM" onclick="if(event.target===this) closeSync()">
+ <div class="cmp-win" style="width:min(600px,100%)">
+  <div class="cmp-head"><span>🔄 Sync across your devices</span><button onclick="closeSync()" title="Close">✕</button></div>
+  <div class="cmp-cloud show">
+    <span>Applied, saved, rejected, deleted and hidden items, your sent-email log and "Find recruiters" results are kept in one
+      <b>secret gist</b> on your GitHub account, <b>encrypted with your compose key</b>, so your laptop and phone show the same list.</span>
+    <b>1. This device</b> <span id="syHave"></span>
+    <span>GitHub token: <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">create a fine-grained token</a>.
+      Repository access: only <b id="syRepo">job-hunter</b>. Repository permissions: <b>Actions: Read and write</b>, <b>Contents: Read-only</b>.
+      Account permissions: <b>Gists: Read and write</b>.</span>
+    <label>GitHub token <input id="syGhTok" type="password" placeholder="github_pat_…" autocomplete="off"/></label>
+    <label>Compose key (the same on every device) <input id="syKey" type="password" placeholder="printed by setup_cloud_composer.sh" autocomplete="off"/></label>
+    <button onclick="saveSync()">Save and sync</button>
+    <b>2. Your phone or another computer</b>
+    <span>Copy a setup link, send it to yourself (WhatsApp "Message yourself", Notes, AirDrop) and open it there once.
+      The link carries your GitHub token and compose key: send it to nobody else, and delete the message after opening it.</span>
+    <button onclick="copySetupLink()">Copy setup link</button>
+    <label>…or paste a setup link here <input id="syPaste" placeholder="https://…/#setup=…" autocomplete="off"/></label>
+    <button onclick="pasteSetup()">Use this link</button>
+    <span id="syMsg" style="font-weight:600"></span>
+  </div>
+ </div>
+</div>
+
 <!-- ─── COLD REACH-OUT COMPOSER ──────────────────────────────── -->
 <div id="cmp" onclick="if(event.target===this) closeCompose()">
  <div class="cmp-win">
@@ -7122,7 +7155,7 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
     <b>Cloud composer setup (once per browser)</b>
     <span>1. On your Mac, run <code>./setup_cloud_composer.sh</code> once. It prints your compose key.</span>
     <span>2. Create a GitHub token: <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">github.com → fine-grained token</a>,
-      repository access: only <b id="cmpRepoName">job-hunter</b>; permissions: <b>Actions: Read and write</b>, <b>Contents: Read-only</b>.</span>
+      repository access: only <b id="cmpRepoName">job-hunter</b>; permissions: <b>Actions: Read and write</b>, <b>Contents: Read-only</b>, and under Account permissions <b>Gists: Read and write</b> (for syncing across devices).</span>
     <label>GitHub token <input id="cmpGhTok" type="password" placeholder="github_pat_…" autocomplete="off"/></label>
     <label>Compose key <input id="cmpKey" type="password" placeholder="printed by setup_cloud_composer.sh" autocomplete="off"/></label>
     <span>Both stay in this browser only (localStorage). Generate and Send then run on GitHub Actions with your Claude plan and Gmail.</span>
@@ -7290,6 +7323,7 @@ async function refresh(){
   await Promise.all([loadJobs(), loadPosts(), loadStartups()]);
   document.getElementById('lastScan').textContent =
     'Last refreshed: '+new Date().toLocaleTimeString()+' · '+(window.__jhNote ? window.__jhNote() : 'auto-syncs with the cloud every 10 min');
+  if(IS_STATIC) syncNow();
 }
 
 async function loadJobs(){
@@ -7475,12 +7509,12 @@ function cloudReady(){ return IS_STATIC && !!localStorage.getItem('jh_gh_token')
 function saveCloudSetup(){
   const t=document.getElementById('cmpGhTok').value.trim(), k=document.getElementById('cmpKey').value.trim();
   if(t) localStorage.setItem('jh_gh_token',t); if(k) localStorage.setItem('jh_compose_key',k);
-  document.getElementById('cmpCloud').className='cmp-cloud';
+  document.getElementById('cmpCloud').className='cmp-cloud'; syncNow();
   openCompose(CMP.type,CMP.id,true);
 }
 function toggleCloudSetup(){ const c=document.getElementById('cmpCloud'); c.className=c.className.includes('show')?'cmp-cloud':'cmp-cloud show';
   document.getElementById('cmpRepoName').textContent=ghRepo(); }
-const _b64=u=>btoa(String.fromCharCode(...u)), _unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+const _b64=u=>{ let s=''; for(let i=0;i<u.length;i+=0x8000) s+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000)); return btoa(s); }, _unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
 async function _ckKey(pass,salt,iter){ const base=await crypto.subtle.importKey('raw',new TextEncoder().encode(pass),'PBKDF2',false,['deriveKey']);
   return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:iter,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']); }
 async function ckEnc(obj,pass){ const salt=crypto.getRandomValues(new Uint8Array(16)), iv=crypto.getRandomValues(new Uint8Array(12)), iter=100000;
@@ -7506,6 +7540,142 @@ async function cloudCall(action,payload,onTick){
   }
   throw new Error('no result after 12 minutes: look at the "Cold email composer" runs in the repo\'s Actions tab');
 }
+/* ─── cross-device sync (GitHub Pages copy) ───
+   Applied / saved / rejected / deleted / hidden marks, the sent-email log and "Find recruiters" results live in ONE secret gist
+   on your GitHub account, encrypted with your compose key, so every browser you set up shows the same dashboard.
+   Each mark carries the time it changed; when two devices disagree, the newer change wins. */
+const SYNC_FILE='job-hunter-sync.json';
+const GH_API=()=>localStorage.getItem('jh_gh_api')||'https://api.github.com';      // jh_gh_api: only for local tests
+let SYNC={busy:false,again:false,at:0,err:'',timer:null};
+window.__jhSyncSoon=()=>{ if(!IS_STATIC) return; clearTimeout(SYNC.timer); SYNC.timer=setTimeout(syncNow,800); };
+const _lsj=(k,d)=>{ try{ const v=JSON.parse(localStorage.getItem(k)); return v==null?d:v; }catch(e){ return d; } };
+function syncLocal(){
+  const marks=_lsj('jh_marks',{}), ts=_lsj('jh_mark_ts',{}), del=new Set(_lsj('jh_deleted_urls',[])), m={};
+  for(const k in marks) m[k]=[marks[k], ts[k]||1];                        // marks from before sync existed count as oldest
+  for(const k in ts) if(k[0]==='u') m[k]=[del.has(k.slice(1))?'deleted':'kept', ts[k]];
+  for(const u of del) if(!m['u'+u]) m['u'+u]=['deleted',1];
+  return {v:1, m, o:_lsj('jh_outreach',[]), r:_lsj('jh_recruiters',{})};
+}
+function syncWriteLocal(st){
+  const marks={}, ts={}, del=[];
+  for(const k in st.m){ const [s,t]=st.m[k]; ts[k]=t; if(k[0]==='u'){ if(s==='deleted') del.push(k.slice(1)); } else marks[k]=s; }
+  localStorage.setItem('jh_marks',JSON.stringify(marks)); localStorage.setItem('jh_mark_ts',JSON.stringify(ts));
+  localStorage.setItem('jh_deleted_urls',JSON.stringify(del)); localStorage.setItem('jh_outreach',JSON.stringify(st.o));
+  localStorage.setItem('jh_recruiters',JSON.stringify(st.r));
+}
+const _oid=e=>[e.ref_type,e.ref_id,e.to_email,e.mode,e.at].join('|');
+function syncMerge(a,b){
+  const m={...(a.m||{})}; for(const k in (b.m||{})) if(!m[k] || b.m[k][1]>m[k][1]) m[k]=b.m[k];
+  const seen=new Set(), o=[]; for(const e of [...(a.o||[]),...(b.o||[])]){ const id=_oid(e); if(!seen.has(id)){ seen.add(id); o.push(e); } }
+  o.sort((x,y)=>String(y.at||'').localeCompare(String(x.at||'')));
+  const r={}, cut=Date.now()-REC_TTL;
+  for(const src of [a.r||{},b.r||{}]) for(const k in src){ const v=src[k]; if(v && (v.t||0)>cut && (!r[k] || v.t>r[k].t)) r[k]=v; }
+  return {v:1, m, o:o.slice(0,2000), r};
+}
+function syncSig(st){ return JSON.stringify([Object.keys(st.m).sort().map(k=>[k,st.m[k]]), st.o.map(_oid), Object.keys(st.r).sort().map(k=>[k,st.r[k].t])]); }
+async function _gz(s){ if(!window.CompressionStream) return null;
+  return _b64(new Uint8Array(await new Response(new Blob([s]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer())); }
+async function _gunz(b){ return await new Response(new Blob([_unb64(b)]).stream().pipeThrough(new DecompressionStream('gzip'))).text(); }
+function gh(path,opt={}){
+  return fetch(GH_API()+path,{...opt,cache:'no-store',headers:{'Authorization':'Bearer '+localStorage.getItem('jh_gh_token'),
+    'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',...(opt.body?{'Content-Type':'application/json'}:{})}}); }
+function ghErr(r){
+  if(r.status===401) return new Error('GitHub rejected the token (401). Paste a new one in Sync setup');
+  if(r.status===403||r.status===404) return new Error("this GitHub token can't use gists. Make a token with Gists: Read and write (Sync setup explains)");
+  return new Error('GitHub answered '+r.status); }
+async function syncGist(){                       // → {id, g} for the sync gist, or null if there isn't one yet
+  let id=localStorage.getItem('jh_sync_gist');
+  if(id){ const r=await gh('/gists/'+id); if(r.status===200) return {id, g:await r.json()};
+          if(r.status!==404) throw ghErr(r); localStorage.removeItem('jh_sync_gist'); }
+  for(let p=1;p<=10;p++){
+    const r=await gh(`/gists?per_page=100&page=${p}`); if(r.status!==200) throw ghErr(r);
+    const list=await r.json(), hit=list.find(g=>g.files && g.files[SYNC_FILE]);
+    if(hit){ const r2=await gh('/gists/'+hit.id); if(r2.status!==200) throw ghErr(r2);
+             localStorage.setItem('jh_sync_gist',hit.id); return {id:hit.id, g:await r2.json()}; }
+    if(list.length<100) break;
+  }
+  return null;
+}
+async function syncRead(g){
+  const f=g.files && g.files[SYNC_FILE]; if(!f) return null;
+  const txt=f.truncated ? await (await fetch(f.raw_url,{cache:'no-store'})).text() : f.content;
+  let obj; try{ obj=await ckDec(JSON.parse(txt), localStorage.getItem('jh_compose_key')); }
+  catch(e){ throw new Error("can't unlock the synced data: this browser's compose key is different from your other device's"); }
+  return obj.z ? JSON.parse(await _gunz(obj.z)) : obj;
+}
+async function syncWrite(id,st){
+  let z=null; try{ z=await _gz(JSON.stringify(st)); }catch(e){}
+  const content=await ckEnc(z?{z}:st, localStorage.getItem('jh_compose_key'));
+  const files={[SYNC_FILE]:{content}};
+  const r=await gh(id?'/gists/'+id:'/gists',{method:id?'PATCH':'POST',
+    body:JSON.stringify(id?{files}:{description:'Job Hunter dashboard sync (encrypted with your compose key)',public:false,files})});
+  if(r.status!==200 && r.status!==201) throw ghErr(r);
+  if(!id) localStorage.setItem('jh_sync_gist',(await r.json()).id);
+}
+async function syncNow(){
+  if(!IS_STATIC) return;
+  if(!cloudReady()){ syncBadge(); return; }
+  if(SYNC.busy){ SYNC.again=true; return; }
+  SYNC.busy=true; syncBadge();
+  try{
+    const found=await syncGist();
+    const remote=(found && await syncRead(found.g)) || {v:1,m:{},o:[],r:{}};
+    const local=syncLocal(), merged=syncMerge(remote,local), sig=syncSig(merged);   // no await from here to the local write,
+    const changedHere=sig!==syncSig(local); if(changedHere) syncWriteLocal(merged);  // so a click can't be lost in between
+    if(changedHere) await syncRedraw();
+    if(!found || sig!==syncSig(syncMerge(remote,{}))) await syncWrite(found && found.id, merged);
+    SYNC.at=Date.now(); SYNC.err='';
+  }catch(e){ SYNC.err=String(e && e.message || e); }
+  SYNC.busy=false; syncBadge();
+  if(SYNC.again){ SYNC.again=false; syncNow(); }
+}
+async function syncRedraw(){ await loadOutreach(); await Promise.all([loadJobs(), loadPosts(), loadStartups()]); }
+function syncBadge(){
+  const el=document.getElementById('syncState'); if(!el) return;
+  if(!IS_STATIC){ el.style.display='none'; return; }
+  el.style.display='';
+  const link='<a onclick="openSync()">Sync setup</a>';
+  el.innerHTML = !cloudReady() ? `📱 Your marks are saved in this browser only. <a onclick="openSync()">Sync across your devices</a>`
+    : SYNC.busy ? '🔄 Syncing…'
+    : SYNC.err ? `⚠️ Not synced: ${esc(SYNC.err)} · ${link}`
+    : SYNC.at ? `✅ Synced across your devices · ${new Date(SYNC.at).toLocaleTimeString()} · ${link}` : `🔄 Sync starting… · ${link}`;
+  el.className='sub sync'+(SYNC.err||!cloudReady()?' warn':'');
+}
+function openSync(){
+  document.getElementById('syRepo').textContent=ghRepo(); document.getElementById('syMsg').textContent='';
+  document.getElementById('syGhTok').value=''; document.getElementById('syKey').value='';
+  document.getElementById('syHave').textContent = cloudReady() ? 'This browser is set up. Paste new values only to replace them.' : 'This browser is not set up yet.';
+  document.getElementById('syncM').classList.add('open');
+}
+function closeSync(){ document.getElementById('syncM').classList.remove('open'); }
+function saveSync(){
+  const t=document.getElementById('syGhTok').value.trim(), k=document.getElementById('syKey').value.trim();
+  if(t) localStorage.setItem('jh_gh_token',t); if(k) localStorage.setItem('jh_compose_key',k);
+  if(!cloudReady()){ document.getElementById('syMsg').textContent='Both the GitHub token and the compose key are needed.'; return; }
+  closeSync(); syncNow();
+}
+function setupLink(){ return location.origin+location.pathname+'#setup='+encodeURIComponent(btoa(JSON.stringify({t:localStorage.getItem('jh_gh_token'),k:localStorage.getItem('jh_compose_key')}))); }
+async function copySetupLink(){
+  const msg=document.getElementById('syMsg');
+  if(!cloudReady()){ msg.textContent='Set this browser up first (token + compose key above).'; return; }
+  const u=setupLink();
+  try{ await navigator.clipboard.writeText(u); msg.textContent='✅ Copied. Send it to yourself and open it on your other device.'; }
+  catch(e){ const i=document.getElementById('syPaste'); i.value=u; i.select(); msg.textContent='Copy the link from the box below.'; }
+}
+function useSetup(s){                             // s: a setup link or just its #setup=… part
+  const m=String(s||'').match(/#setup=([^&\s]+)/); if(!m) return false;
+  try{ const o=JSON.parse(atob(decodeURIComponent(m[1]))); if(!o.t||!o.k) return false;
+       localStorage.setItem('jh_gh_token',o.t); localStorage.setItem('jh_compose_key',o.k); return true; }catch(e){ return false; }
+}
+function pasteSetup(){
+  if(!useSetup(document.getElementById('syPaste').value)){ document.getElementById('syMsg').textContent="That isn't a setup link."; return; }
+  document.getElementById('syPaste').value=''; closeSync(); syncNow();
+}
+if((location.hash||'').startsWith('#setup=')){                  // opened from a setup link: store it, then drop it from the address bar
+  const ok=useSetup(location.hash); history.replaceState(null,'',location.pathname+location.search);
+  if(ok) setTimeout(()=>alert('✅ This device is set up. Your marks will now sync with your other devices.'),300);
+}
+document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible') syncNow(); });
 function outreachFor(type,id){ return OUTREACH.find(o=>o.ref_type===type && String(o.ref_id)===String(id)); }
 function outreachBadge(type,id){ const o=outreachFor(type,id); if(!o) return '';
   return `<span class="badge sa" title="${esc(o.subject)} → ${esc(o.to_email)}">✉ ${o.mode==='sent'?'emailed':'draft'} ${esc((o.at||'').slice(5,10))}</span>`; }
@@ -7615,7 +7785,7 @@ async function sendEmail(mode,confirmRepeat){
     if(IS_STATIC && d.ok){
       const log=JSON.parse(localStorage.getItem('jh_outreach')||'[]');
       log.unshift({ref_type:CMP.type,ref_id:String(CMP.id),to_email:payload.to,subject:payload.subject,mode:d.mode,at:new Date().toISOString()});
-      localStorage.setItem('jh_outreach',JSON.stringify(log.slice(0,2000)));
+      localStorage.setItem('jh_outreach',JSON.stringify(log.slice(0,2000))); window.__jhSyncSoon();
       if(d.mode==='sent' && (CMP.type==='post'||CMP.type==='startup'))
         await fetch('/api/status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:CMP.type==='post'?Number(CMP.id):CMP.id,status:'contacted',type:CMP.type})});
     }
@@ -7663,12 +7833,15 @@ function jobPeople(j){
     chips.map(([l,u])=>`<a class="chip" href="${esc(u)}" target="_blank" rel="noopener">${esc(l)} ↗</a>`).join('')+
     prof.map(c=>`<a class="chip" href="${esc(c.url)}" target="_blank" rel="noopener" title="${esc(c.note)}">${c.role==='Company page'?'Company page':esc(c.role)+': '+esc(c.name||'profile')} ↗</a>`).join('')+
     `<button class="chip-btn" onclick="findRecruiters(${j.id})" title="One Google search (1 Serper credit) for this company's recruiters">🔎 Find recruiters</button></div>`+
-    `<div class="recs" id="rec${j.id}"></div>`;
+    `<div class="recs" id="rec${j.id}">${savedRecruiters(j)}</div>`;
 }
 const REC_TTL=30*864e5;
+const recKey=j=>(j.company||'').toLowerCase().replace(/[^a-z0-9]/g,'')+'|'+(j.location||'').toLowerCase().slice(0,40);
+function savedRecruiters(j){ try{ const c=JSON.parse(localStorage.getItem('jh_recruiters')||'{}')[recKey(j)];
+  return c && Date.now()-c.t<REC_TTL ? recruitersHtml(c.d,j,true) : ''; }catch(e){ return ''; } }
 async function findRecruiters(id){
   const j=allJobs.find(x=>x.id===id); if(!j) return; const box=document.getElementById('rec'+id);
-  const ck=(j.company||'').toLowerCase().replace(/[^a-z0-9]/g,'')+'|'+(j.location||'').toLowerCase().slice(0,40);
+  const ck=recKey(j);
   let cache={}; try{ cache=JSON.parse(localStorage.getItem('jh_recruiters')||'{}'); }catch(e){}
   if(cache[ck] && Date.now()-cache[ck].t<REC_TTL) return showRecruiters(box,cache[ck].d,j,true);
   if(IS_STATIC && !cloudReady()){ box.innerHTML='<div class="notes">Connect the cloud composer first: ✉ Cold reach-out → Set it up.</div>'; return; }
@@ -7679,14 +7852,15 @@ async function findRecruiters(id){
       ? await cloudCall('recruiters', body, s=>{ box.innerHTML=`<div class="notes">🔎 Searching via GitHub Actions… ${s} s</div>`; })
       : await (await fetch('/api/recruiters',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
     if(!d.ok){ box.innerHTML=`<div class="notes">⚠️ ${esc(d.error||'failed')}</div>`; return; }
-    cache[ck]={t:Date.now(),d}; localStorage.setItem('jh_recruiters',JSON.stringify(cache));
+    cache[ck]={t:Date.now(),d}; localStorage.setItem('jh_recruiters',JSON.stringify(cache)); window.__jhSyncSoon();
     showRecruiters(box,d,j,false);
   }catch(e){ box.innerHTML=`<div class="notes">⚠️ ${esc(String(e.message||e))}</div>`; }
 }
-function showRecruiters(box,d,j,cached){
+function showRecruiters(box,d,j,cached){ box.innerHTML=recruitersHtml(d,j,cached); }
+function recruitersHtml(d,j,cached){
   const head=`<div class="notes">Recruiters / talent acquisition at ${esc(j.company)}${d.city?' · '+esc(d.city):''}${cached?' · saved result':''}${d.credits_left!=null?` · ${d.credits_left} searches left`:''}</div>`;
-  if(!(d.people||[]).length){ box.innerHTML=head+`<div class="notes">Google found nobody matching. Use the LinkedIn links above.</div>`; return; }
-  box.innerHTML=head+d.people.map(p=>`<div class="rec-row"><a href="${esc(p.url)}" target="_blank" rel="noopener" title="Opens their LinkedIn profile"><b>${esc(p.name)}</b></a>
+  if(!(d.people||[]).length) return head+`<div class="notes">Google found nobody matching. Use the LinkedIn links above.</div>`;
+  return head+d.people.map(p=>`<div class="rec-row"><a href="${esc(p.url)}" target="_blank" rel="noopener" title="Opens their LinkedIn profile"><b>${esc(p.name)}</b></a>
     <span>${esc(p.title)}</span>
     <a class="chip search" href="${esc(p.search_url)}" target="_blank" rel="noopener" title="If the profile link doesn't open, search their name on LinkedIn">search ↗</a>
     <button class="chip-btn" data-job="${j.id}" data-name="${esc(firstName(p.name))}" onclick="writeTo(this)">✉ Write</button></div>`).join('');
