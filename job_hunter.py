@@ -1154,11 +1154,9 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
         return False, "Java role (title)", {}
     if java_occ and not js_title and (js_occ == 0 or (java_occ >= 2 and java_occ >= 2 * js_occ)):
         return False, "Java-based role (JS stack absent or incidental)", {}
-    # only when the JD was really read: JS-rendered career pages (Eightfold …) come back as boilerplate, and a
-    # frontend / full-stack / web title is a JS role by nature
-    if (not _hits(S.get("core", []), full) and len(b) >= 1500
-            and re.search(r"responsibilit|requirement|qualification|what you|skills|you will|you'll", b)
-            and not re.search(r"front[\s-]?end|full[\s-]?stack|\bweb\b|\bui\b|mern|mean stack|react|node", t)):
+    # the stack must be confirmed (rule 2). A frontend / full-stack / web title is a JS role by nature, so it stays
+    # even when the page hides the stack (JS-rendered career sites such as Eightfold); unreadable pages never get here
+    if not _hits(S.get("core", []), full) and not re.search(r"front[\s-]?end|full[\s-]?stack|\bweb\b|\bui\b|mern|mean stack|react|node", t):
         return False, "No JS / TS stack in the JD", {}
     # Java rule (user, 2026-11-26): plain Java is fine, but NOT Java full-stack roles and NOT anything Spring-based.
     if re.search(r"java\s*(?:/|\+|&|and)?\s*(?:react\s*)?full[\s-]?stack|java\s*fullstack|full[\s-]?stack[\s\-–(:/,]*java\b|java\s*(?:/|\+|&|and)\s*react|react\s*(?:/|\+|&|and)\s*java", t):
@@ -5909,9 +5907,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        if _kv_get("jobs_rejudged") != "v-2026-12-01-exp-java":
+        if _kv_get("jobs_rejudged") != "v-2026-12-01b-stack-confirmed":
             revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
-            _kv_set("jobs_rejudged", "v-2026-12-01-exp-java")
+            _kv_set("jobs_rejudged", "v-2026-12-01b-stack-confirmed")
         else:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()
