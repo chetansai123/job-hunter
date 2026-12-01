@@ -8202,6 +8202,9 @@ def generate_cold_email(p: dict) -> dict:
     ctx = (p.get("context") or "").strip()[:4000]
     prompt = f"""Write one cold email following this project's CLAUDE.md rules exactly (recipient-type tone and closing ask,
 hard rules, style rules learned from feedback, under ~150 words, the links line, "Regards," / "Chetan Sai").
+The first line after the greeting is ALWAYS, for every recipient type: "I saw the <role> opening at <Company> and went
+through what you're building. <one concrete, true clause about what the company does> is work I'd genuinely like to be
+part of." Never open with "I'm applying for", and never write "the work you do" / "what you do": the work is the company's.
 
 Company: {p.get('company') or '(work it out from the job link / context)'}
 Role: {p.get('role') or '(work it out from the job link / context)'}
