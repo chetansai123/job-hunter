@@ -926,13 +926,18 @@ _MIN_RE = re.compile(r"(?:at\s*least|atleast|minimum(?:\s+of)?|min\.?|over|more\
 _PLUS_RE = re.compile(r"(\d{1,2})(?:\.\d+)?\s*\+\s*" + _YR, re.I)
 _PLAIN_RE = re.compile(
     r"(\d{1,2})(?:\.\d+)?\s*" + _YR +
-    r"\s*(?:of\s+)?(?:(?:relevant|professional|hands-on|hands\s+on|industry|software|work|total|overall|prior|proven|solid|strong|real-world|commercial|development)\s+)*(?:experience|exp\b)", re.I)
+    r"\s*(?:of\s+)?(?:[\w/().-]+\s+){0,4}?(?:experience|exp\b)", re.I)       # "4 years of relevant on-the-job experience"
+# "3 years building responsive SPAs using React": years of DOING a skill count as experience too
+_DOING_RE = re.compile(r"(\d{1,2})(?:\.\d+)?\s*\+?\s*" + _YR + r"\s+(?:of\s+)?(?:hands[- ]on\s+|professional\s+|production\s+)?"
+                       r"(?:building|developing|working|writing|shipping|designing|delivering|creating|leading|using|programming|"
+                       r"coding|architecting|maintaining|engineering|implementing)\b", re.I)
 _PLAIN2_RE = re.compile(r"experience\s*(?:of|:|-|–)?\s*(\d{1,2})(?:\.\d+)?\s*" + _YR, re.I)
 _EXP_CTX = re.compile(r"experience|exp\b|developer|engineer|professional|industry|work(?:ing)?|background|track record|expertise", re.I)
 
 
-def parse_experience(text: str) -> list[tuple[int, int | None]]:
-    """Return experience statements as (min_years, max_years_or_None)."""
+def parse_experience(text: str, _pos: list | None = None) -> list[tuple[int, int | None]]:
+    """Return experience statements as (min_years, max_years_or_None). With _pos, also fills it with
+    (start, statement) pairs followed by the normalised text they index into."""
     text = re.sub(r"\b(one|two|three|four|five|six|seven|eight|nine|ten)\b(?=[\s-]*(?:\+|plus)?\s*(?:years?|yrs?))",
                   lambda m: str(_WORDNUM[m.group(1).lower()]), text, flags=re.I)
     spans: list[tuple[int, int]] = []
@@ -947,7 +952,7 @@ def parse_experience(text: str) -> list[tuple[int, int | None]]:
         return bool(_EXP_CTX.search(text[s:m.end() + 70]))
 
     for rx, kind in ((_BETWEEN_RE, "range"), (_RANGE_RE, "range"), (_MIN_RE, "min"), (_PLUS_RE, "plus"),
-                     (_PLAIN_RE, "plain"), (_PLAIN2_RE, "plain")):
+                     (_PLAIN_RE, "plain"), (_PLAIN2_RE, "plain"), (_DOING_RE, "plain")):
         for m in rx.finditer(text):
             if not free(m):
                 continue
@@ -963,7 +968,58 @@ def parse_experience(text: str) -> list[tuple[int, int | None]]:
                 if int(m.group(1)) > 15:          # "30+ years" is about the company, not the role
                     continue
                 out.append((int(m.group(1)), None)); starts.append(m.start())
+    if _pos is not None:
+        _pos.extend(sorted(zip(starts, out), key=lambda x: x[0]))
+        _pos.append(text)
     return [o for _, o in sorted(zip(starts, out), key=lambda x: x[0])]
+
+
+# Years that are NOT a professional requirement (user, 2026-12-01): a 4-year degree, "programming experience" that a
+# B.Tech already covers, a "preferred / nice to have" number, or the bar for a different (senior) level.
+_EXP_ACADEMIC = re.compile(r"degree|bachelor|b\.?\s?tech|\bb\.?e\b|undergrad|university|college|academic|coursework|school|"
+                           r"\bincluding (?:internships?|academic|projects)", re.I)
+_EXP_HIGHER = re.compile(r"\bsenior|\bstaff\b|principal|\btech(?:nical)? lead|team lead|engineering manager|\barchitect", re.I)
+_EXP_LEVEL = re.compile(r"(?:engineer|developer|sde|swe)\s*(?:[1-5]|i{1,3}|iv)\b|\btech(?:nical)? lead\b|engineering manager|"
+                        r"\bl[1-7]\b|\blevel\s*\d|\(\s*\d{1,2}\s*(?:-|–|to)\s*\d{1,2}\s*years?\s*\)", re.I)
+_SENT_END = re.compile(r"\n|;|•|\.\s+(?=[A-Z0-9(])|\.\s*$")
+_EXP_GENERIC = re.compile(r"(?:programming|coding)\s+(?:experience|exp\b)", re.I)
+_EXP_PRO = re.compile(r"professional|industry|commercial|on[- ]the[- ]job|production|\bwork experience|hands[- ]on", re.I)
+_EXP_SOFT = re.compile(r"preferred|nice[- ]to[- ]have|good[- ]to[- ]have|bonus|\b(?:is|as|a) plus\b|ideally|advantage|desirable|"
+                       r"for (?:a |the )?(?:senior|lead|staff|principal)|senior candidates", re.I)
+
+
+def required_experience(text: str) -> list[tuple[int, int | None]]:
+    """The experience statements the JD actually REQUIRES. Every one of them must be met, so the role's real
+    minimum is the HIGHEST of their minimums: "4 years shipping web apps, 3 years React, 2 years Redux" → 4."""
+    pos: list = []
+    parse_experience(text or "", _pos=pos)
+    if not pos:
+        return []
+    src = pos.pop()
+    keep = []
+    cuts = [0] + [m.end() for m in _SENT_END.finditer(src)] + [len(src)]
+    levels = []
+    for st, (lo, hi) in pos:
+        a = max(c for c in cuts if c <= st)
+        b = min(c for c in cuts if c > st)
+        sent = src[a:b]                                   # judge each number by its own sentence / bullet only
+        if _EXP_ACADEMIC.search(sent) or _EXP_SOFT.search(sent):
+            continue
+        if _EXP_GENERIC.search(sent) and not _EXP_PRO.search(sent):
+            continue
+        if _EXP_HIGHER.search(sent):                     # the bar for a senior / lead / manager level, not this role
+            continue
+        if _EXP_LEVEL.search(sent):
+            levels.append((lo, hi))
+            continue
+        keep.append((lo, hi))
+    # several levels in one posting ("SDE 1: 1–3 yrs … Tech Lead: 8+ yrs") or other openings listed on the page:
+    # the candidate applies at the lowest level, so only that one counts
+    if len(levels) >= 2:
+        keep.append(min(levels, key=lambda x: x[0]))
+    else:
+        keep += levels
+    return keep
 
 
 def _fmt_exp(stmts: list[tuple[int, int | None]]) -> str:
@@ -1087,6 +1143,23 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
         tier = "other"
     if tier != "other" and not core_title and wrong_occ >= 3 and wrong_occ > 2 * core_occ:
         tier = "other"
+    # Stack must be yours (user, 2026-12-01: "Java based backend roles … not even I'm looking for"; rules 9/10):
+    #  · no React / Node / JavaScript / TypeScript / Next.js at all → not your role (LabVIEW, Zoho, Guidewire, MDM …)
+    #  · Java-based: Java in the title without a JS term, or Java named while the JS stack is absent or incidental
+    _js_terms = [c for c in S.get("core", []) if c not in ("python", "java", "fastapi")]
+    js_occ = _occurrences(_js_terms, full)
+    java_occ = len(re.findall(r"\bjava\b(?!\s*script)", full))
+    js_title = bool(_hits(_js_terms, t))
+    if re.search(r"\bjava\b(?!\s*script)", t) and not js_title:
+        return False, "Java role (title)", {}
+    if java_occ and not js_title and (js_occ == 0 or (java_occ >= 2 and java_occ >= 2 * js_occ)):
+        return False, "Java-based role (JS stack absent or incidental)", {}
+    # only when the JD was really read: JS-rendered career pages (Eightfold …) come back as boilerplate, and a
+    # frontend / full-stack / web title is a JS role by nature
+    if (not _hits(S.get("core", []), full) and len(b) >= 1500
+            and re.search(r"responsibilit|requirement|qualification|what you|skills|you will|you'll", b)
+            and not re.search(r"front[\s-]?end|full[\s-]?stack|\bweb\b|\bui\b|mern|mean stack|react|node", t)):
+        return False, "No JS / TS stack in the JD", {}
     # Java rule (user, 2026-11-26): plain Java is fine, but NOT Java full-stack roles and NOT anything Spring-based.
     if re.search(r"java\s*(?:/|\+|&|and)?\s*(?:react\s*)?full[\s-]?stack|java\s*fullstack|full[\s-]?stack[\s\-–(:/,]*java\b|java\s*(?:/|\+|&|and)\s*react|react\s*(?:/|\+|&|and)\s*java", t):
         return False, "Java full-stack role (Spring-based — not your stack)", {}
@@ -1116,6 +1189,9 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
     stmts = parse_experience(jd or "")
     max_min = E.get("max_min_years", 3)
     real_min = [s for s in stmts if s[0] >= 1]
+    req = required_experience(jd or "")
+    if req and max(s[0] for s in req) > max_min:          # every requirement must be met: "4 yrs X + 2 yrs Y" needs 4
+        return False, f"Requires {max(s[0] for s in req)}+ yrs of experience (> {max_min})", {}
     if stmts:
         lowest = min(s[0] for s in stmts)
         if lowest > max_min:
@@ -1137,7 +1213,7 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
         return False, f"Salary {lpa:g} LPA < {floor} LPA", {}
 
     return True, "ok", {
-        "exp": _fmt_exp(stmts), "salary": snip, "core": core, "tier": tier, "wrong": wrong,
+        "exp": _fmt_exp([max(req, key=lambda s: s[0])] if req else stmts), "salary": snip, "core": core, "tier": tier, "wrong": wrong,
         "stmts": stmts, "lpa": lpa,
     }
 
@@ -2811,6 +2887,9 @@ def _vet_post_base(p: dict, rules: dict) -> tuple[bool, str]:
     stmts = parse_experience(text)
     if stmts and min(s[0] for s in stmts) > rules.get("experience", {}).get("max_min_years", 3):
         return False, f"min experience {min(s[0] for s in stmts)}+ yrs"
+    _req = required_experience(text)
+    if _req and max(x[0] for x in _req) > rules.get("experience", {}).get("max_min_years", 3):
+        return False, f"requires {max(x[0] for x in _req)}+ yrs of experience"
     if _SENIOR_HEAD.search(head) and not re.search(r"junior|\bsde[\s-]?(1|2|i|ii)\b|[123]\s*(?:-|to)\s*[34]\s*(?:years|yrs)|\b[123]\+?\s*(?:years|yrs)", low):
         return False, "senior-level post"
     if stmts and all((x[1] is not None and x[1] <= 1) for x in stmts):
@@ -4563,6 +4642,23 @@ def posting_date(url: str, hint: str = "", source: str = "") -> str:
     return d
 
 
+_OTHER_JOBS = re.compile(r"^\s*(?:similar jobs|people also viewed|show more jobs like this|similar searches|more jobs like this|"
+                         r"jobs you may be interested in|other (?:open )?(?:jobs|positions|openings)|related jobs|recommended jobs)\s*$|"
+                         r"^\s*referrals increase your chances",
+                         re.I | re.M)
+
+
+_LOGIN_WALL = re.compile(r"welcome to your professional community|log in or sign up \| linkedin|sign in to view|join now to see|"
+                         r"authwall|please (?:log|sign) in to (?:continue|view)", re.I)
+
+
+def _strip_other_jobs(text: str) -> str:
+    """Career / LinkedIn pages list OTHER openings under the JD ("Similar jobs", "People also viewed"); their titles,
+    stacks and year ranges must not count as this role's requirements."""
+    m = _OTHER_JOBS.search(text or "")
+    return text[:m.start()] if m and m.start() > 400 else (text or "")
+
+
 def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     """Open the job, make sure it is still active, read the FULL JD, find the best apply link,
     then apply every rule. Returns (job, 'ok') or (None, reason)."""
@@ -4610,6 +4706,10 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
         md, links = _fetch_page(url)
         if len(jd) < 300:
             jd = md
+    jd = _strip_other_jobs(jd)
+    if _LOGIN_WALL.search(jd[:1500]) and not re.search(r"responsibilit|requirements?\b|qualifications?|about the role|job description|"
+                                                        r"what you.ll do|must have", jd, re.I):
+        return None, "full JD unreadable (login wall — retried next scan)"
 
     # ── 2. still active? + best apply link ─────────────────────────────────
     link_type, status, locked, board_url = "direct", "active", False, ""
@@ -5809,9 +5909,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        if _kv_get("jobs_rejudged") != "v-2026-11-29-contract-stack":
+        if _kv_get("jobs_rejudged") != "v-2026-12-01-exp-java":
             revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
-            _kv_set("jobs_rejudged", "v-2026-11-29-contract-stack")
+            _kv_set("jobs_rejudged", "v-2026-12-01-exp-java")
         else:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()

@@ -128,7 +128,7 @@
       "golang",
       "clojure"
     ],
-    "_blocked_note": "Updated 2026-11-25: Python + FastAPI + plain Java (no Spring Boot required) are YOURS now. Spring/Hibernate/J2EE, .NET, PHP, Django, Ruby, Kotlin, C++ etc. stay blocked."
+    "_blocked_note": "Updated 2026-12-01: Java-based roles are OUT (user: not what I'm looking for); a JD must name React/Node/JS/TS/Next.js unless it is a frontend/full-stack/web title. Python + FastAPI stay yours (2026-11-25). Spring/Hibernate/J2EE, .NET, PHP, Django, Ruby, Kotlin, C++ etc. stay blocked."
   },
   "experience": {
     "_note": "Candidate has ~2.3 yrs (2.7 with internship). A JD qualifies when its MINIMUM is <= 3 ('3+' is fine). A minimum of 4 or 4+ is REJECTED. Entry-level / fresher-only posts are rejected.",
