@@ -787,7 +787,7 @@ _SOFT_NEG = {"customer", "marketing", "growth", "content", "creative", "solution
 
 _OFF_DISCIPLINE = re.compile(r"\bdata\b|analytics|scien(?:ce|tist)|react[\s-]?native|\bmobile\b|"
                              r"\bsecurity\b|reliab|\bplatform engineer|release engineer|cloud ?ops|cloud operations|power platform|"
-                             r"\btesting\b|\bml\b|machine learning|\bdevops\b|\bsre\b|\bgeospatial\b", re.I)
+                             r"\btesting\b|\btest\b|\bqa\b|\bml\b|machine learning|\bdevops\b|\bsre\b|\bgeospatial\b", re.I)
 _ADMIN_TITLE = re.compile(r"administrator|\bsysadmin\b|\badmin\b|it support|helpdesk|help desk|\bit systems\b", re.I)
 _WEB_TITLE = re.compile(r"full[\s-]?stack|front[\s-]?end|\bweb\b|react(?![\s-]?native)|\bnode|javascript|typescript|next\.?js|\bmern\b", re.I)
 
