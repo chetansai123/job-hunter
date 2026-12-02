@@ -5918,6 +5918,10 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
         conn.execute("DELETE FROM rejected_urls WHERE reason LIKE 'board-only%' OR (url LIKE '%linkedin.com/jobs%' AND reason LIKE 'opening date%')")
         conn.commit()
         _kv_set("li_resolve_retry", "v1")
+    if _kv_get("reject_fix2") != "2026-12-02-remote":     # remote / title / senior / Java rules fixed today: judge again
+        conn.execute("DELETE FROM rejected_urls")
+        conn.commit()
+        _kv_set("reject_fix2", "2026-12-02-remote")
     if _kv_get("reject_fix") != "2026-11-27":            # rules fixed today: give these rejections a fresh read
         conn.execute("DELETE FROM rejected_urls WHERE reason LIKE 'Senior role in JD body%' OR reason LIKE 'JD restricts hiring%' "
                      "OR reason LIKE 'JD built on a stack outside yours%' OR reason LIKE 'opening date could not%' "
@@ -5995,7 +5999,32 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
         conn.commit()
     except Exception as exc:
         print(f"  [!] job-board companies not recorded: {exc}")
-    fresh = _interleave([j for j in fresh if not j["_recheck"]]) + _interleave([j for j in fresh if j["_recheck"]])
+    # free pre-screen: rows that already carry their full JD (Lever / Ashby / Workable / Himalayas …) are judged now,
+    # so the per-scan JD-reading budget isn't spent on "Senior, 5+ years" or wrong-stack roles
+    screened, pre_rej, pre_why = [], [], {}
+    for j in fresh:
+        jd0 = j.get("jd_text") or ""
+        if len(jd0) >= 800:
+            ok0, why0, _ = analyze_jd(j["title"], j.get("company", ""), jd0, rules, j.get("location", ""), j.get("salary", ""),
+                                      j["direct_apply_url"])
+            if not ok0:
+                pre_why[why0] = pre_why.get(why0, 0) + 1
+                pre_rej.append((j["_nu"], why0[:200], now_utc()))
+                continue
+        screened.append(j)
+    if pre_rej:
+        conn.executemany("INSERT OR REPLACE INTO rejected_urls (url, reason, at) VALUES (?,?,?)", pre_rej)
+        conn.commit()
+        print(f"[verify] pre-screened out {len(pre_rej)} roles from their JD text (no page read needed)")
+    fresh = screened
+    # remote roles India can take are scarce: read them first (user, 2026-12-02)
+    _remote_first = lambda j: bool(_LOC_OPEN.search(j.get("location", "") or "") or
+                                   re.search(r"remote|anywhere", j.get("location", "") or "", re.I) or
+                                   str(j.get("discovery_source", "")).split(":")[0] in ("himalayas", "weworkremotely", "remoteok", "remotive",
+                                                                                         "jobicy", "workingnomads", "hn_jobs"))
+    fresh = (_interleave([j for j in fresh if not j["_recheck"] and _remote_first(j)])
+             + _interleave([j for j in fresh if not j["_recheck"] and not _remote_first(j)])
+             + _interleave([j for j in fresh if j["_recheck"]]))
     if len(fresh) > MAX_VERIFY_PER_SCAN:
         print(f"[verify] capping {len(fresh)} → {MAX_VERIFY_PER_SCAN} this scan (rest next scan)")
         fresh = fresh[:MAX_VERIFY_PER_SCAN]
@@ -6003,7 +6032,7 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 3. open every job, check it's active, read the FULL JD, apply every rule ---
     _stage(f"opening {len(fresh)} job pages & reading full JDs")
     accepted: list[dict] = []
-    rejects: dict[str, int] = {}
+    rejects: dict[str, int] = dict(pre_why)
     with ThreadPoolExecutor(8) as ex:
         results = list(ex.map(lambda j: (j, *verify_candidate(j, rules)), fresh))
     for j, ok_job, reason in results:
