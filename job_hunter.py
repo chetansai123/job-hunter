@@ -337,6 +337,7 @@ def init_db() -> None:
         "ALTER TABLE scan_runs ADD COLUMN posts_added INTEGER DEFAULT 0",
         "ALTER TABLE scan_runs ADD COLUMN urls_scanned INTEGER DEFAULT 0",
         "ALTER TABLE jobs      ADD COLUMN notes TEXT DEFAULT ''",
+        "ALTER TABLE jobs      ADD COLUMN remote_scope TEXT DEFAULT ''",
         "ALTER TABLE posts     ADD COLUMN location TEXT DEFAULT ''",
         "ALTER TABLE jobs      ADD COLUMN contacts TEXT DEFAULT '[]'",
         "ALTER TABLE jobs      ADD COLUMN link_type TEXT DEFAULT 'direct'",
@@ -782,6 +783,13 @@ _SOFT_NEG = {"customer", "marketing", "growth", "content", "creative", "solution
              "writer", "trainer", "tutor", "architect", "integration engineer", "deployment engineer", "field engineer"}
 
 
+_OFF_DISCIPLINE = re.compile(r"\bdata\b|analytics|scien(?:ce|tist)|react[\s-]?native|\bmobile\b|"
+                             r"\bsecurity\b|reliab|\bplatform engineer|release engineer|cloud ?ops|cloud operations|power platform|"
+                             r"\btesting\b|\bml\b|machine learning|\bdevops\b|\bsre\b|\bgeospatial\b", re.I)
+_ADMIN_TITLE = re.compile(r"administrator|\bsysadmin\b|\badmin\b|it support|helpdesk|help desk|\bit systems\b", re.I)
+_WEB_TITLE = re.compile(r"full[\s-]?stack|front[\s-]?end|\bweb\b|react(?![\s-]?native)|\bnode|javascript|typescript|next\.?js|\bmern\b", re.I)
+
+
 def title_relevant(title: str, combined: str = "", rules: dict | None = None) -> bool:
     return bool(_ROLE_WORDS.search(title or ""))
 
@@ -875,6 +883,69 @@ _GEO_RESTRICT = re.compile(
     r"\b(?:et|ct|pt|mt|eastern|central|pacific|mountain)(?:\s*/\s*(?:et|ct|pt|mt))*\s+time\s*zones?\b", re.I)
 
 
+# ── Remote tab (user, 2026-12-02): ONLY remote roles a person living in India can take ─────────────────────────
+#   worldwide / anywhere · APAC · India-remote. A remote segment naming another country / city never counts, a bare
+#   "Remote" needs the JD itself to say worldwide / APAC / India, and any US/EU/time-zone/clearance restriction in the
+#   JD (without India) rules it out.
+_REM_WORD = re.compile(r"remote|anywhere|work from home|\bwfh\b|distributed|telecommut|world[- ]?wide|\bglobal\b", re.I)
+_JD_WORLD = re.compile(
+    r"remote[^.\n]{0,40}(?:world[- ]?wide|global(?:ly)?\b|anywhere)|(?:world[- ]?wide|global(?:ly)?|fully distributed)[^.\n]{0,25}remote|"
+    r"anywhere in the world|(?:work|hire|hiring|apply|candidates?|join)[^.\n]{0,30}from anywhere\b(?!\s+in\s+(?!the world))|"
+    r"(?:from|in) any (?:country|time ?zone|timezone)|all time ?zones|location[- ]independent|regardless of (?:your )?location|"
+    r"wherever you (?:are|live)|(?:hire|hiring|open to|candidates)[^.\n]{0,30}(?:globally|worldwide|internationally|any country)", re.I)
+_JD_APAC = re.compile(r"remote[^.\n]{0,40}(?:\bapac\b|asia)|(?:\bapac\b|asia[- ]pacific)[^.\n]{0,30}(?:remote|time ?zones?|candidates|based|region)", re.I)
+_JD_INDIA = re.compile(r"remote[^.\n]{0,40}\bindia\b|\bindia\b[^.\n]{0,30}remote|(?:based|located|reside|residing|living) in india|"
+                       r"india[- ]based|\bist\b|indian standard time|anywhere in india|across india|pan[- ]india", re.I)
+_REMOTE_RANK = {"": 0, "india": 1, "apac": 2, "worldwide": 3}
+
+
+def remote_scope(loc: str, jd: str, rules: dict) -> str:
+    """'worldwide' | 'apac' | 'india' when the role is remote AND open to someone in India, else ''."""
+    l = loc or ""
+    if not l or "not stated" in l.lower():
+        return ""
+    L = rules.get("locations", {})
+    segs = [x.strip() for x in re.split(r"\s*(?:/|;|\||·)\s*", l) if x.strip()]
+
+    def india(x: str) -> bool:
+        lo = x.lower()
+        return bool(re.search(r"\bindia\b|\(\s*in\s*\)", lo)) or any(_has(p, lo) for p in L.get("india_places", []))
+
+    def foreign(x: str) -> bool:
+        lo = x.lower()
+        if india(x) or re.search(r"world[- ]?wide|anywhere in the world|global(?:ly)? remote|remote[\s,(-]*global", lo):
+            return False
+        return any(_has(p, lo) for p in L.get("non_india_places", [])) or bool(re.search(r"(?<![a-z])" + _REGION + r"(?![a-z])", lo)) \
+            or bool(re.search(r"\(\s*[a-z]{2}\s*\)", lo))                 # "Remote (PL)" style country codes
+    head = (jd or "")[:8000]
+    restricted = bool(_GEO_RESTRICT.search(head)) and not _JD_INDIA.search(head)
+    best = ""
+    for x in segs:
+        if not _REM_WORD.search(x) or foreign(x):
+            continue
+        lo = x.lower()
+        india_only = any(india(y) for y in segs) and not any(foreign(y) for y in segs)
+        if india(x) or (india_only and not re.search(r"world[- ]?wide|anywhere|\bglobal\b|\bapac\b", lo + " " + l.lower())):
+            sc = "india"                                   # "Pune / Remote": remote, tied to an Indian city
+        elif restricted:
+            sc = ""
+        elif re.search(r"world[- ]?wide|anywhere|\bglobal\b|international", lo + " " + l.lower()):
+            sc = "worldwide"
+        elif re.search(r"\bapac\b|\basia\b", lo):
+            sc = "apac"
+        elif _JD_WORLD.search(head):                       # bare "Remote": the JD has to say where
+            sc = "worldwide"
+        elif _JD_APAC.search(head):
+            sc = "apac"
+        elif _JD_INDIA.search(head):
+            sc = "india"
+        else:
+            sc = ""
+        if _REMOTE_RANK[sc] > _REMOTE_RANK[best]:
+            best = sc
+    return best
+
+
 def passes_hard_filters(title: str, company: str, url: str, body: str, rules: dict) -> tuple[bool, str]:
     t, c, u, b = (title or "").lower(), (company or "").lower(), (url or "").lower(), (body or "").lower()
 
@@ -896,6 +967,16 @@ def passes_hard_filters(title: str, company: str, url: str, body: str, rules: di
                                 r"react|node|javascript|typescript|next\.?js|web developer|mern", t))
     if re.search(r"\bangular\b", t) and not re.search(r"react|node|next\.?js|vue|javascript|typescript|full[\s-]?stack|mern", t):
         return False, "Angular role (not your stack)"
+    # Only full-stack / frontend / backend / generic SDE roles (user, 2026-12-02: "not data engineer roles", no React Native)
+    off = _OFF_DISCIPLINE.search(t)
+    if off and not _WEB_TITLE.search(t):
+        return False, f"Not a full-stack / frontend / backend / SDE role ('{off.group(0).strip()}')"
+    if _ADMIN_TITLE.search(t):
+        return False, "Admin / IT-support role, not development"
+    if re.search(r"react[\s-]?native", t) and not re.search(r"full[\s-]?stack|front[\s-]?end|\bweb\b|\bnode", t):
+        return False, "React Native / mobile role"
+    if re.search(r"\banalyst\b", t) and not re.search(r"programmer analyst|developer|engineer|\bsde\b", t):
+        return False, "Analyst role, not development"
     for bad in _NEGATIVE_TITLE:
         if bad.strip() in _SOFT_NEG and strong_dev:
             continue
@@ -1287,8 +1368,8 @@ def insert_job(conn: sqlite3.Connection, job: dict) -> bool:
             role_category,location,remote_eligible_india,experience_req,
             salary,posted_date,match_score,match_reason,
             founder_name,founder_linkedin,founder_email,hiring_post_url,
-            status,notes,contacts,link_type,board_url,link_status,locked,apply_email,checked_at,created_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            status,notes,contacts,link_type,board_url,link_status,locked,apply_email,checked_at,created_at,remote_scope
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (h, job["company"], job["title"], job["direct_apply_url"],
          job.get("discovery_source", ""),
          job.get("role_category", "Full Stack"),
@@ -1305,7 +1386,7 @@ def insert_job(conn: sqlite3.Connection, job: dict) -> bool:
          job.get("hiring_post_url", ""),
          "new", job.get("notes", ""), job.get("contacts", "[]"),
          job.get("link_type", "direct"), job.get("board_url", ""), job.get("link_status", "active"),
-         int(job.get("locked", 0)), job.get("apply_email", ""), now_utc(), now_utc()))
+         int(job.get("locked", 0)), job.get("apply_email", ""), now_utc(), now_utc(), job.get("remote_scope", "")))
     conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (nu, now_utc()))
     conn.commit()
     return True
@@ -4825,6 +4906,7 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
         return None, f"opened {opened} ({age} days ago) — older than {max_days} days"
     job["posted_date"] = opened
     job["_sig"] = hashlib.md5(re.sub(r"\W+", "", jd.lower())[:800].encode()).hexdigest()
+    job["remote_scope"] = remote_scope(job.get("location", ""), jd, rules)
     return job, "ok"
 
 
@@ -5415,10 +5497,11 @@ def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: floa
         try:
             conn.execute("""UPDATE jobs SET direct_apply_url=?, job_hash=?, link_type=?, board_url=?, apply_email=?,
                             link_status=?, locked=?, experience_req=?, match_score=?, match_reason=?, location=?,
-                            salary=?, checked_at=? WHERE id=?""",
+                            salary=?, checked_at=?, remote_scope=? WHERE id=?""",
                          (new_url, h, job["link_type"], job.get("board_url", ""), job.get("apply_email", ""),
                           job["link_status"], job["locked"], job["experience_req"], job["match_score"],
-                          job["match_reason"], job.get("location") or r["location"], job.get("salary", ""), stamp, r["id"]))
+                          job["match_reason"], job.get("location") or r["location"], job.get("salary", ""), stamp,
+                          job.get("remote_scope", ""), r["id"]))
             conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (norm_url(new_url), stamp))
             updated += 1
         except sqlite3.IntegrityError:                    # same posting already stored under its direct URL
@@ -5907,9 +5990,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        if _kv_get("jobs_rejudged") != "v-2026-12-01b-stack-confirmed":
+        if _kv_get("jobs_rejudged") != "v-2026-12-02-role-types":
             revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
-            _kv_set("jobs_rejudged", "v-2026-12-01b-stack-confirmed")
+            _kv_set("jobs_rejudged", "v-2026-12-02-role-types")
         else:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()
@@ -7258,6 +7341,7 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
 
 <div class="tabs">
   <button class="tab active" id="tabJobs" onclick="switchTab('jobs')">💼 Jobs</button>
+  <button class="tab" id="tabRemote" onclick="switchTab('remote')">🌍 Remote</button>
   <button class="tab" id="tabPosts" onclick="switchTab('posts')">📢 Posts (Founders & Recruiters)</button>
   <button class="tab" id="tabStartups" onclick="switchTab('startups')">💰 Funded startups</button>
 </div>
@@ -7314,6 +7398,31 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
 </div>
 
 <!-- ─── POSTS PANEL ───────────────────────────────────────────── -->
+<!-- ─── REMOTE PANEL: only remote roles someone living in India can take ─── -->
+<div id="panelRemote" style="display:none">
+  <div class="stats" id="remoteStats"></div>
+  <div class="sub" style="margin:0 0 10px;font-size:12px;color:var(--muted)">Only remote roles open to you from India: worldwide / anywhere, APAC, or India-remote.
+    Remote limited to the US, UK, EU, LATAM or any other country or city is never shown here.</div>
+  <div class="controls">
+    <input type="text" id="rq" placeholder="Search role, company, stack…" oninput="renderRemote()"/>
+    <select id="rScope" onchange="renderRemote()">
+      <option value="all">Worldwide + APAC + India remote</option>
+      <option value="worldwide">🌍 Worldwide only</option>
+      <option value="apac">🌏 APAC</option>
+      <option value="india">🇮🇳 India remote</option>
+    </select>
+    <select id="rSt" onchange="renderRemote()">
+      <option value="all">All Statuses</option>
+      <option value="new" selected>New</option>
+      <option value="saved">Saved</option>
+      <option value="applied">Applied</option>
+      <option value="rejected">Rejected</option>
+      <option value="deleted">Deleted</option>
+    </select>
+  </div>
+  <div id="remoteJobs"></div>
+</div>
+
 <div id="panelPosts" style="display:none">
   <div class="stats" id="postStats"></div>
   <div class="controls">
@@ -7473,7 +7582,7 @@ function srcClass(src){
 function switchTab(t){
   tab=t;
   try{ localStorage.setItem('jh_tab',t); if(location.hash!=='#'+t) history.replaceState(null,'','#'+t); }catch(e){}
-  ['jobs','posts','startups'].forEach(x=>{
+  ['jobs','remote','posts','startups'].forEach(x=>{
     document.getElementById('panel'+x[0].toUpperCase()+x.slice(1)).style.display = x===t?'':'none';
     document.getElementById('tab'+x[0].toUpperCase()+x.slice(1)).className='tab'+(x===t?' active':'');
   });
@@ -7577,7 +7686,7 @@ async function refresh(){
 
 async function loadJobs(){
   const r=await fetch('/api/jobs'); allJobs=await r.json();
-  renderJobStats(); renderJobs();
+  renderJobStats(); renderJobs(); renderRemote();
 }
 async function loadPosts(){
   const r=await fetch('/api/posts'); allPosts=await r.json();
@@ -7612,7 +7721,7 @@ function renderPostStats(){
 }
 
 function esc(s){ return String(s||'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
-const PAGE_SIZE=20, PG={jobs:1,posts:1,startups:1}, PSIG={};
+const PAGE_SIZE=20, PG={jobs:1,remote:1,posts:1,startups:1}, PSIG={};
 function pageSlice(key,arr,sig){
   if(PSIG[key]!==sig){ PSIG[key]=sig; PG[key]=1; }
   const pages=Math.max(1,Math.ceil(arr.length/PAGE_SIZE)); if(PG[key]>pages) PG[key]=pages;
@@ -7655,7 +7764,11 @@ function renderJobs(){
   if(!f.length){ el.innerHTML='<div class="job"><div class="sub">No jobs match current filter.</div></div>'; return; }
 
   const jobsPage=pageSlice('jobs',f,[q,st,cat,src,minScore,lk].join('|'));
-  el.innerHTML=pagerHtml('jobs',f.length,'renderJobs')+jobsPage.map(j=>`
+  el.innerHTML=pagerHtml('jobs',f.length,'renderJobs')+jobsPage.map(jobCard).join('')+pagerHtml('jobs',f.length,'renderJobs');
+}
+
+const SCOPE_LBL={worldwide:'🌍 Remote · worldwide',apac:'🌏 Remote · APAC',india:'🇮🇳 Remote · India'};
+function jobCard(j){ return `
 <div class="job">
   <div class="jt">
     <div>
@@ -7674,6 +7787,7 @@ function renderJobs(){
       <span class="badge ${j.link_type==='email'?'board':'direct'}">${j.link_type==='email'?'✉ apply by email':'✅ direct link'}</span>
       ${j.locked?'<span class="badge lock">🔒 may need login</span>':''}
       <span class="badge">${esc(j.role_category)}</span>
+      ${SCOPE_LBL[j.remote_scope]?`<span class="badge direct">${SCOPE_LBL[j.remote_scope]}</span>`:''}
       ${statusBadge(j.status)}${outreachBadge('job',j.id)}
       <span class="badge ${srcClass(j.discovery_source)}" style="font-size:10px">${esc(j.discovery_source.split(':')[0])}</span>
     </div>
@@ -7699,7 +7813,31 @@ function renderJobs(){
     <button class="bad"  onclick="setJobStatus(${j.id},'rejected')">✗ Reject</button>
     <button class="sec"  onclick="setJobStatus(${j.id},'deleted')" title="Remove from the dashboard">🗑 Delete</button>
   </div>
-</div>`).join('')+pagerHtml('jobs',f.length,'renderJobs');
+</div>`; }
+
+function remoteLive(){ return allJobs.filter(j=>SCOPE_LBL[j.remote_scope]); }
+function renderRemote(){
+  const all=remoteLive(), live=all.filter(j=>j.status!=='deleted');
+  const by=k=>live.filter(j=>j.remote_scope===k).length;
+  document.getElementById('remoteStats').innerHTML=`
+    <div class="stat"><div class="num">${live.length}</div><div class="lbl">Remote roles open to India</div></div>
+    <div class="stat"><div class="num">${by('worldwide')}</div><div class="lbl">🌍 Worldwide</div></div>
+    <div class="stat"><div class="num">${by('apac')}</div><div class="lbl">🌏 APAC</div></div>
+    <div class="stat"><div class="num">${by('india')}</div><div class="lbl">🇮🇳 India remote</div></div>
+    <div class="stat"><div class="num">${live.filter(j=>j.status==='new').length}</div><div class="lbl">New</div></div>
+    <div class="stat"><div class="num">${live.filter(j=>j.status==='applied').length}</div><div class="lbl">Applied</div></div>`;
+  const q=document.getElementById('rq').value.toLowerCase(), sc=document.getElementById('rScope').value, st=document.getElementById('rSt').value;
+  const f=all.filter(j=>{
+    if(j.status==='deleted' && st!=='deleted') return false;
+    if(st!=='all' && j.status!==st) return false;
+    if(sc!=='all' && j.remote_scope!==sc) return false;
+    if(q && !`${j.company} ${j.title} ${j.location} ${j.match_reason}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const el=document.getElementById('remoteJobs');
+  if(!f.length){ el.innerHTML='<div class="job"><div class="sub">No remote roles match this filter yet.</div></div>'; return; }
+  const page=pageSlice('remote',f,[q,sc,st].join('|'));
+  el.innerHTML=pagerHtml('remote',f.length,'renderRemote')+page.map(jobCard).join('')+pagerHtml('remote',f.length,'renderRemote');
 }
 
 function renderPosts(){
@@ -8186,7 +8324,7 @@ async function triggerAutoScan(){
 }
 
 { let t0=''; try{ t0=(location.hash||'').slice(1)||localStorage.getItem('jh_tab')||''; }catch(e){}
-  if(['jobs','posts','startups'].includes(t0)) switchTab(t0); }      // a refresh stays on the tab you were on
+  if(['jobs','remote','posts','startups'].includes(t0)) switchTab(t0); }      // a refresh stays on the tab you were on
 refresh();
 pollScan().then(r=>{ if(r) watchScan(); });
 setInterval(()=>{ if(!scanTimer) refresh(); }, 60000);   // auto-refresh so new jobs show up without a reload
