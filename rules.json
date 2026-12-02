@@ -487,7 +487,15 @@
       "asia",
       "work from anywhere",
       "remote - india",
-      "india remote"
+      "india remote",
+      "international",
+      "distributed team",
+      "earth",
+      "utc+5:30",
+      "gmt+5:30",
+      "ist",
+      "apj",
+      "asia pacific"
     ]
   },
   "compensation": {
@@ -638,7 +646,9 @@
   },
   "freshness": {
     "priority_days": 14,
-    "max_age_days": 40
+    "max_age_days": 40,
+    "remote_max_age_days": 90,
+    "_note": "max_age_days for on-site / India roles; remote roles (worldwide / APAC / India-remote) stay open for months, so a still-live remote posting is kept up to remote_max_age_days (2026-12-02)."
   },
   "ats_boards": {
     "_note": "Verified live public job-board tokens (checked against the ATS APIs). More are auto-discovered from every scan and stored in the ats_boards table.",

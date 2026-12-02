@@ -750,7 +750,9 @@ def stack_hits(text: str, rules: dict) -> list[str]:
 _ROLE_WORDS = re.compile(
     r"\b(software|developer|programmer|full[\s-]?stack|front[\s-]?end|back[\s-]?end|mern|sde|swe|"
     r"react|node(?:\.?js)?|javascript|typescript|next\.?js|web|product engineer|founding engineer|"
-    r"application engineer|ui engineer|api engineer|platform engineer)\b", re.I)
+    r"application engineer|ui engineer|api engineer|platform engineer|"
+    r"(?:applied |gen(?:erative)? )?ai (?:software |product |application |applications |full[\s-]?stack )?engineer|"
+    r"llm (?:application |app )?engineer|(?:software|product|founding|full[\s-]?stack) builder)\b", re.I)    # judged on the JD's stack
 
 # Titles that are clearly a different discipline. (Stack is NOT checked on titles.)
 _NEGATIVE_TITLE = [
@@ -815,7 +817,13 @@ def is_staffing_text(text: str, rules: dict) -> str | None:
     return None
 
 
-_AMBIG_TOKENS = {"hybrid", "in", "office", "on", "site", "onsite", "n", "a", "na", "tbd", "multiple",
+# a location that offers an India-compatible option (APAC / Asia / India time zone / worldwide) is open to India even
+# when other regions are listed beside it
+_LOC_OPEN = re.compile(r"\bapac\b|\bapj\b|asia[\s-]?pacific|\basia\b|\bindia\b|world[- ]?wide|\bglobal\b|anywhere(?! in (?!the world))|"
+                       r"\binternational(?:ly)?\b|\bearth\b|\bist\b|(?:utc|gmt)\s*\+\s*(?:5(?::30|\.5)?|[6-9])\b|"
+                       r"(?:utc|gmt)\s*[-−]\s*\d{1,2}\s*(?:to|-|–)\s*(?:utc|gmt)?\s*\+\s*(?:[6-9]|1[0-2])\b", re.I)
+_AMBIG_TOKENS = {"hybrid", "first", "distributed", "async", "remotely", "100%", "based", "team", "job", "jobs", "position",
+                 "role", "opportunity", "possible", "option", "optional", "friendly", "allowed", "ok", "available", "only", "in", "office", "on", "site", "onsite", "n", "a", "na", "tbd", "multiple",
                  "locations", "location", "various", "remote", "or", "and", "work", "from", "home", "wfh",
                  "any", "all", "not", "stated", "fully", "100"}
 
@@ -848,6 +856,8 @@ def location_ok(loc: str, rules: dict, jd: str | None = None) -> tuple[bool, str
         if any(_has(p, head) for p in L.get("india_places", [])) or _WORLD_OK.search(head):
             return True, "ok"
         return False, "No location given and the JD never says India or worldwide"
+    if _LOC_OPEN.search(l):                      # "Remote – EMEA/APAC", "Americas or APAC", "UTC+5:30", "International"
+        return True, "ok"
     has_india = bool(re.search(r"\bindia\b", l)) or bool(re.search(r"(?:^|[,\s(/-])(?:in|ind)\s*\)?$", l)) or any(_has(p, l) for p in L.get("india_places", []))
     if has_india and re.fullmatch(r"[a-z .'-]+,\s*in", l) and not any(_has(p, l) for p in L.get("india_places", [])):
         return False, f"Location not India-eligible: {loc} (Indiana, US)"     # "Carmel, IN" is a US state code
@@ -892,11 +902,27 @@ _JD_WORLD = re.compile(
     r"remote[^.\n]{0,40}(?:world[- ]?wide|global(?:ly)?\b|anywhere)|(?:world[- ]?wide|global(?:ly)?|fully distributed)[^.\n]{0,25}remote|"
     r"anywhere in the world|(?:work|hire|hiring|apply|candidates?|join)[^.\n]{0,30}from anywhere\b(?!\s+in\s+(?!the world))|"
     r"(?:from|in) any (?:country|time ?zone|timezone)|all time ?zones|location[- ]independent|regardless of (?:your )?location|"
-    r"wherever you (?:are|live)|(?:hire|hiring|open to|candidates)[^.\n]{0,30}(?:globally|worldwide|internationally|any country)", re.I)
+    r"wherever you (?:are|live)|(?:hire|hiring|open to|candidates)[^.\n]{0,30}(?:globally|worldwide|internationally|any country)|"
+    r"open to (?:candidates |applicants )?(?:in |from )?(?:all|any) (?:locations?|countries|regions)|"
+    r"(?:candidates|applicants|talent|engineers) (?:from|in|across) (?:any|all) (?:countries|locations|regions)|"
+    r"team (?:members )?(?:spread |distributed )?(?:in|across|from) (?:over |more than )?\d{2,}\+? countries|"
+    r"remote[- ]first[^.\n]{0,40}(?:global|worldwide|anywhere)|work from anywhere", re.I)
 _JD_APAC = re.compile(r"remote[^.\n]{0,40}(?:\bapac\b|asia)|(?:\bapac\b|asia[- ]pacific)[^.\n]{0,30}(?:remote|time ?zones?|candidates|based|region)", re.I)
 _JD_INDIA = re.compile(r"remote[^.\n]{0,40}\bindia\b|\bindia\b[^.\n]{0,30}remote|(?:based|located|reside|residing|living) in india|"
                        r"india[- ]based|\bist\b|indian standard time|anywhere in india|across india|pan[- ]india", re.I)
 _REMOTE_RANK = {"": 0, "india": 1, "apac": 2, "worldwide": 3}
+
+
+def _scope_token(lo: str) -> str:
+    if re.search(r"world[- ]?wide|anywhere(?! in (?!the world))|\bglobal\b|\binternational(?:ly)?\b|\bearth\b", lo):
+        return "worldwide"
+    if re.search(r"\bapac\b|\bapj\b|asia[\s-]?pacific|\basia\b", lo):
+        return "apac"
+    if re.search(r"\bindia\b|\bist\b|(?:utc|gmt)\s*\+\s*5(?::30|\.5)?\b", lo):
+        return "india"
+    if re.search(r"(?:utc|gmt)\s*[-−]\s*\d{1,2}\s*(?:to|-|–)\s*(?:utc|gmt)?\s*\+\s*(?:[6-9]|1[0-2])\b|(?:utc|gmt)\s*\+\s*[6-9]\b", lo):
+        return "apac"                                      # a time-zone window that covers India
+    return ""
 
 
 def remote_scope(loc: str, jd: str, rules: dict) -> str:
@@ -917,13 +943,28 @@ def remote_scope(loc: str, jd: str, rules: dict) -> str:
             return False
         return any(_has(p, lo) for p in L.get("non_india_places", [])) or bool(re.search(r"(?<![a-z])" + _REGION + r"(?![a-z])", lo)) \
             or bool(re.search(r"\(\s*[a-z]{2}\s*\)", lo))                 # "Remote (PL)" style country codes
+    # an office / city listed as a work location makes it an office job with a remote option, not a remote role
+    # (user, 2026-12-02: Autodesk "Bengaluru - Sunriver / Bengaluru / India - Remote" is NOT remote)
+    for x in segs:
+        if _REM_WORD.search(x):
+            continue
+        rest = re.sub(r"\b(?:india|ind|in|apac|apj|asia|asia[\s-]?pacific|emea|americas|world[- ]?wide|global|anywhere|"
+                      r"international|earth|and|or|the|of)\b|[^a-z]+", " ", x.lower()).strip()
+        if rest:                                            # a city, office or other named place
+            return ""
     head = (jd or "")[:8000]
     restricted = bool(_GEO_RESTRICT.search(head)) and not _JD_INDIA.search(head)
     best = ""
     for x in segs:
+        lo = x.lower()
+        rem = _REM_WORD.search(x) or _REM_WORD.search(l)
+        pos = _scope_token(lo)                             # an India-compatible option named right here wins
+        if rem and pos and not (pos == "worldwide" and restricted):
+            if _REMOTE_RANK[pos] > _REMOTE_RANK[best]:
+                best = pos
+            continue
         if not _REM_WORD.search(x) or foreign(x):
             continue
-        lo = x.lower()
         india_only = any(india(y) for y in segs) and not any(foreign(y) for y in segs)
         if india(x) or (india_only and not re.search(r"world[- ]?wide|anywhere|\bglobal\b|\bapac\b", lo + " " + l.lower())):
             sc = "india"                                   # "Pune / Remote": remote, tied to an Indian city
@@ -958,6 +999,8 @@ def passes_hard_filters(title: str, company: str, url: str, body: str, rules: di
     if is_staffing_company(company, rules):
         return False, "Staffing/recruitment agency"
     for kw in rules.get("experience", {}).get("reject_title_keywords", []):
+        if kw.strip().lower().rstrip(".") in ("senior", "sr"):
+            continue                       # "Senior … (3+ years)" qualifies under rule 4: decided on the JD's years
         k = kw.strip().lower().rstrip(".")
         if re.search(r"(?<![a-z0-9])" + re.escape(k) + r"(?![a-z0-9])", t):
             return False, f"Reject title kw: {kw.strip()}"
@@ -1231,9 +1274,12 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
     js_occ = _occurrences(_js_terms, full)
     java_occ = len(re.findall(r"\bjava\b(?!\s*script)", full))
     js_title = bool(_hits(_js_terms, t))
+    # "Java or Python on the back-end" with a React / TypeScript front-end: Java is one option, not the job
+    java_optional = bool(re.search(r"java\b(?!\s*script)[^.\n]{0,60}\bor\b[^.\n]{0,40}\b(?:python|node|typescript|javascript)|"
+                                   r"\b(?:python|node(?:\.js)?)\b[^.\n]{0,40}\bor\b[^.\n]{0,40}\bjava\b(?!\s*script)", full)) and js_occ >= 2
     if re.search(r"\bjava\b(?!\s*script)", t) and not js_title:
         return False, "Java role (title)", {}
-    if java_occ and not js_title and (js_occ == 0 or (java_occ >= 2 and java_occ >= 2 * js_occ)):
+    if java_occ and not js_title and not java_optional and (js_occ == 0 or (java_occ >= 2 and java_occ >= 2 * js_occ)):
         return False, "Java-based role (JS stack absent or incidental)", {}
     # the stack must be confirmed (rule 2). A frontend / full-stack / web title is a JS role by nature, so it stays
     # even when the page hides the stack (JS-rendered career sites such as Eightfold); unreadable pages never get here
@@ -1244,14 +1290,14 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
         return False, "Java full-stack role (Spring-based — not your stack)", {}
     if re.search(r"\bgolang\b|\(\s*go\b|\bgo\s*(?:&|/|\+|,|and\b|developer|engineer|lang\b|backend)|\b(?:in|with)\s+go\b", t):
         return False, "Go role (not your stack)", {}
-    if re.search(r"\bjava\b", full) and re.search(r"\bspring\b|springboot|hibernate|\bj2ee\b|\bjsp\b|\bstruts\b|\bjpa\b", full):
+    if not java_optional and re.search(r"\bjava\b", full) and re.search(r"\bspring\b|springboot|hibernate|\bj2ee\b|\bjsp\b|\bstruts\b|\bjpa\b", full):
         return False, "Java + Spring / Hibernate in the JD", {}
     if re.search(r"\bjava\b", t) and re.search(r"micro-?services?", full):
         return False, "Java microservices role (Spring-based)", {}
     # Roles built on frameworks outside the candidate's reach (Spring Boot, .NET, Django, PHP …) are rejected;
     # plain Java / Python roles are fine.
     blocked = list(S.get("blocked", []))
-    if re.search(r"\bjava\b", full) and re.search(r"\bspring\b", full):
+    if not java_optional and re.search(r"\bjava\b", full) and re.search(r"\bspring\b", full):
         blocked.append("spring")
     b_title = _hits(blocked, t)
     b_occ = _occurrences(blocked, b)
@@ -1269,6 +1315,9 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
     max_min = E.get("max_min_years", 3)
     real_min = [s for s in stmts if s[0] >= 1]
     req = required_experience(jd or "")
+    if re.search(r"\bsenior\b|\bsr\b\.?", t) and (not req or max(s[0] for s in req) > max_min):
+        return False, ("Senior title and the JD states no years" if not req
+                       else f"Senior title, requires {max(s[0] for s in req)}+ yrs"), {}
     if req and max(s[0] for s in req) > max_min:          # every requirement must be met: "4 yrs X + 2 yrs Y" needs 4
         return False, f"Requires {max(s[0] for s in req)}+ yrs of experience (> {max_min})", {}
     if stmts:
@@ -1671,9 +1720,18 @@ def _board_ok(title: str, company: str, loc: str, rules: dict) -> bool:
     return ok and location_ok(loc, rules)[0]
 
 
-def _fresh_enough(date_s: str, rules: dict) -> bool:
+def _max_age(rules: dict, loc: str = "") -> int:
+    """Remote roles stay open for months (hiring across time zones is slow), so a still-live remote posting is kept
+    for remote_max_age_days; everything else keeps the normal limit."""
+    F = rules.get("freshness", {})
+    if loc and re.search(r"remote|anywhere|world[- ]?wide|\bglobal\b|\bapac\b|distributed", loc, re.I):
+        return F.get("remote_max_age_days", 90)
+    return F.get("max_age_days", 40)
+
+
+def _fresh_enough(date_s: str, rules: dict, loc: str = "") -> bool:
     age = days_ago(date_s) if date_s else None
-    return age is None or age <= rules.get("freshness", {}).get("max_age_days", 40)
+    return age is None or age <= _max_age(rules, loc)
 
 
 def _multi_get(urls: list[str], workers: int = 8) -> list[str]:
@@ -1699,7 +1757,7 @@ def collect_remoteok(rules: dict) -> list[dict]:
             seen.add(it.get("id"))
             title, company, loc = it["position"], it.get("company", ""), it.get("location", "") or "Worldwide"
             date_s = (it.get("date") or "")[:10]
-            if not _fresh_enough(date_s, rules) or not _board_ok(title, company, loc, rules):
+            if not _fresh_enough(date_s, rules, loc) or not _board_ok(title, company, loc, rules):
                 continue
             sal = ""
             if it.get("salary_min"):
@@ -1728,7 +1786,7 @@ def collect_remotive(rules: dict) -> list[dict]:
             seen.add(url)
             title, company = it.get("title", ""), it.get("company_name", "")
             loc, date_s = it.get("candidate_required_location", "") or "Worldwide", (it.get("publication_date") or "")[:10]
-            if not _fresh_enough(date_s, rules) or not _board_ok(title, company, loc, rules):
+            if not _fresh_enough(date_s, rules, loc) or not _board_ok(title, company, loc, rules):
                 continue
             out.append(_job(company, title, url, "remotive", rules, location=loc, date=date_s,
                             salary=it.get("salary", ""), jd_text=_html_to_text(it.get("description", "")),
@@ -1745,7 +1803,7 @@ def collect_working_nomads(rules: dict) -> list[dict]:
     for it in raw if isinstance(raw, list) else []:
         title, company = it.get("title", ""), it.get("company_name", "")
         loc, date_s = it.get("location", "") or "Worldwide", (it.get("pub_date") or "")[:10]
-        if not it.get("url") or not _fresh_enough(date_s, rules) or not _board_ok(title, company, loc, rules):
+        if not it.get("url") or not _fresh_enough(date_s, rules, loc) or not _board_ok(title, company, loc, rules):
             continue
         out.append(_job(company, title, it["url"], "workingnomads", rules, location=loc, date=date_s,
                         jd_text=_html_to_text(it.get("description", "")), reason="Working Nomads",
@@ -1760,6 +1818,11 @@ def collect_himalayas(rules: dict) -> list[dict]:
     qs = ["react", "node.js", "typescript", "javascript", "full stack", "next.js", "frontend", "backend", "software engineer",
           "web developer", "mern", "nestjs"]
     urls = [f"https://himalayas.app/jobs/api/search?q={urllib.parse.quote(q)}&page={pg}" for q in qs for pg in (1, 2, 3, 4)]
+    # remote roles India can take (user, 2026-12-02): ask Himalayas directly for worldwide-open and India-open jobs
+    # (≈1,000 worldwide + ≈7,800 India-eligible listings; the plain keyword search mostly returns US-only roles)
+    urls += [f"https://himalayas.app/jobs/api/search?q={urllib.parse.quote(q)}&{scope}&page={pg}"
+             for scope in (("worldwide=true", "country=IN") if SCAN_MODE == "full" else ("worldwide=true",)) for q in qs + ["python", "fastapi", "tailwind", "product engineer"]
+             for pg in ((1, 2, 3) if scope == "worldwide=true" else (1, 2, 3, 4, 5))]
     out, seen = [], set()
     for text in _multi_get(urls, 4):
         try:
@@ -1778,7 +1841,7 @@ def collect_himalayas(rules: dict) -> list[dict]:
                 date_s = datetime.fromtimestamp(int(it.get("pubDate")), timezone.utc).strftime("%Y-%m-%d")
             except Exception:
                 date_s = ""
-            if not _fresh_enough(date_s, rules) or not _board_ok(title, company, loc, rules):
+            if not _fresh_enough(date_s, rules, loc) or not _board_ok(title, company, loc, rules):
                 continue
             sal = ""
             if it.get("minSalary"):
@@ -1811,7 +1874,7 @@ def collect_jobicy(rules: dict) -> list[dict]:
             seen.add(url)
             title, company = it.get("jobTitle", ""), it.get("companyName", "")
             loc, date_s = it.get("jobGeo", "") or "Worldwide", (it.get("pubDate") or "")[:10]
-            if not _fresh_enough(date_s, rules) or not _board_ok(title, company, loc, rules):
+            if not _fresh_enough(date_s, rules, loc) or not _board_ok(title, company, loc, rules):
                 continue
             out.append(_job(company, title, url, "jobicy", rules, location=loc, date=date_s,
                             jd_text=_html_to_text(it.get("jobDescription", "")), reason="Jobicy",
@@ -1836,7 +1899,7 @@ def collect_arbeitnow(rules: dict) -> list[dict]:
                 loc = (loc + " (remote)").strip()
             epoch = it.get("created_at", 0)
             date_s = datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%d") if epoch else ""
-            if not url or not _fresh_enough(date_s, rules) or not _board_ok(title, company, loc, rules):
+            if not url or not _fresh_enough(date_s, rules, loc) or not _board_ok(title, company, loc, rules):
                 continue
             out.append(_job(company, title, url, "arbeitnow", rules, location=loc, date=date_s,
                             jd_text=_html_to_text(it.get("description", "")), reason="Arbeitnow",
@@ -1874,7 +1937,7 @@ def collect_weworkremotely(rules: dict) -> list[dict]:
                 date_s = parsedate_to_datetime(item.findtext("pubDate") or "").strftime("%Y-%m-%d")
             except Exception:
                 date_s = ""
-            if not _fresh_enough(date_s, rules) or not _board_ok(title, company, loc, rules):
+            if not _fresh_enough(date_s, rules, loc) or not _board_ok(title, company, loc, rules):
                 continue
             out.append(_job(company or "Unknown", title.strip(), link, "weworkremotely", rules, location=loc,
                             date=date_s, jd_text=_html_to_text(item.findtext("description") or ""),
@@ -2565,7 +2628,7 @@ def collect_linkedin_jobs(rules: dict) -> list[dict]:
                 _li_register_company(slug_m.group(1), comp)
             title = htmllib.unescape(re.sub(r"<[^>]+>", "", title)).strip()
             loc = htmllib.unescape(loc).strip()
-            if not _board_ok(title, comp, loc, rules) or not _fresh_enough(date or "", rules):
+            if not _board_ok(title, comp, loc, rules) or not _fresh_enough(date or "", rules, loc):
                 continue
             cards.append((jid, title, comp, loc, date or ""))
     def detail(c):
@@ -3735,6 +3798,8 @@ def _fetch_board_inner(board: tuple[str, str], rules: dict) -> list[dict]:
             title, url = j.get("text", ""), j.get("hostedUrl", "")
             cats = j.get("categories") or {}
             loc = cats.get("location", "") or " / ".join(cats.get("allLocations", []) or [])
+            if (j.get("workplaceType") or "").lower() == "remote" and "remote" not in loc.lower():
+                loc = (loc + " / Remote").strip(" /")            # Lever keeps "remote" in workplaceType, not the location
             if _vague_remote(loc) and j.get("country"):         # Lever: "Remote" + country "PL" = remote in Poland only
                 loc = f"Remote ({j['country']})"
             if not url or not _prefilter(title, company, url, loc, rules):
@@ -3749,7 +3814,7 @@ def _fetch_board_inner(board: tuple[str, str], rules: dict) -> list[dict]:
         jobs = keka_jobs(token) if kind == "keka" else zoho_jobs(token)
         _board_failed(kind, token, jobs is None)
         for j in jobs or []:
-            if not j["url"] or not _prefilter(j["title"], company, j["url"], j["location"], rules) or not _fresh_enough(j["date"], rules):
+            if not j["url"] or not _prefilter(j["title"], company, j["url"], j["location"], rules) or not _fresh_enough(j["date"], rules, j["location"]):
                 continue
             if not j["date"]:              # many Zoho boards publish no date at all → date = first seen on a board we already watch
                 j["date"] = _first_seen(f"{kind}:{token}", j["url"])
@@ -3816,7 +3881,7 @@ def _xs_jobs(kind: str, token: str, rows: list[dict], rules: dict, source: str =
         posted = r.get("posted_date") or ""
         if not posted and not source:                          # per-company board without dates → first seen
             posted = _first_seen(f"{kind}:{token}", url)
-        if posted and not _fresh_enough(posted, rules):
+        if posted and not _fresh_enough(posted, rules, loc):
             continue
         if posted:
             _POSTED_CACHE[url] = posted                    # the job system's own published date
@@ -3856,6 +3921,51 @@ def _harvest_tokens(urls: list[str]) -> int:
 _DATASET_PAGES = ("https://datahub.io/lastroundai-hiring-data/lastroundai-hiring-data/ats-directory",)
 _DATASET_CSV = "https://datahub.io/lastroundai-hiring-data/lastroundai-hiring-data/_r/-/ats-directory/lastroundai-ats-company-directory-2026-08.csv"
 _OPEN_JOBS_JSON = "https://raw.githubusercontent.com/ConorsCode/open-jobs-data/main/companies.json"
+
+
+_CC_HOSTS = {"jobs.ashbyhq.com": "ashby", "jobs.lever.co": "lever", "apply.workable.com": "workable",
+             "job-boards.greenhouse.io": "greenhouse", "boards.greenhouse.io": "greenhouse"}
+_CC_SLUG = re.compile(r"^https?://(?:www\.)?([a-z0-9.-]+)/([A-Za-z0-9][A-Za-z0-9_.-]{1,60})(?:[/?#]|$)")
+
+
+def import_commoncrawl_boards(conn: sqlite3.Connection, crawls: int = 2, max_pages: int = 30) -> int:
+    """Company job boards found in Common Crawl's free public URL index (every Ashby / Lever / Workable / Greenhouse
+    board the crawler saw). Small and lesser-known startups mostly show up here, not in the big directories."""
+    info = http_get("https://index.commoncrawl.org/collinfo.json", timeout=40, quiet=True)
+    if not isinstance(info, list) or not info:
+        return -1
+    found: set[tuple[str, str]] = set()
+    for crawl in info[:crawls]:
+        api = crawl.get("cdx-api")
+        for host, kind in _CC_HOSTS.items():
+            meta = http_get(f"{api}?url={host}/*&output=json&showNumPages=true", timeout=60, quiet=True)
+            pages = min(int((meta or {}).get("pages", 0) or 0), max_pages) if isinstance(meta, dict) else 0
+            for pg in range(pages):
+                txt = ""
+                for attempt in range(3):                      # the index answers 503/504 under load
+                    txt = http_get_text(f"{api}?url={host}/*&output=json&fl=url&page={pg}", timeout=90, quiet=True) or ""
+                    if txt:
+                        break
+                    time.sleep(5 + attempt * 10)
+                for line in txt.splitlines():
+                    try:
+                        u = json.loads(line).get("url", "")
+                    except ValueError:
+                        continue
+                    m = _CC_SLUG.match(u)
+                    if m and m.group(1) == host:
+                        t = m.group(2).lower()
+                        if t not in _BAD_TOKENS and t not in ("api", "embed", "jobs", "j", "o", "v0", "v1", "static", "assets"):
+                            found.add((kind, t))
+                time.sleep(1)
+    n = 0
+    stamp = now_utc()
+    for k, t in found:
+        n += conn.execute("INSERT OR IGNORE INTO ats_boards (kind, token, source, added_at) VALUES (?,?,?,?)",
+                          (k, t, "dataset", stamp)).rowcount   # joins the directory share of the rotation
+    conn.commit()
+    print(f"[commoncrawl] {len(found)} company boards in the index → {n} new")
+    return n
 
 
 def import_board_datasets(conn: sqlite3.Connection) -> int:
@@ -3929,6 +4039,12 @@ def collect_ats_boards(rules: dict) -> list[dict]:
     """Polls company boards in rotation (least recently polled first) so the list can grow to thousands."""
     _load_board_seen()
     conn = get_db()
+    if SCAN_MODE == "full" and _due("commoncrawl_at", 24 * 14):       # a new crawl is published about once a month
+        try:
+            if import_commoncrawl_boards(conn) >= 0:
+                _kv_set("commoncrawl_at", now_utc())
+        except Exception as exc:
+            print(f"  [commoncrawl ✗] {exc}")
     if _due("board_datasets_at", 24 * 7):
         try:
             if import_board_datasets(conn) >= 0:
@@ -4746,7 +4862,7 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
         return None, "listing page, not a single job"
     src = job.get("discovery_source", "")
     slug = urllib.parse.urlparse(url).path.lower()
-    m = re.search(r"(?<![a-z0-9])(senior|sr|staff|principal|lead|architect|head-of|director|intern|internship|trainee)(?![a-z0-9])", slug)
+    m = re.search(r"(?<![a-z0-9])(staff|principal|lead|architect|head-of|director|intern|internship|trainee)(?![a-z0-9])", slug)
     if m:
         return None, f"Seniority in URL ('{m.group(1)}')"
 
@@ -4898,7 +5014,7 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
             posting_date(board_url, job.get("posted_date", ""), src)
     if not opened and _FIRST_SEEN.get(job.get("_nu") or norm_url(url)):    # first appeared on a board we already watched
         opened = _FIRST_SEEN[job.get("_nu") or norm_url(url)]
-    max_days = rules.get("freshness", {}).get("max_age_days", 40)
+    max_days = _max_age(rules, job.get("location", ""))
     if not opened:
         return None, "opening date could not be verified"
     age = days_ago(opened)
@@ -5455,7 +5571,7 @@ def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: floa
         okh, whyh = passes_hard_filters(r["title"], r["company"], r["direct_apply_url"], "", rules)
         if not okh:
             return r, None, whyh
-        if r["posted_date"] and (days_ago(r["posted_date"]) or 0) > rules.get("freshness", {}).get("max_age_days", 40):
+        if r["posted_date"] and (days_ago(r["posted_date"]) or 0) > _max_age(rules, r["location"] or ""):
             return r, None, f"stale posting (opened {r['posted_date']})"
         loc = r["location"] if r["location"] and r["location"] != "Remote / not stated" else ""
         if _vague_remote(loc) and "remote" in (loc or r["location"] or "").lower():
