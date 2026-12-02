@@ -5821,6 +5821,7 @@ def export_static(outdir: str) -> bool:
 _SCAN_LOCK = threading.Lock()
 SCAN_STATE: dict = {"running": False, "stage": "", "started": None, "summary": None}
 MAX_VERIFY_PER_SCAN = int(os.environ.get("MAX_VERIFY_PER_SCAN", "400"))
+REMOTE_VERIFY_EXTRA = int(os.environ.get("REMOTE_VERIFY_EXTRA", "250"))   # remote candidates are scarce: never left waiting
 SCAN_MODE = os.environ.get("SCAN_MODE", "full").lower()      # "light" = job APIs only (fast); "full" = + LinkedIn, careers pages, Apify
 REJECT_RECHECK_DAYS = 3
 _TEMP_REJECT = re.compile(r"unreadable|rate limit|could not be verified|board-only|no company link|timed? ?out|company cap|"
@@ -6022,12 +6023,13 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
                                    re.search(r"remote|anywhere", j.get("location", "") or "", re.I) or
                                    str(j.get("discovery_source", "")).split(":")[0] in ("himalayas", "weworkremotely", "remoteok", "remotive",
                                                                                          "jobicy", "workingnomads", "hn_jobs"))
-    fresh = (_interleave([j for j in fresh if not j["_recheck"] and _remote_first(j)])
-             + _interleave([j for j in fresh if not j["_recheck"] and not _remote_first(j)])
-             + _interleave([j for j in fresh if j["_recheck"]]))
-    if len(fresh) > MAX_VERIFY_PER_SCAN:
-        print(f"[verify] capping {len(fresh)} → {MAX_VERIFY_PER_SCAN} this scan (rest next scan)")
-        fresh = fresh[:MAX_VERIFY_PER_SCAN]
+    remote_q = _interleave([j for j in fresh if _remote_first(j)])[:REMOTE_VERIFY_EXTRA]     # read on top of the budget
+    rest_q = (_interleave([j for j in fresh if not j["_recheck"] and not _remote_first(j)])
+              + _interleave([j for j in fresh if j["_recheck"] and not _remote_first(j)]))
+    if len(rest_q) > MAX_VERIFY_PER_SCAN:
+        print(f"[verify] capping {len(rest_q)} → {MAX_VERIFY_PER_SCAN} this scan (rest next scan) + {len(remote_q)} remote roles read in full")
+        rest_q = rest_q[:MAX_VERIFY_PER_SCAN]
+    fresh = remote_q + rest_q
 
     # 3. open every job, check it's active, read the FULL JD, apply every rule ---
     _stage(f"opening {len(fresh)} job pages & reading full JDs")
