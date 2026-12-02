@@ -3928,44 +3928,55 @@ _CC_HOSTS = {"jobs.ashbyhq.com": "ashby", "jobs.lever.co": "lever", "apply.worka
 _CC_SLUG = re.compile(r"^https?://(?:www\.)?([a-z0-9.-]+)/([A-Za-z0-9][A-Za-z0-9_.-]{1,60})(?:[/?#]|$)")
 
 
-def import_commoncrawl_boards(conn: sqlite3.Connection, crawls: int = 2, max_pages: int = 30) -> int:
+def import_commoncrawl_boards(conn: sqlite3.Connection, crawls: int = 2, max_pages: int = 30, budget_s: int = 240) -> bool:
     """Company job boards found in Common Crawl's free public URL index (every Ashby / Lever / Workable / Greenhouse
-    board the crawler saw). Small and lesser-known startups mostly show up here, not in the big directories."""
-    info = http_get("https://index.commoncrawl.org/collinfo.json", timeout=40, quiet=True)
-    if not isinstance(info, list) or not info:
-        return -1
-    found: set[tuple[str, str]] = set()
-    for crawl in info[:crawls]:
-        api = crawl.get("cdx-api")
-        for host, kind in _CC_HOSTS.items():
-            meta = http_get(f"{api}?url={host}/*&output=json&showNumPages=true", timeout=60, quiet=True)
-            pages = min(int((meta or {}).get("pages", 0) or 0), max_pages) if isinstance(meta, dict) else 0
-            for pg in range(pages):
-                txt = ""
-                for attempt in range(3):                      # the index answers 503/504 under load
-                    txt = http_get_text(f"{api}?url={host}/*&output=json&fl=url&page={pg}", timeout=90, quiet=True) or ""
-                    if txt:
-                        break
-                    time.sleep(5 + attempt * 10)
-                for line in txt.splitlines():
-                    try:
-                        u = json.loads(line).get("url", "")
-                    except ValueError:
-                        continue
-                    m = _CC_SLUG.match(u)
-                    if m and m.group(1) == host:
-                        t = m.group(2).lower()
-                        if t not in _BAD_TOKENS and t not in ("api", "embed", "jobs", "j", "o", "v0", "v1", "static", "assets"):
-                            found.add((kind, t))
-                time.sleep(1)
-    n = 0
+    board the crawler saw). Small and lesser-known startups mostly show up here, not in the big directories.
+    The index is slow (a full pass takes ~50 min), so each scan reads for at most budget_s and resumes next time.
+    Returns True once a full pass is finished."""
+    cur = json.loads(_kv_get("commoncrawl_cursor") or "{}")
+    if not cur.get("apis"):
+        info = http_get("https://index.commoncrawl.org/collinfo.json", timeout=40, quiet=True)
+        if not isinstance(info, list) or not info:
+            return False
+        cur = {"apis": [c.get("cdx-api") for c in info[:crawls] if c.get("cdx-api")], "a": 0, "h": 0, "pg": 0, "pages": -1}
+    hosts = list(_CC_HOSTS.items())
+    t0, added, found = time.time(), 0, 0
     stamp = now_utc()
-    for k, t in found:
-        n += conn.execute("INSERT OR IGNORE INTO ats_boards (kind, token, source, added_at) VALUES (?,?,?,?)",
-                          (k, t, "dataset", stamp)).rowcount   # joins the directory share of the rotation
-    conn.commit()
-    print(f"[commoncrawl] {len(found)} company boards in the index → {n} new")
-    return n
+    while cur["a"] < len(cur["apis"]) and time.time() - t0 < budget_s:
+        api = cur["apis"][cur["a"]]
+        host, kind = hosts[cur["h"]]
+        if cur["pages"] < 0:
+            meta = http_get(f"{api}?url={host}/*&output=json&showNumPages=true", timeout=60, quiet=True)
+            cur["pages"] = min(int((meta or {}).get("pages", 0) or 0), max_pages) if isinstance(meta, dict) else 0
+        if cur["pg"] < cur["pages"]:
+            txt = http_get_text(f"{api}?url={host}/*&output=json&fl=url&page={cur['pg']}", timeout=90, quiet=True) or ""
+            if not txt:                                   # the index answers 503/504 under load: retry this page next scan
+                break
+            rows = set()
+            for line in txt.splitlines():
+                try:
+                    u = json.loads(line).get("url", "")
+                except ValueError:
+                    continue
+                m = _CC_SLUG.match(u)
+                if m and m.group(1) == host:
+                    t = m.group(2).lower()
+                    if t not in _BAD_TOKENS and t not in ("api", "embed", "jobs", "j", "o", "v0", "v1", "static", "assets"):
+                        rows.add((kind, t))
+            found += len(rows)
+            for k, t in rows:                             # joins the directory share of the rotation
+                added += conn.execute("INSERT OR IGNORE INTO ats_boards (kind, token, source, added_at) VALUES (?,?,?,?)",
+                                      (k, t, "dataset", stamp)).rowcount
+            conn.commit()
+            cur["pg"] += 1
+            continue
+        cur["h"], cur["pg"], cur["pages"] = cur["h"] + 1, 0, -1   # next host / next crawl
+        if cur["h"] >= len(hosts):
+            cur["h"], cur["a"] = 0, cur["a"] + 1
+    done = cur["a"] >= len(cur["apis"])
+    _kv_set("commoncrawl_cursor", "{}" if done else json.dumps(cur))
+    print(f"[commoncrawl] {found} board links read · {added} new boards · {'pass complete' if done else 'resumes next scan'}")
+    return done
 
 
 def import_board_datasets(conn: sqlite3.Connection) -> int:
@@ -4039,9 +4050,9 @@ def collect_ats_boards(rules: dict) -> list[dict]:
     """Polls company boards in rotation (least recently polled first) so the list can grow to thousands."""
     _load_board_seen()
     conn = get_db()
-    if SCAN_MODE == "full" and _due("commoncrawl_at", 24 * 14):       # a new crawl is published about once a month
+    if _kv_get("commoncrawl_cursor") not in (None, "", "{}") or _due("commoncrawl_at", 24 * 14):   # ~4 min a scan
         try:
-            if import_commoncrawl_boards(conn) >= 0:
+            if import_commoncrawl_boards(conn):
                 _kv_set("commoncrawl_at", now_utc())
         except Exception as exc:
             print(f"  [commoncrawl ✗] {exc}")
