@@ -5785,15 +5785,34 @@ def _encrypt_payload(obj: object, password: str) -> dict:
     return {"v": 1, "iter": iters, "salt": b(salt), "iv": b(iv), "ct": b(ct)}
 
 
+def startups_for_dashboard(conn, with_status: bool = False) -> list:
+    """Visible startups, newest-added first, with only the roles that pass your filters. `added` = first time we saw it."""
+    rules = load_rules()
+    out = []
+    for r in conn.execute("SELECT key, funded_on, data, score, status, created_at FROM startups "
+                          "ORDER BY created_at DESC, score DESC LIMIT 8000"):
+        d = json.loads(r["data"])
+        if not startup_visible(d, r["funded_on"], rules):
+            continue
+        roles = dict(d.get("roles") or {})
+        roles["dev"] = startup_dev_roles(d, rules)
+        d.update({"roles": roles, "key": r["key"], "score": r["score"], "added": r["created_at"],
+                  "funded_recent": bool(r["funded_on"] and (days_ago(r["funded_on"]) or 999) <= 183)})
+        if roles["dev"]:
+            d["tech"] = True
+        if with_status:
+            d["status"] = r["status"]
+        out.append(d)
+    return out
+
+
 def export_static(outdir: str) -> bool:
     """Write index.html + data.enc.json (+ vercel.json / robots.txt) to `outdir`."""
     password = os.environ.get("DASH_PASSWORD", "")      # empty → open (unencrypted) dashboard
     conn = get_db()
     jobs = collapse_duplicates(attach_li(conn, [dict(r) for r in conn.execute("SELECT * FROM jobs WHERE link_type!='board' ORDER BY match_score DESC, id DESC")]))
     posts = [dict(r) for r in conn.execute("SELECT * FROM posts ORDER BY id DESC")]
-    startups = [{**json.loads(r["data"]), "key": r["key"], "score": r["score"]} for r in conn.execute(
-        "SELECT key, data, score, funded_on FROM startups ORDER BY score DESC, funded_on DESC LIMIT 8000")
-        if startup_visible(json.loads(r["data"]), r["funded_on"])]
+    startups = startups_for_dashboard(conn)
     last = conn.execute("SELECT finished_at FROM scan_runs WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
     conn.close()
     meta = {"generated_at": now_utc(), "last_scan": (last["finished_at"] if last else ""), "jobs": len(jobs), "posts": len(posts),
@@ -6380,6 +6399,39 @@ def _site_contacts(website: str, founders: list[str]) -> dict:
     return {"emails": [{"email": e, "type": t} for e, t in emails.items()][:8], "careers": careers, "profiles": profiles[:8]}
 
 
+# Startup-tab roles are judged on the title alone (no JD is read), so stacks the JD check would catch later are named here.
+_STARTUP_ROLE_BAD = re.compile(        # never a fit, whatever else the title says
+    r"\b(?:embedded|firmware|hardware|robotics|vlsi|fpga|cad|model[- ]based|nc programmer|trainer|curriculum|tests?|testing|"
+    r"qa|sdet|automation|quality|rpa|support|sales|designer|analyst|new grad|intern(?:ship)?|trainee|fresher)\b", re.I)
+_STARTUP_STACK_BAD = re.compile(       # another stack named in the title — fine only if your stack is named too ("MERN & Blockchain")
+    r"\b(?:php|laravel|dot ?net|\.net|c#|java|spring|salesforce|sap|abap|flutter|android|ios|swift|kotlin|golang|go|ruby|rails|"
+    r"django|wordpress|magento|drupal|frappe|erpnext|unity|unreal|c\+\+|adobe|servicenow|pega|mulesoft|boomi|mainframe|cobol|"
+    r"oracle|power ?bi|power ?apps|tableau|sharepoint|dynamics|blockchain|solidity|web3|elasticsearch|kibana|uipath|"
+    r"netsuite|edi|zoho|databricks|snowflake|odoo)\b", re.I)
+_STARTUP_STACK_OK = re.compile(r"react|node|javascript|\bjs\b|typescript|next\.?js|mern|full[\s-]?stack|front[\s-]?end", re.I)
+
+
+def startup_role_ok(title: str, company: str, url: str, loc: str, rules: dict) -> bool:
+    """A startup's opening counts only if it would pass the Jobs-tab filters on its title and location:
+    a dev role in your stack, at most mid-level, in India / India-remote / worldwide or APAC remote."""
+    if not title or not url or _STARTUP_ROLE_BAD.search(title):
+        return False
+    if _STARTUP_STACK_BAD.search(title) and not _STARTUP_STACK_OK.search(title):
+        return False
+    m = re.search(r"\b(\d{1,2})\s*\+?\s*(?:-\s*\d+\s*)?(?:yrs?|years?)\b", title, re.I)   # "EDI Developer - 5+yrs"
+    if m and int(m.group(1)) > 3:
+        return False
+    if not re.search(r"engineer|developer|sde|programmer|full[\s-]?stack|front[\s-]?end|back[\s-]?end|software", title, re.I):
+        return False
+    return _prefilter(title, company, url, loc or "", rules)
+
+
+def startup_dev_roles(d: dict, rules: dict) -> list:
+    """The startup's stored roles that still pass startup_role_ok (re-applied at export, so a rule change shows at once)."""
+    return [r for r in (d.get("roles") or {}).get("dev") or []
+            if startup_role_ok(r.get("title", ""), d.get("name", ""), r.get("url", ""), r.get("location", ""), rules)]
+
+
 def _startup_roles(name: str, website: str, careers: str, rules: dict) -> dict:
     """Open roles straight from the startup's own ATS board (direct links), developer roles first."""
     stems = _slug_candidates(name)
@@ -6400,8 +6452,7 @@ def _startup_roles(name: str, website: str, careers: str, rules: dict) -> dict:
         if not posts:
             continue
         dev = [{"title": t, "url": u, "location": loc, "posted": _ATS_DATES.get(u, "")} for t, u, loc in posts
-               if u and title_relevant(t) and passes_hard_filters(t, name, u, "", rules)[0]
-               and not re.search(r"analyst|\btest\b|qa\b|sdet|support|sales|designer", t, re.I)
+               if startup_role_ok(t, name, u, loc, rules)
                and not (_ATS_DATES.get(u) and (days_ago(_ATS_DATES[u]) or 0) > 365)]
         conn = get_db()
         try:
@@ -6421,7 +6472,9 @@ def _startup_score(d: dict) -> int:
     sc += 3 if d.get("roles", {}).get("dev") else (1 if d.get("roles", {}).get("total") else 0)
     sc += 2 if d.get("hiring_posts") else 0
     sc += 1 if d.get("emails") else 0
-    d["tech"] = bool(_TECH_SECTORS.search(f"{d.get('sector', '')} {d.get('subsector', '')} {d.get('description', '')[:200]}"))
+    d["tech"] = bool(_TECH_SECTORS.search(f"{d.get('sector', '')} {d.get('subsector', '')} {d.get('description', '')[:200]}")
+                     or re.search(r"\btech\b", f"{d.get('sector', '')} {d.get('subsector', '')}", re.I)
+                     or d.get("roles", {}).get("dev"))
     sc += 2 if d["tech"] else 0
     sc += 1 if re.search(r"seed|series a|series b|pre-series", d.get("round", ""), re.I) else 0
     n = (d.get("size") or {}).get("count") or 0
@@ -6875,10 +6928,9 @@ def _startup_from_board(name: str, website: str, source: str, info: dict, board:
         posted = _ATS_DATES.get(u, "")
         if posted and (days_ago(posted) or 0) > 365:          # still listed but open > 1 year = evergreen / ghost posting
             continue
-        if not re.search(r"engineer|developer|sde|programmer|full[\s-]?stack|front[\s-]?end|back[\s-]?end|software", t, re.I):
+        if not startup_role_ok(t, name, u, loc, rules):       # your stack + India / open-to-India remote only
             continue
-        ok_loc = bool(location_ok(loc or "", rules)[0])
-        dev.append({"title": t, "url": u, "location": loc, "remote_or_india": ok_loc, "posted": _ATS_DATES.get(u, "")})
+        dev.append({"title": t, "url": u, "location": loc, "remote_or_india": True, "posted": _ATS_DATES.get(u, "")})
     if not dev:
         return None
     dev.sort(key=lambda r: not r["remote_or_india"])
@@ -6963,7 +7015,7 @@ def company_sde_salary(company: str) -> float | None:
     return v
 
 
-def startup_visible(d: dict, funded_on: str) -> bool:
+def startup_visible(d: dict, funded_on: str, rules: dict | None = None) -> bool:
     """User rule: show a startup only if it was funded in the last 6 months, OR it has a developer role that is OPEN RIGHT
     NOW on its OWN job board (any location — founders can be cold-mailed). Roles are re-checked against the live board
     every day; closed ones disappear. Big-company lists are not startups."""
@@ -6973,7 +7025,7 @@ def startup_visible(d: dict, funded_on: str) -> bool:
         return False
     if funded_on and (days_ago(funded_on) or 999) <= 183:
         return True
-    return bool((d.get("roles") or {}).get("dev"))
+    return bool(startup_dev_roles(d, rules or load_rules()))
 
 
 def revalidate_startups(rules: dict) -> dict:
@@ -7004,7 +7056,7 @@ def revalidate_startups(rules: dict) -> dict:
         if r["funded_on"] or re.search(r"india|bengaluru|bangalore|hyderabad|pune|mumbai|delhi|gurugram|noida|chennai", d.get("hq", "") or "", re.I):
             d["pay_est"] = company_sde_salary(d["name"])
         d["score"] = _startup_score(d)
-        return r["key"], d if startup_visible(d, r["funded_on"]) else None
+        return r["key"], d if startup_visible(d, r["funded_on"], rules) else None
 
     with ThreadPoolExecutor(10) as ex:
         res = list(ex.map(work, rows))
@@ -7511,7 +7563,7 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
     <input type="text" id="q" placeholder="Search role, company, stack, location…" oninput="renderJobs()"/>
     <select id="stFilter" onchange="renderJobs()">
       <option value="all">All Statuses</option>
-      <option value="new" selected>New</option>
+      <option value="new" selected>New (newest added first)</option>
       <option value="saved">Saved</option>
       <option value="applied">Applied</option>
       <option value="rejected">Rejected</option>
@@ -7571,7 +7623,7 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
     </select>
     <select id="rSt" onchange="renderRemote()">
       <option value="all">All Statuses</option>
-      <option value="new" selected>New</option>
+      <option value="new" selected>New (newest added first)</option>
       <option value="saved">Saved</option>
       <option value="applied">Applied</option>
       <option value="rejected">Rejected</option>
@@ -7594,7 +7646,7 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
     </select>
     <select id="pStFilter" onchange="renderPosts()">
       <option value="all">All Statuses</option>
-      <option value="new" selected>New</option>
+      <option value="new" selected>New (newest added first)</option>
       <option value="saved">Saved</option>
       <option value="contacted">Contacted</option>
       <option value="deleted">Deleted</option>
@@ -7614,20 +7666,15 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
       <option value="small">👥 Small: 50 people or fewer</option>
       <option value="all">All sectors</option>
     </select>
-    <select id="sHiring" onchange="renderStartups()">
-      <option value="all">Any hiring signal</option>
-      <option value="dev">Open developer roles</option>
-      <option value="any">Roles or hiring posts</option>
-    </select>
-    <select id="sAge" onchange="renderStartups()">
-      <option value="99999" selected>All startups (worldwide)</option>
-      <option value="183">Funded in last 6 months</option>
-      <option value="90">Last 3 months</option>
-      <option value="30">Last 30 days</option>
+    <select id="sKind" onchange="renderStartups()">
+      <option value="all" selected>Show all</option>
+      <option value="funded">💰 Funded in last 6 months</option>
+      <option value="active">🟢 Active openings for you</option>
+      <option value="both">💰+🟢 Funded and hiring</option>
     </select>
     <select id="sStFilter" onchange="renderStartups()">
       <option value="all">All statuses</option>
-      <option value="new" selected>New</option>
+      <option value="new" selected>New (newest added first)</option>
       <option value="saved">Saved</option>
       <option value="contacted">Contacted</option>
       <option value="rejected">Hidden</option>
@@ -7767,33 +7814,41 @@ async function loadStartups(){
   renderStartups();
 }
 function daysSince(d){ return d ? Math.floor((Date.now()-new Date(d).getTime())/86400000) : 999; }
+// "New" lists newest-added first (created_at for jobs/posts, added for startups); ties keep the score order
+function addedAt(x){ return x.added||x.created_at||''; }
+function byNewest(a,b){ const x=addedAt(a), y=addedAt(b); return x<y?1:x>y?-1:0; }
+function addedBadge(d){ if(!d) return ''; const h=Math.max(0,Math.floor((Date.now()-new Date(d).getTime())/3600000)), n=Math.floor(h/24);
+  return `<span class="badge" title="first found ${esc(String(d).slice(0,16).replace('T',' '))} UTC">🆕 ${h<1?'added just now':h<24?'added '+h+'h ago':n===1?'added yesterday':'added '+n+'d ago'}</span>`; }
 function renderStartups(){
   const q=(document.getElementById('sq').value||'').toLowerCase(), tech=document.getElementById('sTech').value,
-        hire=document.getElementById('sHiring').value, age=+document.getElementById('sAge').value, st=document.getElementById('sStFilter').value;
+        kind=document.getElementById('sKind').value, st=document.getElementById('sStFilter').value;
   const live=allStartups.filter(s=>s.status!=='rejected');      // "✗ Hide" removes a startup from the list and from the counts
+  const isFunded=s=>s.funded_recent!==undefined ? !!s.funded_recent : daysSince(s.funded_on)<=183;
+  const isActive=s=>(s.roles&&s.roles.dev||[]).length>0;
   const f=allStartups.filter(s=>{
     if(s.status==='rejected' && st!=='rejected') return false;
     if(tech==='tech' && s.tech===false) return false;
     if(tech==='tiny' && !s.tiny) return false;
     if(tech==='small' && !s.small) return false;
-    if(daysSince(s.funded_on)>age) return false;
+    if(kind==='funded' && !isFunded(s)) return false;
+    if(kind==='active' && !isActive(s)) return false;
+    if(kind==='both' && !(isFunded(s) && isActive(s))) return false;
     if(st!=='all' && (s.status||'new')!==st) return false;
-    const dev=(s.roles&&s.roles.dev||[]).length;
-    if(hire==='dev' && !dev) return false;
-    if(hire==='any' && !dev && !(s.roles&&s.roles.total) && !(s.hiring_posts||[]).length) return false;
     if(q){ const hay=[s.name,s.sector,s.subsector,s.investors,s.lead,s.hq,s.description,(s.founders||[]).join(' ')].join(' ').toLowerCase(); if(!hay.includes(q)) return false; }
     return true;
   });
-  const withDev=live.filter(s=>(s.roles&&s.roles.dev||[]).length).length;
+  if(st==='new') f.sort(byNewest);
+  const week=live.filter(s=>daysSince(s.added)<=7).length;
   document.getElementById('stStats').innerHTML=`
     <div class="stat"><div class="num">${live.length}</div><div class="lbl">Startups</div></div>
-    <div class="stat"><div class="num">${withDev}</div><div class="lbl">With open dev roles</div></div>
-    <div class="stat"><div class="num">${live.filter(s=>(s.hiring_posts||[]).length).length}</div><div class="lbl">Posted hiring on LinkedIn</div></div>
+    <div class="stat"><div class="num">${live.filter(isFunded).length}</div><div class="lbl">💰 Funded (6 months)</div></div>
+    <div class="stat"><div class="num">${live.filter(isActive).length}</div><div class="lbl">🟢 Active openings for you</div></div>
+    <div class="stat"><div class="num">${week}</div><div class="lbl">🆕 Added this week</div></div>
     <div class="stat"><div class="num">${f.length}</div><div class="lbl">Shown</div></div>`;
   const el=document.getElementById('startups');
   if(!f.length){ el.innerHTML='<div class="post"><div class="sub">No startups match — they are enriched a batch at a time, more appear after each full scan.</div></div>'; return; }
   const link=(u,t)=>u?`<a class="view-btn" href="${esc(u)}" target="_blank" rel="noopener">${t} ↗</a>`:'';
-  const stPage=pageSlice('startups',f,[q,tech,hire,age,st].join('|'));
+  const stPage=pageSlice('startups',f,[q,tech,kind,st].join('|'));
   el.innerHTML=pagerHtml('startups',f.length,'renderStartups')+stPage.map(s=>{
     const dev=(s.roles&&s.roles.dev)||[];
     const founders=(s.founder_links||[]).map(x=> x.url ? `<a href="${esc(x.url)}" target="_blank">${esc(x.name)} (LinkedIn)</a>` : `${esc(x.name)} <a href="${esc(x.search)}" target="_blank" style="opacity:.7">(search)</a>`).join(' · ');
@@ -7805,7 +7860,7 @@ function renderStartups(){
       <div class="sub">${esc([s.sector,s.subsector,s.model].filter(Boolean).join(' · '))}${s.hq?' · 📍 '+esc(s.hq):''}${s.founded?' · since '+esc(s.founded):''}</div></div>
     <div class="badges"><span class="badge score">⭐ ${s.score||0}/10</span>
       ${s.funded_on?`<span class="badge direct">💰 ${esc(s.amount||'undisclosed')} ${esc(s.round||'')}</span><span class="badge">📅 ${esc(s.funded_on)}</span>`
-                   :`<span class="badge direct">${s.source==='yc'?'🟧 YC '+esc(s.round||''):esc(s.source||'startup')}</span>`}${s.size&&s.size.count?`<span class="badge" title="people on LinkedIn">👥 ${s.size.count}${s.size.range?' ('+esc(s.size.range)+')':''}</span>`:''}${statusBadge(s.status||'new')}${outreachBadge('startup',s.key)}</div>
+                   :`<span class="badge direct">${s.source==='yc'?'🟧 YC '+esc(s.round||''):esc(s.source||'startup')}</span>`}${s.size&&s.size.count?`<span class="badge" title="people on LinkedIn">👥 ${s.size.count}${s.size.range?' ('+esc(s.size.range)+')':''}</span>`:''}${addedBadge(s.added)}${statusBadge(s.status||'new')}${outreachBadge('startup',s.key)}</div>
   </div>
   ${s.description?`<div class="reason">${esc(s.description.slice(0,260))}</div>`:''}
   <div class="meta">${s.investors?`<span>🏦 ${esc(s.investors)}</span>`:''}</div>
@@ -7815,8 +7870,8 @@ function renderStartups(){
     ${emails?`<span>✉ ${emails}</span>`:''}
     <span>🔎 <a href="${esc(s.recruiter_search||'')}" target="_blank">Find their recruiter / HR on LinkedIn</a></span>
   </div>
-  ${dev.length?`<div class="notes">🟢 Open developer roles (${dev.length}${s.roles.total?` of ${s.roles.total} open`:''}): ${dev.map(r=>`<a href="${esc(r.url)}" target="_blank">${esc(r.title)}</a>${r.location?' ('+esc(r.location)+')':''}${r.posted?' <span style="opacity:.7">· posted '+esc(r.posted)+'</span>':''}`).join(' · ')}</div>`
-             : (s.roles&&s.roles.total?`<div class="notes">${s.roles.total} open roles on their careers board (none match your stack yet)</div>`:'')}
+  ${dev.length?`<div class="notes">🟢 Openings that fit your filters (${dev.length}${s.roles.total?` of ${s.roles.total} open`:''}): ${dev.map(r=>`<a href="${esc(r.url)}" target="_blank">${esc(r.title)}</a>${r.location?' ('+esc(r.location)+')':''}${r.posted?' <span style="opacity:.7">· posted '+esc(r.posted)+'</span>':''}`).join(' · ')}</div>`
+             : (s.roles&&s.roles.total?`<div class="notes">${s.roles.total} open roles on their careers board, none in your stack / location. Funded, so worth a cold email to the founder.</div>`:'')}
   ${(s.hiring_posts||[]).map(p=>`<div class="notes">📢 Hiring post ${esc(p.date||'')}: ${esc(p.text.slice(0,160))}… <a href="${esc(p.url)}" target="_blank">View ↗</a></div>`).join('')}
   <div class="actions">
     ${link(s.careers,'Careers page')}${link(s.website,'Website')}${link(s.linkedin,'LinkedIn')}${link(s.inc42,'Profile')}${link(s.article,'Funding news')}
@@ -7918,6 +7973,7 @@ function renderJobs(){
     return true;
   });
 
+  if(st==='new') f.sort(byNewest);
   const el=document.getElementById('jobs');
   if(!f.length){ el.innerHTML='<div class="job"><div class="sub">No jobs match current filter.</div></div>'; return; }
 
@@ -7946,7 +8002,7 @@ function jobCard(j){ return `
       ${j.locked?'<span class="badge lock">🔒 may need login</span>':''}
       <span class="badge">${esc(j.role_category)}</span>
       ${SCOPE_LBL[j.remote_scope]?`<span class="badge direct">${SCOPE_LBL[j.remote_scope]}</span>`:''}
-      ${statusBadge(j.status)}${outreachBadge('job',j.id)}
+      ${addedBadge(j.created_at)}${statusBadge(j.status)}${outreachBadge('job',j.id)}
       <span class="badge ${srcClass(j.discovery_source)}" style="font-size:10px">${esc(j.discovery_source.split(':')[0])}</span>
     </div>
   </div>
@@ -7992,6 +8048,7 @@ function renderRemote(){
     if(q && !`${j.company} ${j.title} ${j.location} ${j.match_reason}`.toLowerCase().includes(q)) return false;
     return true;
   });
+  if(st==='new') f.sort(byNewest);
   const el=document.getElementById('remoteJobs');
   if(!f.length){ el.innerHTML='<div class="job"><div class="sub">No remote roles match this filter yet.</div></div>'; return; }
   const page=pageSlice('remote',f,[q,sc,st].join('|'));
@@ -8014,6 +8071,7 @@ function renderPosts(){
     return true;
   });
 
+  if(st==='new') f.sort(byNewest);
   const el=document.getElementById('posts');
   if(!f.length){ el.innerHTML='<div class="post"><div class="sub">No posts match current filter.</div></div>'; return; }
 
@@ -8022,7 +8080,7 @@ function renderPosts(){
 <div class="post">
   <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
     <div class="post-src">${esc(p.source)}${p.posted_at?' · '+esc(p.posted_at):''}</div>
-    <div class="badges">${statusBadge(p.status)}${outreachBadge('post',p.id)}</div>
+    <div class="badges">${addedBadge(p.created_at)}${statusBadge(p.status)}${outreachBadge('post',p.id)}</div>
   </div>
   <div class="post-name">${esc(p.poster_name||'Anonymous')}</div>
   <div class="post-role">${esc(p.poster_role)}</div>
@@ -8976,11 +9034,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         if path == "/api/startups":
             conn = get_db()
-            rows = conn.execute("SELECT key, name, funded_on, data, score, status FROM startups "
-                                "ORDER BY score DESC, funded_on DESC LIMIT 8000").fetchall()
+            rows = startups_for_dashboard(conn, with_status=True)
             conn.close()
-            self._json([{**json.loads(r["data"]), "key": r["key"], "score": r["score"], "status": r["status"]} for r in rows
-                        if startup_visible(json.loads(r["data"]), r["funded_on"])])
+            self._json(rows)
             return
 
         if path == "/api/posts":
