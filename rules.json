@@ -505,7 +505,8 @@
     "international_usd_min": null
   },
   "excluded_companies": [
-    "Oracle"
+    "Oracle",
+    "AllowFi"
   ],
   "excluded_platforms": [
     "upwork.com",
