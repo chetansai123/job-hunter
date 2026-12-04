@@ -36,7 +36,6 @@ jobs:
       MODE: ${{ github.event.inputs.mode || (github.event.schedule == '17 */3 * * *' && 'full' || (github.event.schedule == '41 21 * * *' && 'discovery' || 'light')) }}
       SCAN_INTERVAL_MINUTES: '0'
       AUTO_SYNC: '0'
-      APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
       SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}

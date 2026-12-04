@@ -999,6 +999,24 @@ def pay_usd(job: dict, jd: str) -> str:
     return ""
 
 
+_TZ_INDIA = re.compile(r"\b(?:utc|gmt)\s*\+\s*5(?::?30)?\b|\bist\b", re.I)
+
+
+def remote_board_loc(loc: str) -> str:
+    """Remote-only boards (Himalayas, Jobicy, RemoteOK, Remotive, Working Nomads) list just the allowed regions —
+    "India", "APAC", "EMEA, APAC", "UTC+5:30". Every role there is remote, so say so; an empty location stays unknown."""
+    l = (loc or "").strip()
+    if not l:
+        return ""
+    l = _TZ_INDIA.sub("India", l)
+    if not _REM_WORD.search(l):
+        parts = [x.strip() for x in re.split(r"\s*[,/;|]\s*", l) if x.strip()]
+        if len(parts) > 1 and any(re.fullmatch(r"india|in|ind", x, re.I) for x in parts):
+            return "India / Remote"                           # a country list that names India: open to India
+        l = " / ".join(parts) + " / Remote"
+    return l
+
+
 def remote_scope(loc: str, jd: str, rules: dict) -> str:
     """'worldwide' | 'apac' | 'india' when the role is remote AND open to someone in India, else ''."""
     l = loc or ""
@@ -1078,6 +1096,9 @@ def passes_hard_filters(title: str, company: str, url: str, body: str, rules: di
         k = kw.strip().lower().rstrip(".")
         if re.search(r"(?<![a-z0-9])" + re.escape(k) + r"(?![a-z0-9])", t):
             return False, f"Reject title kw: {kw.strip()}"
+    ty = re.search(r"\b(\d{1,2})\s*\+?\s*(?:-|–|to)?\s*(?:\d{1,2}\s*)?(?:years?|yrs?)\b", t)   # "5+Years" / "4-6 yrs" in the title
+    if ty and int(ty.group(1)) > rules.get("experience", {}).get("max_min_years", 3):
+        return False, f"Title asks for {ty.group(1)}+ years"
     if re.search(r"\b(sde|swe|engineer|developer)\W*(?:3|4|5|iii|iv|v)\b(?!\s*(?:\+|-|–|to\b|years?|yrs?|openings?|positions?|days?|months?))", t):
         return False, "Senior level in title (3+/III+)"
     strong_dev = bool(re.search(r"software (?:engineer|developer)|full[\s-]?stack|front[\s-]?end|back[\s-]?end|\bsde\b|\bswe\b|"
@@ -1312,7 +1333,9 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
     # itself asks for 3 years or less (many "Software Engineer II / 3+ yrs" posts still say "senior" somewhere)
     _stated = parse_experience(jd or "")
     _low_min = any(1 <= s[0] <= E.get("max_min_years", 3) for s in _stated) and min(s[0] for s in _stated) <= E.get("max_min_years", 3)
-    m = None if _low_min else re.search(r"(?:seeking|looking for|hiring|need)\s+(?:an?\s+)?(?:[\w,\- ]{0,40}?)\b(senior|sr\.?|staff|principal|lead)\s+"
+    # worldwide-remote roles titled "Senior" with no years stated are shown, flagged (user, 2026-12-04)
+    _world_senior = not _stated and remote_scope(location, jd or "", rules) == "worldwide"
+    m = None if (_low_min or _world_senior) else re.search(r"(?:seeking|looking for|hiring|need)\s+(?:an?\s+)?(?:[\w,\- ]{0,40}?)\b(senior|sr\.?|staff|principal|lead)\s+"
                   r"(?:software|full|back|front|web|engineer|developer)", b[:1500])
     if m:
         return False, f"Senior role in JD body ('{m.group(1)}')", {}
@@ -1389,7 +1412,8 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
     max_min = E.get("max_min_years", 3)
     real_min = [s for s in stmts if s[0] >= 1]
     req = required_experience(jd or "")
-    if re.search(r"\bsenior\b|\bsr\b\.?", t) and (not req or max(s[0] for s in req) > max_min):
+    senior_flag = bool(re.search(r"\bsenior\b|\bsr\b\.?", t)) and not req and _world_senior
+    if re.search(r"\bsenior\b|\bsr\b\.?", t) and not senior_flag and (not req or max(s[0] for s in req) > max_min):
         return False, ("Senior title and the JD states no years" if not req
                        else f"Senior title, requires {max(s[0] for s in req)}+ yrs"), {}
     if req and max(s[0] for s in req) > max_min:          # every requirement must be met: "4 yrs X + 2 yrs Y" needs 4
@@ -1416,7 +1440,7 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
 
     return True, "ok", {
         "exp": _fmt_exp([max(req, key=lambda s: s[0])] if req else stmts), "salary": snip, "core": core, "tier": tier, "wrong": wrong,
-        "stmts": stmts, "lpa": lpa,
+        "stmts": stmts, "lpa": lpa, "senior_flag": senior_flag,
     }
 
 
@@ -1830,7 +1854,7 @@ def collect_remoteok(rules: dict) -> list[dict]:
             if not isinstance(it, dict) or not it.get("position") or it.get("id") in seen:
                 continue
             seen.add(it.get("id"))
-            title, company, loc = it["position"], it.get("company", ""), it.get("location", "") or "Worldwide"
+            title, company, loc = it["position"], it.get("company", ""), remote_board_loc(it.get("location", "")) or "Remote"
             date_s = (it.get("date") or "")[:10]
             if not _fresh_enough(date_s, rules, loc) or not _board_ok(title, company, loc, rules):
                 continue
@@ -1846,13 +1870,13 @@ def collect_remoteok(rules: dict) -> list[dict]:
 
 # ── 2. Remotive ──────────────────────────────────────────────────────────────
 def collect_remotive(rules: dict) -> list[dict]:
+    # Remotive's terms allow ~4 calls a day and its feed lags 24 h: one call (the whole dev category) once a day
+    if not _due("remotive_at", 22):
+        return []
+    _kv_set("remotive_at", now_utc())
     print("[remotive] fetching API...")
     out, seen = [], set()
-    for q in ("category=software-dev&limit=300", "search=react&limit=100", "search=node&limit=100",
-              "search=typescript&limit=100", "search=full%20stack&limit=100", "search=javascript&limit=100",
-              "search=frontend&limit=100", "search=backend&limit=100", "search=software%20engineer&limit=100",
-              "search=developer&limit=100", "search=next.js&limit=100", "search=engineer&limit=100", "search=web&limit=100",
-              "category=all-others&limit=100"):
+    for q in ("category=software-dev&limit=300",):
         raw = http_get(f"https://remotive.com/api/remote-jobs?{q}", timeout=30)
         for it in raw.get("jobs", []) if isinstance(raw, dict) else []:
             url = it.get("url", "")
@@ -1860,7 +1884,7 @@ def collect_remotive(rules: dict) -> list[dict]:
                 continue
             seen.add(url)
             title, company = it.get("title", ""), it.get("company_name", "")
-            loc, date_s = it.get("candidate_required_location", "") or "Worldwide", (it.get("publication_date") or "")[:10]
+            loc, date_s = remote_board_loc(it.get("candidate_required_location", "")) or "Worldwide", (it.get("publication_date") or "")[:10]
             if not _fresh_enough(date_s, rules, loc) or not _board_ok(title, company, loc, rules):
                 continue
             out.append(_job(company, title, url, "remotive", rules, location=loc, date=date_s,
@@ -1877,7 +1901,7 @@ def collect_working_nomads(rules: dict) -> list[dict]:
     out = []
     for it in raw if isinstance(raw, list) else []:
         title, company = it.get("title", ""), it.get("company_name", "")
-        loc, date_s = it.get("location", "") or "Worldwide", (it.get("pub_date") or "")[:10]
+        loc, date_s = remote_board_loc(it.get("location", "")) or "Worldwide", (it.get("pub_date") or "")[:10]
         if not it.get("url") or not _fresh_enough(date_s, rules, loc) or not _board_ok(title, company, loc, rules):
             continue
         out.append(_job(company, title, it["url"], "workingnomads", rules, location=loc, date=date_s,
@@ -1921,7 +1945,7 @@ def collect_himalayas(rules: dict) -> list[dict]:
             seen.add(url)
             title, company = it.get("title", ""), it.get("companyName", "")
             locs = it.get("locationRestrictions") or []
-            loc = ", ".join(locs) if locs else "Worldwide"
+            loc = remote_board_loc(", ".join(locs)) if locs else "Worldwide"
             try:
                 date_s = datetime.fromtimestamp(int(it.get("pubDate")), timezone.utc).strftime("%Y-%m-%d")
             except Exception:
@@ -1958,7 +1982,7 @@ def collect_jobicy(rules: dict) -> list[dict]:
                 continue
             seen.add(url)
             title, company = it.get("jobTitle", ""), it.get("companyName", "")
-            loc, date_s = it.get("jobGeo", "") or "Worldwide", (it.get("pubDate") or "")[:10]
+            loc, date_s = remote_board_loc(it.get("jobGeo", "")) or "Worldwide", (it.get("pubDate") or "")[:10]
             if not _fresh_enough(date_s, rules, loc) or not _board_ok(title, company, loc, rules):
                 continue
             out.append(_job(company, title, url, "jobicy", rules, location=loc, date=date_s,
@@ -2061,9 +2085,12 @@ def collect_web3(rules: dict) -> list[dict]:
                 continue
             seen.add(url)
             company = htmllib.unescape(re.sub(r"<[^>]+>", "", (re.search(r"<h3[^>]*>(.*?)</h3>", row, re.S) or [None, ""])[1])).strip()
-            ld = next((d for d in lds if (d.get("hiringOrganization") or {}).get("name", "").strip().lower() == company.lower()
-                       and jid not in {x.get("_used") for x in lds}), None)
-            title = htmllib.unescape((ld or {}).get("title") or re.sub(r"<[^>]+>", "", (re.search(r"<h2[^>]*>(.*?)</h2>", row, re.S) or [None, ""])[1])).strip()
+            row_title = htmllib.unescape(re.sub(r"<[^>]+>", "", (re.search(r"<h2[^>]*>(.*?)</h2>", row, re.S) or [None, ""])[1])).strip()
+            mine = [d for d in lds if "_used" not in d and (d.get("hiringOrganization") or {}).get("name", "").strip().lower() == company.lower()]
+            # one company often has several rows: match the ld block by title, never hand one JD to every row
+            ld = next((d for d in mine if htmllib.unescape(d.get("title") or "").strip().lower() == row_title.lower()), None) \
+                or (mine[0] if len(mine) == 1 and not row_title else None)
+            title = row_title or htmllib.unescape((ld or {}).get("title") or "").strip()
             if ld:
                 ld["_used"] = jid
             locs = [htmllib.unescape(x).strip() for x in re.findall(r'href="/web3-jobs-[^"]+"[^>]*>([^<]+)</a>', row)]
@@ -2741,11 +2768,12 @@ def collect_linkedin_jobs(rules: dict) -> list[dict]:
     seen_ids: set[str] = set()
     light = SCAN_MODE == "light"
     if light:                                             # every 30 min: only roles posted in the last 24 h, all of India
-        combos = [(k, "India", "r86400", (0, 25)) for k in _LI_KEYWORDS[:10]]
-    else:                                                 # full scan: all of India (every city) + India-remote + worldwide remote
-        combos = [(k, "India", "r1209600", (0, 25, 50, 75, 100, 125, 150, 175)) for k in _LI_KEYWORDS] + \
+        combos = [(k, "Worldwide", "r86400&f_WT=2", (0,)) for k in _LI_KEYWORDS[:4]] + \
+                 [(k, "India", "r86400", (0, 25)) for k in _LI_KEYWORDS[:10]]
+    else:                                                 # full scan: worldwide remote + India-remote FIRST (they were cut by
+        combos = [(k, "Worldwide", "r1209600&f_WT=2", (0, 25)) for k in _LI_KEYWORDS[:8]] + \
                  [(k, "India", "r1209600&f_WT=2", (0, 25, 50)) for k in _LI_KEYWORDS[:12]] + \
-                 [(k, "Worldwide", "r1209600&f_WT=2", (0, 25)) for k in _LI_KEYWORDS[:8]]
+                 [(k, "India", "r1209600", (0, 25, 50, 75, 100, 125, 150, 175)) for k in _LI_KEYWORDS]   # the deadline when last)
     deadline = time.time() + int(os.environ.get("LINKEDIN_BUDGET_SECS", "110" if light else "480"))
 
     def fetch(kv):
@@ -2874,7 +2902,9 @@ _BAD_ROLE = re.compile(r"\b(?:manager|head of|team lead(?:er)?|tech lead|\blead\
 _CONTACT_ROUTE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+|\bdm\b|direct message|message me|reach out|get in touch|contact (?:me|us)|"
                             r"send (?:your |an? )?(?:cv|resume|profile|portfolio|application)|share (?:your )?(?:cv|resume|profile)|"
                             r"drop (?:your )?(?:cv|resume)|whatsapp|ping me|(?:call|text)\s*[:\-]?\s*\+?\d[\d ]{8,}|\+?\d[\d -]{9,}\d|"
-                            r"apply (?:here|now|at|via|through|on)\b.{0,60}https?://|https?://\S*(?:apply|careers?|jobs?|forms?)\S*", re.I)
+                            r"apply (?:here|now|at|via|through|on|link)\b[\s\S]{0,80}?https?://|https?://\S*(?:apply|careers?|jobs?|forms?)\S*|"
+                            r"lnkd\.in/\S+|forms\.gle/\S+|(?:apply|application) link[\s\S]{0,20}(?:below|in (?:the )?comments?)|"
+                            r"link (?:is )?in (?:the )?(?:first )?comments?|inbox me|\bdm(?:'?s)? (?:are )?open", re.I)
 POST_MAX_DAYS = int(os.environ.get("POST_MAX_DAYS", "30"))
 _ENTRY_TEXT = re.compile(r"\bfreshers?\b|\bfresh graduates?\b|\b0\s*(?:-|–|to)\s*(?:6\s*months?|1\s*(?:years?|yrs?)|2\s*(?:years?|yrs?))\b|"
                          r"\b0\s*(?:-|–|to)\s*[12]\b|6\s*months?\s*(?:-|–|to)\s*1\s*(?:years?|yrs?)|"
@@ -3019,7 +3049,8 @@ _TEMPLATE_POST = re.compile(r"apply today or share this post|share this post wit
 
 _THIRD_PERSON_SHARE = re.compile(r"^\W*(?:[\w&.'\- ]{2,40}\s+)?(?:is|are)\s+(?:now\s+)?hiring\b|ready to take your career|"
                                  r"(?:latest|top|daily)\s+(?:job|hiring)\s+(?:openings|updates|alerts)|apply (?:fast|asap) before", re.I)
-_ENGAGEMENT_BAIT = re.compile(r"comment\s*[\"'“]?\s*(?:interested|yes|me|cv|resume)|follow (?:me |us |the page |our page )?for (?:more|daily|regular)|"
+_COMMENT_BAIT = re.compile(r"comment\s*[\"'“]?\s*(?:interested|yes|me|cv|resume)", re.I)
+_ENGAGEMENT_BAIT = re.compile(r"follow (?:me |us |the page |our page )?for (?:more|daily|regular)|"
                               r"drop (?:your )?(?:email|mail id|e-mail)|like (?:and|&) share|repost (?:to|for) (?:help|reach)", re.I)
 
 
@@ -3028,7 +3059,8 @@ def vet_post(p: dict, rules: dict) -> tuple[bool, str]:
     if soft != (p.get("post_text") or ""):
         p = {**p, "post_text": soft}
     low = unicodedata.normalize("NFKC", p.get("post_text") or "").replace("’", "'").lower()
-    if _ENGAGEMENT_BAIT.search(low):
+    # "comment interested" alone is bait; a recruiter who also gives an e-mail / apply link is hiring (review, 2026-12-04)
+    if _ENGAGEMENT_BAIT.search(low) or (_COMMENT_BAIT.search(low) and not _CONTACT_ROUTE.search(_COMMENT_BAIT.sub(" ", low))):
         return False, "engagement-bait post (comment / follow for more)"
     src, role = str(p.get("source", "")), (p.get("poster_role") or "")
     if src.startswith("Reddit"):
@@ -3060,7 +3092,7 @@ def _vet_post_strict(p: dict, rules: dict) -> tuple[bool, str]:
     age = _post_age_days(p)
     if age is not None and age > POST_MAX_DAYS:
         return False, f"older than {POST_MAX_DAYS} days ({age}d) — the role is usually filled"
-    if _ENTRY_TEXT.search(low):
+    if _ENTRY_TEXT.search(re.sub(r"#\w+", " ", low)):          # "#freshersjobs" tags are reach, not the role
         return False, "entry-level wording (fresher / 0-1 yr / months of experience)"
     mx = _exp_ranges(text)
     if mx and all(hi is not None and hi <= 1 for lo, hi in mx):
@@ -3178,7 +3210,7 @@ def _vet_post_base(p: dict, rules: dict) -> tuple[bool, str]:
                 continue
             return False, f"different discipline ({bad})"
     for ph in rules.get("experience", {}).get("fresher_phrases", []):
-        if ph.lower() in low[:1500] and not re.search(r"\b[1-3]\s*(?:-|to|\+)\s*[3-6]?\s*(?:years|yrs)", low):
+        if ph.lower() in re.sub(r"#\w+", " ", low[:1500]) and not re.search(r"\b[1-3]\s*(?:-|to|\+)\s*[3-6]?\s*(?:years|yrs)", low):
             return False, f"fresher / intern post ('{ph}')"
     lpa, _snip = parse_salary_lpa(text)
     if lpa is not None and lpa < rules.get("compensation", {}).get("india_min_lpa", 15):
@@ -3435,7 +3467,14 @@ GN_TERMS = [
     '"founding engineer" hiring', 'hiring "backend developer" node', '"my team is hiring" engineer', 'referral hiring react developer',
     'hiring "SDE" react OR node', 'hiring "react js" bangalore OR hyderabad OR pune OR chennai', 'hiring "full stack" remote india',
     'hiring "full stack engineer"', '"send your resume" react', '"DM me" hiring developer react',
+    # added 2026-12-04 (research: +359 distinct posts a week over the terms above)
+    'hiring "SDE 1" OR "SDE-1" OR "SDE I"', 'hiring "SDE 2" OR "SDE-2" OR "SDE II"', 'hiring "1-3 years" developer',
+    'hiring "2-4 years" react OR node', 'hiring "web developer" react OR javascript', 'hiring "UI developer" react',
+    '"drop your resume" developer', '"share your resume" react OR node', '"hiring" "react developer" remote',
+    '"hiring" "node.js developer"', '"open position" "full stack"', '"we are looking for" "full stack developer"',
+    '"join our team" react developer', '"referral" "software engineer" react OR node',
 ]
+_GN_SITES = ("site:linkedin.com/posts", "site:linkedin.com")      # the bare domain adds ~20% more posts (research, 2026-12-04)
 _GN_EDITIONS = (("en-IN", "IN", "IN:en"), ("en-US", "US", "US:en"))
 _GN_429 = [False]
 
@@ -3453,7 +3492,8 @@ def _gn_rss(query: str, edition=("en-IN", "IN", "IN:en")) -> list[dict]:
             date = email.utils.parsedate_to_datetime(d.group(1)).strftime("%Y-%m-%d") if d else ""
         except (TypeError, ValueError):
             date = ""
-        out.append({"title": htmllib.unescape(t.group(1)).replace(" - LinkedIn", "").strip(), "gid": g.group(1).strip(), "date": date})
+        out.append({"title": re.sub(r"\s+-\s+LinkedIn(?: India)?$", "", htmllib.unescape(t.group(1))).strip(), "gid": g.group(1).strip(),
+                    "date": date})
     return out
 
 
@@ -3534,7 +3574,7 @@ def collect_linkedin_gnews(rules: dict) -> list[dict]:
     """LinkedIn hiring posts found through Google News RSS. Light scans: a rotating slice of the terms, last 24 h.
     Full scans: every term, both editions, last 3 days. Items already looked at are never fetched again (gn_seen)."""
     full = SCAN_MODE == "full"
-    n = len(GN_TERMS) if full else int(os.environ.get("GN_TERMS_LIGHT", "8"))
+    n = len(GN_TERMS) if full else int(os.environ.get("GN_TERMS_LIGHT", "12"))
     turn = int(_kv_get("gn_turn") or 0)
     terms = GN_TERMS if full else [GN_TERMS[(turn * n + i) % len(GN_TERMS)] for i in range(n)]
     _kv_set("gn_turn", str(turn + 1))
@@ -3546,9 +3586,10 @@ def collect_linkedin_gnews(rules: dict) -> list[dict]:
     conn.close()
     items: dict[str, dict] = {}
     raw = 0
+    sites = _GN_SITES if full else (_GN_SITES[(turn // 2) % 2],)
     for ed in editions:
-        for q in terms:
-            got = _gn_rss(f"site:linkedin.com/posts {q} when:{window}", ed)
+        for site, q in ((st, q) for st in sites for q in terms):
+            got = _gn_rss(f"{site} {q} when:{window}", ed)
             raw += len(got)
             for it in got:
                 if it["gid"] not in seen_g:
@@ -3574,7 +3615,7 @@ def collect_linkedin_gnews(rules: dict) -> list[dict]:
         if p:
             p["posted_at"] = p.get("posted_at") or it["date"]
             out.append(p)
-    print(f"[google-news] {len(terms)} terms × {len(editions)} edition(s), when:{window} → {raw} items, {len(items)} new, "
+    print(f"[google-news] {len(terms)} terms × {len(editions)} edition(s) × {len(sites)} site form(s), when:{window} → {raw} items, {len(items)} new, "
           f"{len(good)} pass the title check → {len(urls)} decoded → {len(out)} readable LinkedIn posts"
           + (" (stopped early: rate-limited)" if _GN_429[0] else ""))
     return out
@@ -4302,10 +4343,13 @@ def collect_multi_company(rules: dict) -> list[dict]:
     Every company link seen also adds that company's board to the rotation."""
     if not xs:
         return []
-    tasks = [("remoterocketship", s) for s in xs.RR_SLUGS] + [("google", q) for q in xs.SEEDS.get("google", [])]
+    tasks = [("remoterocketship", s) for s in xs.RR_SLUGS] + [("google", q) for q in xs.SEEDS.get("google", [])] \
+        + [("remoterocketship_ww", s) for s in xs.RR_WORLD_SLUGS]
     if SCAN_MODE == "full":
-        tasks += [("getro", t) for t in xs.SEEDS.get("getro", [])] + [("workable_search", q) for q in xs.SEEDS.get("workable_search", [])]
-    src = {"remoterocketship": "remoterocketship", "google": "bigco:google", "getro": "getro", "workable_search": "ats:workable"}
+        tasks += [("getro", t) for t in xs.SEEDS.get("getro", [])] + [("workable_search", q) for q in xs.SEEDS.get("workable_search", [])] \
+            + [("getro_remote", t) for t in xs.SEEDS.get("getro", [])]
+    src = {"remoterocketship": "remoterocketship", "remoterocketship_ww": "remoterocketship", "google": "bigco:google", "getro": "getro",
+           "getro_remote": "getro", "workable_search": "ats:workable"}
 
     def run(t):
         try:
@@ -4317,7 +4361,7 @@ def collect_multi_company(rules: dict) -> list[dict]:
     with ThreadPoolExecutor(6) as ex:
         for (kind, tok), rows in ex.map(run, tasks):
             seen_urls += [r.get("url", "") for r in rows]
-            if kind in ("remoterocketship", "getro"):     # their dates are when *they* saw the job: use the company's own
+            if kind in ("remoterocketship", "remoterocketship_ww", "getro", "getro_remote"):     # their dates are when *they* saw the job: use the company's own
                 rows = [dict(r, posted_date="") for r in rows]
             out += _xs_jobs(kind, tok, rows, rules, source=src[kind])
     added = _harvest_tokens(seen_urls)
@@ -5177,7 +5221,8 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     stack = ("JS stack: " + ", ".join(info["core"][:4])) if info["tier"] != "other" else \
             ("other stack: " + (", ".join(info["wrong"][:3]) or "not JS"))
     job["match_reason"] = (f"JD read ({len(jd):,} chars) · {stack} · exp: {info['exp']}"
-                           + (f" · via {job['board']}" if job.get("board") else "") + job.pop("match_reason_extra", ""))
+                           + (f" · via {job['board']}" if job.get("board") else "") + job.pop("match_reason_extra", "")
+                           + (" · ⚠ Senior title, no years stated — worldwide role, check the fit" if info.get("senior_flag") else ""))
     opened = posting_date(url, job.get("posted_date", "") or job.get("date", ""), src)
     if not opened and job.get("jd_api") and "greenhouse.io" in job["jd_api"]:   # company-domain Greenhouse page (?gh_jid=)
         gj = http_get(job["jd_api"], timeout=15, quiet=True)
@@ -6109,6 +6154,11 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
                      "(reason LIKE 'board-only%' OR reason LIKE 'opening date could not%')")
         conn.commit()
         _kv_set("reject_fix3", "2026-12-04-himalayas")
+    if _kv_get("reject_fix4") != "2026-12-04-senior-world":  # worldwide Senior roles with no stated years are now shown
+        conn.execute("DELETE FROM rejected_urls WHERE reason LIKE 'Senior title and the JD states no years%' "
+                     "OR reason LIKE 'Senior role in JD body%' OR reason LIKE 'board-only%' OR reason LIKE 'location%'")
+        conn.commit()
+        _kv_set("reject_fix4", "2026-12-04-senior-world")
     if _kv_get("reject_fix2") != "2026-12-02-remote":     # remote / title / senior / Java rules fixed today: judge again
         conn.execute("DELETE FROM rejected_urls")
         conn.commit()
@@ -6311,7 +6361,7 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     if fc_search_available():                          # Firecrawl search only exists with a cloud key; without one it always returned 0
         post_fns += (collect_linkedin_posts,)
     if SCAN_MODE == "full":
-        post_fns += (collect_linkedin_companies, collect_linkedin_search, collect_linkedin_apify)
+        post_fns += (collect_linkedin_companies, collect_linkedin_search)   # no Apify (user rule, 2026-12)
     purge_posts_once(conn)
     if _due("startups_revalidated_at", 20):            # once a day: roles must still be open on the live board
         try:
@@ -9381,7 +9431,7 @@ def main() -> None:
 
     if args.posts:
         conn = get_db()
-        added, rej = ingest_posts(conn, load_rules(), (collect_linkedin_apify,))
+        added, rej = ingest_posts(conn, load_rules(), (collect_linkedin_gnews,))
         print(f"posts added: {added}")
         return
 

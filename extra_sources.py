@@ -693,7 +693,8 @@ def fetch_getro(token: str, queries=("react", "node", "javascript", "typescript"
     for q in queries:
         for page in range(pages):
             d = _json(f"https://api.getro.com/api/v2/collections/{cid}/search/jobs",
-                      {"hitsPerPage": 50, "page": page, "filters": {"searchable_locations": [location]}, "query": q}, hdr)
+                      {"hitsPerPage": 50, "page": page, "query": q,
+                       "filters": {"work_mode": ["remote"]} if location == "remote" else {"searchable_locations": [location]}}, hdr)
             jobs = ((d or {}).get("results") or {}).get("jobs") or []
             for j in jobs:
                 u = j.get("url") or ""
@@ -705,10 +706,15 @@ def fetch_getro(token: str, queries=("react", "node", "javascript", "typescript"
                     loc += " / Remote"
                 out.append(_rec((j.get("organization") or {}).get("name"), j.get("title"), u, loc,
                                 _d(j.get("created_at")), "", f"getro:{host}"))
-            if len(jobs) < 50:
+            if len(jobs) < 20:                                   # the API pages by 20 whatever hitsPerPage says
                 break
             time.sleep(0.4)
     return out
+
+
+def fetch_getro_remote(token: str) -> list[dict]:
+    """Same VC network, remote roles in any country (India-only search misses every worldwide role)."""
+    return fetch_getro(token, queries=("react", "node", "javascript", "typescript", "full stack"), location="remote", pages=2)
 
 
 # 19. Remote Rocketship -- India-remote pages; every row carries the original ATS URL + seniority flags.
@@ -740,6 +746,14 @@ def fetch_remoterocketship(token: str = "software-engineer", country: str = "ind
             break
         time.sleep(0.5)
     return out
+
+
+RR_WORLD_SLUGS = ("software-engineer", "frontend-engineer", "backend-engineer", "node-js-developer")
+
+
+def fetch_remoterocketship_ww(token: str = "software-engineer") -> list[dict]:
+    """Worldwide-remote pages (one page each: the site doesn't paginate them)."""
+    return fetch_remoterocketship(token, country="worldwide", pages=1)
 
 
 # 20. Google Careers -- server-rendered results (AF_initDataCallback ds:1); direct google.com apply pages.
@@ -848,7 +862,9 @@ SEEDS = {
                   "https://morganstanley.eightfold.ai|morganstanley.com", "https://paypal.eightfold.ai|paypal.com"],
     "phenom": ["https://jobs-ta.pwc.com|global|en"],
     "successfactors": ["southasiacareers.deloitte.com", "careers.hcltech.com"],
-    "getro": ["8672|jobs.accel.com", "51275|jobs.3one4capital.com", "222|jobs.generalcatalyst.com", "246|jobs.insightpartners.com"],
+    "getro": ["8672|jobs.accel.com", "51275|jobs.3one4capital.com", "222|jobs.generalcatalyst.com", "246|jobs.insightpartners.com",
+              "858|jobs.solana.com", "390|jobs.multicoin.capital", "7715|careers.antler.co", "1118|jobs.dragonfly.xyz",
+              "1508|jobs.variant.fund", "764|jobs.ggvc.com", "3293|jobs.headline.com", "10223|jobs.avax.network"],
     "remoterocketship": list(RR_SLUGS),
     "workable_search": ["react", "node", "javascript", "full stack", "frontend", "typescript"],
     "google": ["software engineer", "frontend", "full stack"],
