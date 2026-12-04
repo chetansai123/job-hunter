@@ -278,6 +278,9 @@ def init_db() -> None:
         CREATE TABLE IF NOT EXISTS board_urls (
             url TEXT PRIMARY KEY, board TEXT, first_seen TEXT
         );
+        CREATE TABLE IF NOT EXISTS sheet_resolved (     -- shared job sheets: company + title → company's own posting ('' = none)
+            key TEXT PRIMARY KEY, url TEXT, loc TEXT, at TEXT
+        );
         CREATE TABLE IF NOT EXISTS gn_seen (            -- Google News items already looked at (decoded once, never re-fetched)
             gid TEXT PRIMARY KEY, url TEXT, at TEXT
         );
@@ -788,7 +791,8 @@ _SOFT_NEG = {"customer", "marketing", "growth", "content", "creative", "solution
 
 _OFF_DISCIPLINE = re.compile(r"\bdata\b|analytics|scien(?:ce|tist)|react[\s-]?native|\bmobile\b|"
                              r"\bsecurity\b|reliab|\bplatform engineer|release engineer|cloud ?ops|cloud operations|power platform|"
-                             r"\btesting\b|\btest\b|\bqa\b|\bml\b|machine learning|\bdevops\b|\bsre\b|\bgeospatial\b", re.I)
+                             r"\btesting\b|\btest\b|\bqa\b|\bml\b|machine learning|\bdevops\b|\bsre\b|\bgeospatial\b|"
+                             r"\bpigment\b|anaplan|financial planning|\bfp&a\b|\berp\b|netsuite|servicenow|\bsql server\b", re.I)
 _ADMIN_TITLE = re.compile(r"administrator|\bsysadmin\b|\badmin\b|it support|helpdesk|help desk|\bit systems\b", re.I)
 _WEB_TITLE = re.compile(r"full[\s-]?stack|front[\s-]?end|\bweb\b|react(?![\s-]?native)|\bnode|javascript|typescript|next\.?js|\bmern\b", re.I)
 
@@ -2052,6 +2056,86 @@ def collect_weworkremotely(rules: dict) -> list[dict]:
                             date=date_s, jd_text=_html_to_text(item.findtext("description") or ""),
                             reason="We Work Remotely", board="We Work Remotely"))
     print(f"  → {len(out)} candidates")
+    return out
+
+
+# ── 7a. Shared job sheets (user, 2026-12-04) ───────────────────────────────────────────────────────
+# Public Google Sheets people share with openings. Only company + title are used: every role is matched to the company's
+# OWN posting (ATS board / Workday / careers page) and then judged on its full JD like any other job.
+# Iris' Bengaluru sheet links to irisjobs.live, an auto-apply app with no JD or company link → never shown as the link.
+# (The micro1 / Mercor sheet the user also shared is all micro1 / Mercor listings: micro1 is an excluded platform and
+#  Mercor pages are bot-protected, so it isn't read.)
+SHARED_SHEETS = [("182mCYN2zibLJToZ3fDRYc-Ki0dFesZ0jD0EBHlsFzpk", "0", "iris")]
+_SHEET_SKIP_LEVELS = {"internship", "director", "vp", "c-level", "principal", "lead"}
+_SHEET_DOMAINS = {"software engineering", "data & ai", "cloud, devops & security", "other roles", "internships & freshers"}
+
+
+def _sheet_rows_iris(text: str) -> list[dict]:
+    import csv, io
+    out = []
+    for r in csv.reader(io.StringIO(text)):
+        for off in (0, 7):                                   # the sheet has two side-by-side tables
+            x = r[off:off + 6]
+            if len(x) == 6 and x[4].startswith("http") and x[0] and x[1]:
+                out.append({"company": x[0].strip(), "title": x[1].strip(), "domain": x[2].strip().lower(),
+                            "level": x[3].strip().lower(), "added": x[5].strip()})
+    seen, uniq = set(), []
+    for o in out:
+        k = (o["company"].lower(), o["title"].lower())
+        if k not in seen:
+            seen.add(k)
+            uniq.append(o)
+    return uniq
+
+
+def collect_shared_sheets(rules: dict) -> list[dict]:
+    if not _due("shared_sheets_at", float(os.environ.get("SHEETS_EVERY_HOURS", "8"))):
+        return []
+    _kv_set("shared_sheets_at", now_utc())
+    out = []
+    budget = int(os.environ.get("SHEET_RESOLVE_MAX", "150"))   # per run; the rest next run
+    for sid, gid, kind in SHARED_SHEETS:
+        text = http_get_text(f"https://docs.google.com/spreadsheets/d/{sid}/export?format=csv&gid={gid}", 40, quiet=True)
+        rows = _sheet_rows_iris(text or "") if kind == "iris" else []
+        todo = [x for x in rows if x["level"] not in _SHEET_SKIP_LEVELS and x["domain"] in _SHEET_DOMAINS
+                and _prefilter(x["title"], x["company"], "", "Bengaluru, India", rules)]
+        conn = get_db()
+        known = {r["key"]: (r["url"], r["loc"]) for r in conn.execute(
+            "SELECT key, url, loc FROM sheet_resolved WHERE url != '' OR at > ?",          # unmatched: look again after a week
+            ((datetime.now(timezone.utc) - timedelta(days=7)).isoformat(),))}
+        conn.close()
+        new = [x for x in todo if f"{x['company'].lower()}|{x['title'].lower()}" not in known][:budget]
+
+        def res(x):
+            c, t = x["company"], x["title"]
+            try:
+                r = resolve_direct(c, t, rules) or resolve_workday(c, t, rules) or resolve_bigco(c, t, rules) or \
+                    resolve_via_site(c, t, rules)
+            except Exception:
+                r = None
+            if r and _url_level_conflict(t, r[0]):
+                r = None
+            return x, r
+        with ThreadPoolExecutor(8) as ex:
+            got = list(ex.map(res, new))
+        conn = get_db()
+        conn.executemany("INSERT OR REPLACE INTO sheet_resolved (key, url, loc, at) VALUES (?,?,?,?)",
+                         [(f"{x['company'].lower()}|{x['title'].lower()}", (r or ("", ""))[0], (r or ("", ""))[1] or "", now_utc())
+                          for x, r in got])
+        conn.commit()
+        conn.close()
+        for x, r in got:
+            known[f"{x['company'].lower()}|{x['title'].lower()}"] = r or ("", "")
+        n = 0
+        for x in todo:
+            url, loc = known.get(f"{x['company'].lower()}|{x['title'].lower()}", ("", ""))
+            if not url or is_aggregator(url):
+                continue
+            n += 1
+            out.append(_job(x["company"], x["title"], url, f"sheet:{kind}", rules, location=loc or "Bengaluru, India",
+                            reason=f"shared sheet ({kind}) → company posting", **_jd_hints(url)))
+        print(f"[sheets] {kind}: {len(rows)} roles → {len(todo)} pass title / level → {len(new)} looked up now → "
+              f"{n} matched to the company's own posting")
     return out
 
 
@@ -6190,6 +6274,7 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
             collect_workday,             # Workday career sites (public JSON API, full JD)
             collect_huntyourtribe, collect_urbanodx, collect_jsguru,
             collect_remoteok, collect_remotive, collect_himalayas, collect_jobicy, collect_weworkremotely, collect_web3,
+            collect_shared_sheets,       # shared Google Sheets of openings → company's own posting
             collect_linkedin_jobs,       # LinkedIn search → the company's own careers page (light: last 24 h only)
             collect_enterprise_ats,      # Oracle HCM / Eightfold / Phenom / SuccessFactors (big companies)
             collect_multi_company,       # Remote Rocketship India, Google Careers (+ Getro VC boards, Workable search on full scans)
@@ -6388,9 +6473,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        if _kv_get("jobs_rejudged") != "v-2026-12-04-usd":
+        if _kv_get("jobs_rejudged") != "v-2026-12-04-sheets":
             revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
-            _kv_set("jobs_rejudged", "v-2026-12-04-usd")
+            _kv_set("jobs_rejudged", "v-2026-12-04-sheets")
         else:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()
