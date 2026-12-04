@@ -2070,6 +2070,16 @@ def collect_curated(rules: dict) -> list[dict]:
     except ValueError:
         items = []
     out = []
+    # a newly curated URL gets one fresh judgment: older "try later" rejections (date check, company cap…) don't block it
+    judged = set(json.loads(_kv_get("curated_judged") or "[]"))
+    new_urls = [norm_url((it.get("apply_url") or "").strip()) for it in items if it.get("apply_url")]
+    fresh = [u for u in new_urls if u not in judged]
+    if fresh:
+        conn = get_db()
+        conn.executemany("DELETE FROM rejected_urls WHERE url=?", [(u,) for u in fresh])
+        conn.commit()
+        conn.close()
+        _kv_set("curated_judged", json.dumps(sorted(judged | set(fresh))))
     for it in items:
         url = (it.get("apply_url") or "").strip()
         if not url or (is_aggregator(url) and not it.get("jd_text")):   # board pages only with the company's own JD attached
