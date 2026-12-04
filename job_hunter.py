@@ -370,7 +370,8 @@ def company_hosted_board_page(url: str) -> bool:
     """Board-domain pages that ARE the company's own posting: a role the company posted on Himalayas itself
     (kept when no other company link exists), and Workable-hosted pages of the company's Workable posting."""
     u = (url or "").lower()
-    return bool(re.match(r"https?://jobs\.workable\.com/view/", u) or re.match(r"https?://(?:www\.)?himalayas\.app/companies/[^/]+/jobs/", u))
+    return bool(re.match(r"https?://jobs\.workable\.com/view/", u) or re.match(r"https?://(?:www\.)?himalayas\.app/companies/[^/]+/jobs/", u)
+                or re.match(r"https?://(?:www\.)?wellfound\.com/jobs/\d+", u))
 
 
 def _purge_and_migrate(conn: sqlite3.Connection) -> None:
@@ -831,7 +832,7 @@ def is_staffing_text(text: str, rules: dict) -> str | None:
 
 # a location that offers an India-compatible option (APAC / Asia / India time zone / worldwide) is open to India even
 # when other regions are listed beside it
-_LOC_OPEN = re.compile(r"\bapac\b|\bapj\b|asia[\s-]?pacific|\basia\b|\bindia\b|world[- ]?wide|\bglobal\b|anywhere(?! in (?!the world))|"
+_LOC_OPEN = re.compile(r"\beverywhere\b|\bapac\b|\bapj\b|asia[\s-]?pacific|\basia\b|\bindia\b|world[- ]?wide|\bglobal\b|anywhere(?! in (?!the world))|"
                        r"\binternational(?:ly)?\b|\bearth\b|\bist\b|(?:utc|gmt)\s*\+\s*(?:5(?::30|\.5)?|[6-9])\b|"
                        r"(?:utc|gmt)\s*[-−]\s*\d{1,2}\s*(?:to|-|–)\s*(?:utc|gmt)?\s*\+\s*(?:[6-9]|1[0-2])\b", re.I)
 _AMBIG_TOKENS = {"hybrid", "first", "distributed", "async", "remotely", "100%", "based", "team", "job", "jobs", "position",
@@ -927,7 +928,7 @@ _REMOTE_RANK = {"": 0, "india": 1, "apac": 2, "worldwide": 3}
 
 
 def _scope_token(lo: str) -> str:
-    if re.search(r"world[- ]?wide|anywhere(?! in (?!the world))|\bglobal\b|\binternational(?:ly)?\b|\bearth\b", lo):
+    if re.search(r"world[- ]?wide|anywhere(?! in (?!the world))|\beverywhere\b|\bglobal\b|\binternational(?:ly)?\b|\bearth\b", lo):
         return "worldwide"
     if re.search(r"\bapac\b|\bapj\b|asia[\s-]?pacific|\basia\b", lo):
         return "apac"
@@ -5335,6 +5336,9 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
                 board_url, link_type, locked, apply_email = job["direct_apply_url"], "email", False, em
             elif _netloc(job["direct_apply_url"]) == "jobs.workable.com" and "/view/" in job["direct_apply_url"]:
                 link_type, status = "direct", "active"       # Workable-hosted page of the company's own Workable posting
+            elif _netloc(job["direct_apply_url"]).endswith("wellfound.com") and re.search(r"/jobs/\d+", job["direct_apply_url"]):
+                link_type, status = "direct", "active"       # startups post on Wellfound as their own hiring page
+                job["match_reason_extra"] = " · apply on Wellfound (the company posted it there directly; no careers page found)"
             elif _netloc(job["direct_apply_url"]).endswith("himalayas.app") and remote_scope(job.get("location", ""), jd, rules):
                 link_type, status = "direct", "active"       # posted by the company on Himalayas: apply there
                 job["match_reason_extra"] = " · apply on Himalayas (the company posted it there directly)"
