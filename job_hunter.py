@@ -6283,11 +6283,11 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
                      "(reason LIKE 'board-only%' OR reason LIKE 'opening date could not%')")
         conn.commit()
         _kv_set("reject_fix3", "2026-12-04-himalayas")
-    if _kv_get("board_purge_fix") != "v1":                 # company-hosted board pages were wiped at start-up (bug, 2026-12-04)
+    if _kv_get("board_purge_fix") != "v2":                 # company-hosted board pages were wiped at start-up (bug, 2026-12-04)
         conn.execute("DELETE FROM seen_jobs WHERE (url LIKE 'https://jobs.workable.com/view/%' OR url LIKE 'https://himalayas.app/companies/%') "
-                     "AND first_seen >= '2026-12-04' AND url NOT IN (SELECT direct_apply_url FROM jobs)")
+                     "AND first_seen >= '2026-12-04' AND url NOT IN (SELECT direct_apply_url FROM jobs WHERE direct_apply_url IS NOT NULL)")
         conn.commit()
-        _kv_set("board_purge_fix", "v1")
+        _kv_set("board_purge_fix", "v2")
         _kv_set("curated_judged", "[]")
     if _kv_get("reject_fix4") != "2026-12-04-senior-world":  # worldwide Senior roles with no stated years are now shown
         conn.execute("DELETE FROM rejected_urls WHERE reason LIKE 'Senior title and the JD states no years%' "
