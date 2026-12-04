@@ -108,7 +108,7 @@ BOOT_SCAN_BELOW = int(os.environ.get("BOOT_SCAN_BELOW", "20"))              # sc
 
 # Known aggregator domains — apply URLs landing here are REJECTED (no value to user)
 AGGREGATOR_HOSTS: frozenset[str] = frozenset({
-    "remoteok.com", "remotive.com", "arbeitnow.com", "himalayas.app",
+    "remoteok.com", "remotive.com", "arbeitnow.com", "himalayas.app", "web3.career", "cryptocurrencyjobs.co", "cryptojobslist.com",
     "jobicy.com", "workingnomads.com", "weworkremotely.com",
     "wellfound.com", "angel.co", "linkedin.com", "indeed.com",
     "glassdoor.com", "monster.com", "naukri.com", "simplyhired.com",
@@ -338,6 +338,7 @@ def init_db() -> None:
         "ALTER TABLE scan_runs ADD COLUMN urls_scanned INTEGER DEFAULT 0",
         "ALTER TABLE jobs      ADD COLUMN notes TEXT DEFAULT ''",
         "ALTER TABLE jobs      ADD COLUMN remote_scope TEXT DEFAULT ''",
+        "ALTER TABLE jobs      ADD COLUMN pay_usd TEXT DEFAULT ''",
         "ALTER TABLE posts     ADD COLUMN location TEXT DEFAULT ''",
         "ALTER TABLE jobs      ADD COLUMN contacts TEXT DEFAULT '[]'",
         "ALTER TABLE jobs      ADD COLUMN link_type TEXT DEFAULT 'direct'",
@@ -925,6 +926,79 @@ def _scope_token(lo: str) -> str:
     return ""
 
 
+# ── USD-paying roles (user, 2026-12-04): "worldwide" and "USD pay" are separate filters on the Remote tab ──
+_USD_AMT = re.compile(r"(?:US\$|\$|\bUSD\s?)\s?(\d{1,3}(?:[,.]\d{3})*(?:\.\d+)?|\d+)\s?(k\b|K\b)?", re.I)
+_USD_NOT_PAY = re.compile(r"billion|million|\b(?:bn|mn|m|b)\b|raised|funding|valuation|assets|revenue|\barr\b|backed|series|"
+                          r"invest|customers|users|transactions|volume|market|grant|budget|credits?\b|stipend for|reimburs", re.I)
+_USD_PAY_CTX = re.compile(r"salary|compensation|\bpay\b|paid|range|\bper\b|/\s?(?:hr|hour|h|year|yr|month|mo|annum)|annual|"
+                          r"\bbase\b|\bote\b|month|hourly|rate|\bk\b|package|\bctc\b|earn", re.I)
+_USD_WORDS = re.compile(r"paid in (?:usd|us dollars|dollars|usdc|usdt|crypto|stablecoins?)|salary in usd|usd salary|"
+                        r"compensat\w+ in usd|payment in usd|\busdc\b|\busdt\b", re.I)
+_IN_PLACE = re.compile(r"india|bengaluru|bangalore|hyderabad|pune|mumbai|delhi|gurugram|gurgaon|noida|chennai|kolkata|"
+                       r"ahmedabad|kochi|jaipur|indore|coimbatore|chandigarh|trivandrum|thiruvananthapuram|\bin\b$", re.I)
+
+
+_POST_WORLD = re.compile(r"remote\W{0,4}(?:\(\s*)?(?:world[- ]?wide|global(?:ly)?|anywhere|any (?:time ?zone|country|location))|"
+                         r"work (?:from )?anywhere|anywhere in the world|fully remote\W{0,3}(?:world[- ]?wide|global)|"
+                         r"no geographical restrictions|open to (?:candidates|applicants|people) (?:from )?(?:anywhere|worldwide|all countries)", re.I)
+_POST_APAC = re.compile(r"remote\W{0,4}(?:\(\s*)?(?:apac|apj|asia)|(?:apac|asia)\W{0,3}remote", re.I)
+_POST_INDIA = re.compile(r"remote\W{0,6}(?:\(\s*)?(?:india|in india|from india|ist\b)|india\W{0,3}(?:\(\s*)?remote|remote[^.\n]{0,40}\bindia\b", re.I)
+
+
+def post_scope(text: str) -> str:
+    """Remote scope of a hiring post (HN / Reddit / X / LinkedIn), from its own words: worldwide | apac | india | ''."""
+    t = (text or "")[:4000]
+    if _POST_WORLD.search(t) and not (_GEO_RESTRICT.search(t) and not re.search(r"\bindia\b", t, re.I)):
+        return "worldwide"
+    if _POST_APAC.search(t):
+        return "apac"
+    if _POST_INDIA.search(t):
+        return "india"
+    return ""
+
+
+def usd_stated(salary: str, jd: str) -> bool:
+    """True when the posting itself states pay in US dollars (not a funding round / revenue figure)."""
+    if re.search(r"\$|usd", salary or "", re.I) and re.search(r"\d", salary or ""):
+        return True
+    text = jd or ""
+    if _USD_WORDS.search(text):
+        return True
+    for m in _USD_AMT.finditer(text):
+        before, after = text[max(0, m.start() - 60):m.start()], text[m.end():m.end() + 40]
+        if _USD_NOT_PAY.search(after[:18]) or _USD_NOT_PAY.search(before[-45:]):
+            continue
+        if _USD_PAY_CTX.search(before + " " + after) or m.group(2):
+            return True
+    return False
+
+
+def foreign_employer(url: str) -> bool:
+    """The company's own job board lists mostly non-India roles → a foreign company (pays at its home-market level,
+    usually in USD for contractors). Judged on its live ATS board; False when unknown."""
+    ab = ats_board_from_url(url or "")
+    if not ab:
+        return False
+    try:
+        posts = _ats_postings(*ab) or []
+    except Exception:
+        return False
+    locs = [loc for _t, _u, loc in posts if loc]
+    if len(locs) < 3:
+        return False
+    india = sum(1 for loc in locs if _IN_PLACE.search(loc.strip()))
+    return india / len(locs) < 0.4
+
+
+def pay_usd(job: dict, jd: str) -> str:
+    """'stated' = the posting names a USD salary · 'foreign' = foreign company (its board is mostly outside India) · ''."""
+    if usd_stated(job.get("salary", ""), jd):
+        return "stated"
+    if foreign_employer(job.get("direct_apply_url", "")):
+        return "foreign"
+    return ""
+
+
 def remote_scope(loc: str, jd: str, rules: dict) -> str:
     """'worldwide' | 'apac' | 'india' when the role is remote AND open to someone in India, else ''."""
     l = loc or ""
@@ -1417,8 +1491,8 @@ def insert_job(conn: sqlite3.Connection, job: dict) -> bool:
             role_category,location,remote_eligible_india,experience_req,
             salary,posted_date,match_score,match_reason,
             founder_name,founder_linkedin,founder_email,hiring_post_url,
-            status,notes,contacts,link_type,board_url,link_status,locked,apply_email,checked_at,created_at,remote_scope
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            status,notes,contacts,link_type,board_url,link_status,locked,apply_email,checked_at,created_at,remote_scope,pay_usd
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (h, job["company"], job["title"], job["direct_apply_url"],
          job.get("discovery_source", ""),
          job.get("role_category", "Full Stack"),
@@ -1435,7 +1509,8 @@ def insert_job(conn: sqlite3.Connection, job: dict) -> bool:
          job.get("hiring_post_url", ""),
          "new", job.get("notes", ""), job.get("contacts", "[]"),
          job.get("link_type", "direct"), job.get("board_url", ""), job.get("link_status", "active"),
-         int(job.get("locked", 0)), job.get("apply_email", ""), now_utc(), now_utc(), job.get("remote_scope", "")))
+         int(job.get("locked", 0)), job.get("apply_email", ""), now_utc(), now_utc(), job.get("remote_scope", ""),
+         job.get("pay_usd", "")))
     conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (nu, now_utc()))
     conn.commit()
     return True
@@ -1824,7 +1899,17 @@ def collect_himalayas(rules: dict) -> list[dict]:
              for scope in (("worldwide=true", "country=IN") if SCAN_MODE == "full" else ("worldwide=true",)) for q in qs + ["python", "fastapi", "tailwind", "product engineer"]
              for pg in ((1, 2, 3) if scope == "worldwide=true" else (1, 2, 3, 4, 5))]
     out, seen = [], set()
-    for text in _multi_get(urls, 4):
+    def _hget(u):
+        for attempt in range(3):
+            t = http_get_text(u, timeout=30, quiet=True)
+            if t:
+                return t
+            time.sleep(4 + attempt * 6)                  # 429 → back off and retry
+        return ""
+    urls = sorted(urls, key=lambda u: "worldwide=true" not in u)     # worldwide first, then India, then plain search
+    with ThreadPoolExecutor(2) as ex:
+        texts = list(ex.map(_hget, urls))
+    for text in texts:
         try:
             data = json.loads(text) if text else {}
         except ValueError:
@@ -1942,6 +2027,78 @@ def collect_weworkremotely(rules: dict) -> list[dict]:
             out.append(_job(company or "Unknown", title.strip(), link, "weworkremotely", rules, location=loc,
                             date=date_s, jd_text=_html_to_text(item.findtext("description") or ""),
                             reason="We Work Remotely", board="We Work Remotely"))
+    print(f"  → {len(out)} candidates")
+    return out
+
+
+# ── 7b. Crypto / web3 boards — the biggest pool of worldwide-remote, USD-paying JS roles (user, 2026-12-04) ──
+# Board pages only point us at the role: verify_candidate still finds the company's own posting and judges its full JD.
+# (web3.career's salary column is its own estimate, so it is never passed on as a stated salary.)
+_W3_ROW = re.compile(r"<tr data-jobid=(\d+) onclick=\"tableTurboRowClick\(event, '([^']+)'\)\"(.*?)</tr>", re.S)
+
+
+def collect_web3(rules: dict) -> list[dict]:
+    print("[web3] web3.career + cryptocurrencyjobs.co ...")
+    tags = ["remote+react-jobs", "remote+javascript-jobs", "remote+typescript-jobs", "remote+nodejs-jobs",
+            "remote+front-end-jobs", "remote+full-stack-jobs", "remote+next-js-jobs", "remote+backend-jobs"]
+    pages = (1, 2, 3) if SCAN_MODE == "full" else (1,)
+    texts = _multi_get([f"https://web3.career/{t}" + (f"?page={n}" if n > 1 else "") for t in tags for n in pages], 3)
+    out, seen = [], set()
+    for html_page in texts:
+        if not html_page:
+            continue
+        lds = []
+        for blob in re.findall(r'<script type="application/ld\+json">(.*?)</script>', html_page, re.S):
+            try:
+                d = json.loads(blob)
+            except ValueError:
+                continue
+            if isinstance(d, dict) and d.get("@type") == "JobPosting":
+                lds.append(d)
+        for jid, path, row in _W3_ROW.findall(html_page):
+            url = "https://web3.career" + path
+            if url in seen:
+                continue
+            seen.add(url)
+            company = htmllib.unescape(re.sub(r"<[^>]+>", "", (re.search(r"<h3[^>]*>(.*?)</h3>", row, re.S) or [None, ""])[1])).strip()
+            ld = next((d for d in lds if (d.get("hiringOrganization") or {}).get("name", "").strip().lower() == company.lower()
+                       and jid not in {x.get("_used") for x in lds}), None)
+            title = htmllib.unescape((ld or {}).get("title") or re.sub(r"<[^>]+>", "", (re.search(r"<h2[^>]*>(.*?)</h2>", row, re.S) or [None, ""])[1])).strip()
+            if ld:
+                ld["_used"] = jid
+            locs = [htmllib.unescape(x).strip() for x in re.findall(r'href="/web3-jobs-[^"]+"[^>]*>([^<]+)</a>', row)]
+            loc = ", ".join(locs) if locs else "Remote"
+            if locs and "remote" not in loc.lower():
+                loc = loc + " / Remote"                       # listed under a remote tag; the JD decides the real scope
+            dt = (re.search(r'<time datetime="(\d{4}-\d{2}-\d{2})', row) or [None, ""])[1]
+            if not title or not _fresh_enough(dt, rules, loc) or not _board_ok(title, company, loc, rules):
+                continue
+            out.append(_job(company or "Unknown", title, url, "web3", rules, location=loc, date=dt,
+                            jd_text=_html_to_text((ld or {}).get("description", "")), reason="web3.career", board="web3.career"))
+    feed = http_get_text("https://cryptocurrencyjobs.co/index.xml", timeout=30, quiet=True)
+    from email.utils import parsedate_to_datetime
+    try:
+        root = ET.fromstring(feed) if feed else None
+    except ET.ParseError:
+        root = None
+    for item in (root.findall(".//item") if root is not None else []):
+        raw, link = (item.findtext("title") or "").strip(), (item.findtext("link") or "").strip()
+        title, _, company = raw.rpartition(" at ")
+        desc = item.findtext("description") or ""
+        if not title or not link or link in seen or "/engineering/" not in link and "/developer" not in link and \
+                not re.search(r"engineer|developer", title, re.I):
+            continue
+        seen.add(link)
+        loc = "Worldwide" if re.search(r"no geographical restrictions|from anywhere", desc, re.I) else \
+            ("Remote" if "remote" in desc.lower() else "")
+        try:
+            dt = parsedate_to_datetime(item.findtext("pubDate") or "").strftime("%Y-%m-%d")
+        except Exception:
+            dt = ""
+        if not loc or not _fresh_enough(dt, rules, loc) or not _board_ok(title, company, loc, rules):
+            continue
+        out.append(_job(company, title, link, "web3", rules, location=loc, date=dt, need_fetch=True,
+                        reason="Cryptocurrency Jobs", board="cryptocurrencyjobs.co"))
     print(f"  → {len(out)} candidates")
     return out
 
@@ -5005,6 +5162,11 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
             em = find_apply_email(jd, own_host=_netloc(job["direct_apply_url"]))
             if em and rules.get("links", {}).get("allow_email_apply", True):
                 board_url, link_type, locked, apply_email = job["direct_apply_url"], "email", False, em
+            elif _netloc(job["direct_apply_url"]).endswith("himalayas.app") and remote_scope(job.get("location", ""), jd, rules):
+                link_type, status = "direct", "active"       # posted by the company on Himalayas: apply there
+                job["match_reason_extra"] = " · apply on Himalayas (the company posted it there directly)"
+                if job.get("posted_date") or job.get("date"):    # Himalayas' own listing date is the opening date
+                    _POSTED_CACHE.setdefault(job["direct_apply_url"], (job.get("posted_date") or job.get("date"))[:10])
             else:
                 return None, "board-only: no company link and no apply e-mail"
     job.update(direct_apply_url=url, link_type=link_type, board_url=board_url, apply_email=apply_email,
@@ -5015,7 +5177,7 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     stack = ("JS stack: " + ", ".join(info["core"][:4])) if info["tier"] != "other" else \
             ("other stack: " + (", ".join(info["wrong"][:3]) or "not JS"))
     job["match_reason"] = (f"JD read ({len(jd):,} chars) · {stack} · exp: {info['exp']}"
-                           + (f" · via {job['board']}" if job.get("board") else ""))
+                           + (f" · via {job['board']}" if job.get("board") else "") + job.pop("match_reason_extra", ""))
     opened = posting_date(url, job.get("posted_date", "") or job.get("date", ""), src)
     if not opened and job.get("jd_api") and "greenhouse.io" in job["jd_api"]:   # company-domain Greenhouse page (?gh_jid=)
         gj = http_get(job["jd_api"], timeout=15, quiet=True)
@@ -5034,6 +5196,7 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     job["posted_date"] = opened
     job["_sig"] = hashlib.md5(re.sub(r"\W+", "", jd.lower())[:800].encode()).hexdigest()
     job["remote_scope"] = remote_scope(job.get("location", ""), jd, rules)
+    job["pay_usd"] = pay_usd(job, jd) if job["remote_scope"] else ""
     return job, "ok"
 
 
@@ -5624,11 +5787,11 @@ def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: floa
         try:
             conn.execute("""UPDATE jobs SET direct_apply_url=?, job_hash=?, link_type=?, board_url=?, apply_email=?,
                             link_status=?, locked=?, experience_req=?, match_score=?, match_reason=?, location=?,
-                            salary=?, checked_at=?, remote_scope=? WHERE id=?""",
+                            salary=?, checked_at=?, remote_scope=?, pay_usd=? WHERE id=?""",
                          (new_url, h, job["link_type"], job.get("board_url", ""), job.get("apply_email", ""),
                           job["link_status"], job["locked"], job["experience_req"], job["match_score"],
                           job["match_reason"], job.get("location") or r["location"], job.get("salary", ""), stamp,
-                          job.get("remote_scope", ""), r["id"]))
+                          job.get("remote_scope", ""), job.get("pay_usd", ""), r["id"]))
             conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (norm_url(new_url), stamp))
             updated += 1
         except sqlite3.IntegrityError:                    # same posting already stored under its direct URL
@@ -5812,6 +5975,9 @@ def export_static(outdir: str) -> bool:
     conn = get_db()
     jobs = collapse_duplicates(attach_li(conn, [dict(r) for r in conn.execute("SELECT * FROM jobs WHERE link_type!='board' ORDER BY match_score DESC, id DESC")]))
     posts = [dict(r) for r in conn.execute("SELECT * FROM posts ORDER BY id DESC")]
+    for p in posts:                                   # hiring posts open to India-based remote people → also on the Remote tab
+        p["remote_scope"] = post_scope(f"{p.get('location', '')}\n{p.get('post_text', '')}")
+        p["pay_usd"] = "stated" if usd_stated("", p.get("post_text", "")) else ""
     startups = startups_for_dashboard(conn)
     last = conn.execute("SELECT finished_at FROM scan_runs WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
     conn.close()
@@ -5938,6 +6104,11 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
         conn.execute("DELETE FROM rejected_urls WHERE reason LIKE 'board-only%' OR (url LIKE '%linkedin.com/jobs%' AND reason LIKE 'opening date%')")
         conn.commit()
         _kv_set("li_resolve_retry", "v1")
+    if _kv_get("reject_fix3") != "2026-12-04-himalayas":   # company-posted Himalayas roles are now kept: read them again
+        conn.execute("DELETE FROM rejected_urls WHERE url LIKE '%himalayas.app%' AND "
+                     "(reason LIKE 'board-only%' OR reason LIKE 'opening date could not%')")
+        conn.commit()
+        _kv_set("reject_fix3", "2026-12-04-himalayas")
     if _kv_get("reject_fix2") != "2026-12-02-remote":     # remote / title / senior / Java rules fixed today: judge again
         conn.execute("DELETE FROM rejected_urls")
         conn.commit()
@@ -5968,7 +6139,7 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
             collect_ats_boards,          # Greenhouse / Lever / Ashby (direct, full JD in API)
             collect_workday,             # Workday career sites (public JSON API, full JD)
             collect_huntyourtribe, collect_urbanodx, collect_jsguru,
-            collect_remoteok, collect_remotive, collect_himalayas, collect_jobicy, collect_weworkremotely,
+            collect_remoteok, collect_remotive, collect_himalayas, collect_jobicy, collect_weworkremotely, collect_web3,
             collect_linkedin_jobs,       # LinkedIn search → the company's own careers page (light: last 24 h only)
             collect_enterprise_ats,      # Oracle HCM / Eightfold / Phenom / SuccessFactors (big companies)
             collect_multi_company,       # Remote Rocketship India, Google Careers (+ Getro VC boards, Workable search on full scans)
@@ -6167,9 +6338,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        if _kv_get("jobs_rejudged") != "v-2026-12-02b-remote":
+        if _kv_get("jobs_rejudged") != "v-2026-12-04-usd":
             revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
-            _kv_set("jobs_rejudged", "v-2026-12-02b-remote")
+            _kv_set("jobs_rejudged", "v-2026-12-04-usd")
         else:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()
@@ -7621,6 +7792,16 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
       <option value="apac">🌏 APAC</option>
       <option value="india">🇮🇳 India remote</option>
     </select>
+    <select id="rPay" onchange="renderRemote()">
+      <option value="all">Any pay</option>
+      <option value="usd">💵 USD-paying (stated, or a foreign company)</option>
+      <option value="stated">💵 USD pay stated in the posting</option>
+    </select>
+    <select id="rKind" onchange="renderRemote()">
+      <option value="all">Job postings + hiring posts</option>
+      <option value="jobs">Job postings only</option>
+      <option value="posts">Hiring posts only (founders, HN, X, Reddit)</option>
+    </select>
     <select id="rSt" onchange="renderRemote()">
       <option value="all">All Statuses</option>
       <option value="new" selected>New (newest added first)</option>
@@ -7631,6 +7812,7 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
     </select>
   </div>
   <div id="remoteJobs"></div>
+  <div id="remotePosts"></div>
 </div>
 
 <div id="panelPosts" style="display:none">
@@ -7903,7 +8085,7 @@ async function loadJobs(){
 }
 async function loadPosts(){
   const r=await fetch('/api/posts'); allPosts=await r.json();
-  renderPostStats(); renderPosts();
+  renderPostStats(); renderPosts(); renderRemote();
 }
 
 function renderJobStats(){
@@ -8001,7 +8183,7 @@ function jobCard(j){ return `
       <span class="badge ${j.link_type==='email'?'board':'direct'}">${j.link_type==='email'?'✉ apply by email':'✅ direct link'}</span>
       ${j.locked?'<span class="badge lock">🔒 may need login</span>':''}
       <span class="badge">${esc(j.role_category)}</span>
-      ${SCOPE_LBL[j.remote_scope]?`<span class="badge direct">${SCOPE_LBL[j.remote_scope]}</span>`:''}
+      ${SCOPE_LBL[j.remote_scope]?`<span class="badge direct">${SCOPE_LBL[j.remote_scope]}</span>`:''}${j.pay_usd==='stated'?'<span class="badge direct" title="the posting names a USD salary">💵 USD pay</span>':j.pay_usd==='foreign'?'<span class="badge" title="most roles on this company\'s own job board are outside India: a foreign company">🌐 Foreign company</span>':''}
       ${addedBadge(j.created_at)}${statusBadge(j.status)}${outreachBadge('job',j.id)}
       <span class="badge ${srcClass(j.discovery_source)}" style="font-size:10px">${esc(j.discovery_source.split(':')[0])}</span>
     </div>
@@ -8030,29 +8212,43 @@ function jobCard(j){ return `
 </div>`; }
 
 function remoteLive(){ return allJobs.filter(j=>SCOPE_LBL[j.remote_scope]); }
+const payOk=(x,pay)=>pay==='all' || (pay==='stated' ? x.pay_usd==='stated' : !!x.pay_usd);
 function renderRemote(){
   const all=remoteLive(), live=all.filter(j=>j.status!=='deleted');
-  const by=k=>live.filter(j=>j.remote_scope===k).length;
+  const rposts=(allPosts||[]).filter(p=>SCOPE_LBL[p.remote_scope]), livePosts=rposts.filter(p=>p.status!=='deleted');
+  const both=[...live,...livePosts], by=k=>both.filter(j=>j.remote_scope===k).length;
   document.getElementById('remoteStats').innerHTML=`
-    <div class="stat"><div class="num">${live.length}</div><div class="lbl">Remote roles open to India</div></div>
+    <div class="stat"><div class="num">${live.length}</div><div class="lbl">Remote job postings</div></div>
+    <div class="stat"><div class="num">${livePosts.length}</div><div class="lbl">📢 Remote hiring posts</div></div>
     <div class="stat"><div class="num">${by('worldwide')}</div><div class="lbl">🌍 Worldwide</div></div>
     <div class="stat"><div class="num">${by('apac')}</div><div class="lbl">🌏 APAC</div></div>
     <div class="stat"><div class="num">${by('india')}</div><div class="lbl">🇮🇳 India remote</div></div>
-    <div class="stat"><div class="num">${live.filter(j=>j.status==='new').length}</div><div class="lbl">New</div></div>
-    <div class="stat"><div class="num">${live.filter(j=>j.status==='applied').length}</div><div class="lbl">Applied</div></div>`;
-  const q=document.getElementById('rq').value.toLowerCase(), sc=document.getElementById('rScope').value, st=document.getElementById('rSt').value;
-  const f=all.filter(j=>{
+    <div class="stat"><div class="num">${both.filter(x=>x.pay_usd).length}</div><div class="lbl">💵 USD-paying</div></div>`;
+  const q=document.getElementById('rq').value.toLowerCase(), sc=document.getElementById('rScope').value, st=document.getElementById('rSt').value,
+        pay=document.getElementById('rPay').value, kind=document.getElementById('rKind').value;
+  const f=kind==='posts'?[]:all.filter(j=>{
     if(j.status==='deleted' && st!=='deleted') return false;
     if(st!=='all' && j.status!==st) return false;
     if(sc!=='all' && j.remote_scope!==sc) return false;
+    if(!payOk(j,pay)) return false;
     if(q && !`${j.company} ${j.title} ${j.location} ${j.match_reason}`.toLowerCase().includes(q)) return false;
     return true;
   });
-  if(st==='new') f.sort(byNewest);
-  const el=document.getElementById('remoteJobs');
-  if(!f.length){ el.innerHTML='<div class="job"><div class="sub">No remote roles match this filter yet.</div></div>'; return; }
-  const page=pageSlice('remote',f,[q,sc,st].join('|'));
-  el.innerHTML=pagerHtml('remote',f.length,'renderRemote')+page.map(jobCard).join('')+pagerHtml('remote',f.length,'renderRemote');
+  const pf=kind==='jobs'?[]:rposts.filter(p=>{
+    if(p.status==='deleted' && st!=='deleted') return false;
+    if(st!=='all' && st!=='applied' && st!=='rejected' && p.status!==st) return false;
+    if(sc!=='all' && p.remote_scope!==sc) return false;
+    if(!payOk(p,pay)) return false;
+    if(q && !`${p.poster_name} ${p.poster_role} ${p.post_text}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  if(st==='new'){ f.sort(byNewest); pf.sort(byNewest); }
+  const el=document.getElementById('remoteJobs'), pel=document.getElementById('remotePosts');
+  if(!f.length) el.innerHTML=kind==='posts'?'':'<div class="job"><div class="sub">No remote job postings match this filter yet.</div></div>';
+  else{ const page=pageSlice('remote',f,[q,sc,st,pay,kind].join('|'));
+    el.innerHTML=pagerHtml('remote',f.length,'renderRemote')+page.map(jobCard).join('')+pagerHtml('remote',f.length,'renderRemote'); }
+  pel.innerHTML=pf.length?`<h3 style="margin:18px 0 8px;font-size:15px">📢 Remote hiring posts: founders and recruiters hiring directly (${pf.length})</h3>`+pf.slice(0,60).map(postCard).join('')
+               :(kind==='posts'?'<div class="post"><div class="sub">No remote hiring posts match this filter yet.</div></div>':'');
 }
 
 function renderPosts(){
@@ -8076,11 +8272,13 @@ function renderPosts(){
   if(!f.length){ el.innerHTML='<div class="post"><div class="sub">No posts match current filter.</div></div>'; return; }
 
   const postsPage=pageSlice('posts',f,[q,src,st].join('|'));
-  el.innerHTML=pagerHtml('posts',f.length,'renderPosts')+postsPage.map(p=>`
+  el.innerHTML=pagerHtml('posts',f.length,'renderPosts')+postsPage.map(postCard).join('')+pagerHtml('posts',f.length,'renderPosts');
+}
+function postCard(p){ return `
 <div class="post">
   <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
     <div class="post-src">${esc(p.source)}${p.posted_at?' · '+esc(p.posted_at):''}</div>
-    <div class="badges">${addedBadge(p.created_at)}${statusBadge(p.status)}${outreachBadge('post',p.id)}</div>
+    <div class="badges">${SCOPE_LBL[p.remote_scope]?`<span class="badge direct">${SCOPE_LBL[p.remote_scope]}</span>`:''}${p.pay_usd?'<span class="badge direct">💵 USD pay</span>':''}${addedBadge(p.created_at)}${statusBadge(p.status)}${outreachBadge('post',p.id)}</div>
   </div>
   <div class="post-name">${esc(p.poster_name||'Anonymous')}</div>
   <div class="post-role">${esc(p.poster_role)}</div>
@@ -8096,8 +8294,7 @@ function renderPosts(){
     <button class="sec"  onclick="document.getElementById('pb${p.id}').classList.toggle('exp')" style="font-size:12px">▼ More</button>
     <button class="sec"  onclick="setPStatus(${p.id},'deleted')" style="font-size:12px">🗑 Delete</button>
   </div>
-</div>`).join('')+pagerHtml('posts',f.length,'renderPosts');
-}
+</div>`; }
 
 /* ─── cold reach-out composer ─── */
 let CMP_CFG=null, OUTREACH=[], CMP={};
@@ -9045,7 +9242,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "SELECT * FROM posts ORDER BY id DESC"
             ).fetchall()
             conn.close()
-            self._json([dict(r) for r in rows])
+            self._json([{**dict(r), "remote_scope": post_scope(f"{r['location'] or ''}\n{r['post_text'] or ''}"),
+                         "pay_usd": "stated" if usd_stated("", r["post_text"] or "") else ""} for r in rows])
             return
 
         if path == "/api/stats":
