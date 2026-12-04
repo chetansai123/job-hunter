@@ -858,7 +858,7 @@ def location_ok(loc: str, rules: dict, jd: str | None = None) -> tuple[bool, str
         if jd is None:
             return True, "ok"
         head = jd.lower()[:6000]
-        if any(_has(p, head) for p in L.get("india_places", [])) or _WORLD_OK.search(head):
+        if any(_has(p, head) for p in L.get("india_places", [])) or _WORLD_OK.search(head) or _JD_WORLD.search(jd[:15000]):
             return True, "ok"
         return False, "No location given and the JD never says India or worldwide"
     if _LOC_OPEN.search(l):                      # "Remote – EMEA/APAC", "Americas or APAC", "UTC+5:30", "International"
@@ -877,7 +877,7 @@ def location_ok(loc: str, rules: dict, jd: str | None = None) -> tuple[bool, str
         if jd is None:
             return True, "ok"                    # decided once the full JD has been read
         head = jd.lower()[:6000]
-        if any(_has(p, head) for p in L.get("india_places", [])) or _WORLD_OK.search(head):
+        if any(_has(p, head) for p in L.get("india_places", [])) or _WORLD_OK.search(head) or _JD_WORLD.search(jd[:15000]):
             return True, "ok"
         if "remote" in words:
             return False, f"'{loc}' but the JD never says worldwide or India (country-restricted remote)"
@@ -906,6 +906,7 @@ _REM_WORD = re.compile(r"remote|anywhere|work from home|\bwfh\b|distributed|tele
 _JD_WORLD = re.compile(
     r"remote[^.\n]{0,40}(?:world[- ]?wide|global(?:ly)?\b|anywhere)|(?:world[- ]?wide|global(?:ly)?|fully distributed)[^.\n]{0,25}remote|"
     r"anywhere in the world|(?:work|hire|hiring|apply|candidates?|join)[^.\n]{0,30}from anywhere\b(?!\s+in\s+(?!the world))|"
+    r"from (?:almost|nearly|virtually) (?:any|every) (?:country|where)|countries around the world|globally (?:dispersed|distributed)|"
     r"(?:from|in) any (?:country|time ?zone|timezone)|all time ?zones|location[- ]independent|regardless of (?:your )?location|"
     r"wherever you (?:are|live)|(?:hire|hiring|open to|candidates)[^.\n]{0,30}(?:globally|worldwide|internationally|any country)|"
     r"open to (?:candidates |applicants )?(?:in |from )?(?:all|any) (?:locations?|countries|regions)|"
@@ -1048,7 +1049,7 @@ def remote_scope(loc: str, jd: str, rules: dict) -> str:
                       r"international|earth|and|or|the|of)\b|[^a-z]+", " ", x.lower()).strip()
         if rest:                                            # a city, office or other named place
             return ""
-    head = (jd or "")[:8000]
+    head = (jd or "")[:15000]                         # hiring-location policy often sits at the very end
     restricted = bool(_GEO_RESTRICT.search(head)) and not _JD_INDIA.search(head)
     best = ""
     for x in segs:
@@ -2056,6 +2057,31 @@ def collect_weworkremotely(rules: dict) -> list[dict]:
                             date=date_s, jd_text=_html_to_text(item.findtext("description") or ""),
                             reason="We Work Remotely", board="We Work Remotely"))
     print(f"  → {len(out)} candidates")
+    return out
+
+
+# ── 7a0. Curated roles (research agents / the user): direct company links, judged like every other job ──
+CURATED_PATH = BASE_DIR / "curated_roles.json"
+
+
+def collect_curated(rules: dict) -> list[dict]:
+    try:
+        items = json.loads(CURATED_PATH.read_text(encoding="utf-8")) if CURATED_PATH.exists() else []
+    except ValueError:
+        items = []
+    out = []
+    for it in items:
+        url = (it.get("apply_url") or "").strip()
+        if not url or (is_aggregator(url) and not it.get("jd_text")):   # board pages only with the company's own JD attached
+            continue
+        if it.get("posted_date"):
+            _POSTED_CACHE.setdefault(url, it["posted_date"][:10])
+        src = "himalayas" if "himalayas.app" in url else "curated"     # pages behind Cloudflare: JD comes from their API
+        out.append(_job(it.get("company", ""), it.get("title", ""), url, src, rules,
+                        location=it.get("location_text", ""), salary=it.get("pay", ""), date=it.get("posted_date", ""),
+                        posted_date=it.get("posted_date", ""), jd_text=it.get("jd_text", ""),
+                        reason="curated (research)", **_jd_hints(url)))
+    print(f"[curated] {len(out)} roles from curated_roles.json")
     return out
 
 
@@ -5290,6 +5316,8 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
             em = find_apply_email(jd, own_host=_netloc(job["direct_apply_url"]))
             if em and rules.get("links", {}).get("allow_email_apply", True):
                 board_url, link_type, locked, apply_email = job["direct_apply_url"], "email", False, em
+            elif _netloc(job["direct_apply_url"]) == "jobs.workable.com" and "/view/" in job["direct_apply_url"]:
+                link_type, status = "direct", "active"       # Workable-hosted page of the company's own Workable posting
             elif _netloc(job["direct_apply_url"]).endswith("himalayas.app") and remote_scope(job.get("location", ""), jd, rules):
                 link_type, status = "direct", "active"       # posted by the company on Himalayas: apply there
                 job["match_reason_extra"] = " · apply on Himalayas (the company posted it there directly)"
@@ -6275,6 +6303,7 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
             collect_huntyourtribe, collect_urbanodx, collect_jsguru,
             collect_remoteok, collect_remotive, collect_himalayas, collect_jobicy, collect_weworkremotely, collect_web3,
             collect_shared_sheets,       # shared Google Sheets of openings → company's own posting
+            collect_curated,             # curated_roles.json: roles found by research (direct links)
             collect_linkedin_jobs,       # LinkedIn search → the company's own careers page (light: last 24 h only)
             collect_enterprise_ats,      # Oracle HCM / Eightfold / Phenom / SuccessFactors (big companies)
             collect_multi_company,       # Remote Rocketship India, Google Careers (+ Getro VC boards, Workable search on full scans)

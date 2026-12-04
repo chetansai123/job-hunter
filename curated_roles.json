@@ -1,0 +1,67 @@
+[
+ {
+  "company": "Tether (Holepunch)",
+  "title": "Senior Node.js Software Engineer - Holepunch (100% Remote, Worldwide)",
+  "apply_url": "https://tether.recruitee.com/o/senior-nodejs-software-engineer-holepunch-100-remote-worldwide-17",
+  "location_text": "100% Remote, Worldwide",
+  "pay": "",
+  "posted_date": "2026-11-16",
+  "found_by": "research agent 2026-12-04: HN Who is hiring Dec 2026 + Tether Recruitee board"
+ },
+ {
+  "company": "Fingerprint",
+  "title": "TypeScript Engineer, JS Agent",
+  "apply_url": "https://job-boards.greenhouse.io/fingerprint/jobs/6279832004",
+  "location_text": "Remote",
+  "pay": "US-based: $130,000 – $180,000 (ranges differ by hiring location; e.g. UK $110k-$126k, Serbia $63k-$72k)",
+  "posted_date": "2026-12-03",
+  "found_by": "research agent 2026-12-04: remoteintech list -> Fingerprint Greenhouse board"
+ },
+ {
+  "company": "Canibuild",
+  "title": "AI-Native Product Engineer (Remote)",
+  "apply_url": "https://jobs.workable.com/view/qVg1v7DuEkCdjZ5ghnPcE9/ai-native-product-engineer-(remote)-in-india-at-canibuild-au-pty-ltd",
+  "location_text": "India / Remote",
+  "pay": "'Competitive market based salary' (no figure)",
+  "posted_date": "2026-12-04",
+  "jd_text": "About Canibuild \n Canibuild is the pre-construction platform. We tell builders, designers, homeowners and governments what they can build on any property, then get it permitted. From “can I build here?” to permitted. \n Our platform covers the full journey: Sell (ShowLot) → Assess (SiteCheck) → Plan (PlanSet) → Approve (PlanCheck). Every stage runs on our permissibility engine, which holds jurisdiction-resolved parcel and zoning data across the US, Australia, New Zealand and Canada. More than 1,200 building companies use Canibuild, and counties use our FrontDesk and PlanCheck tools to receive and review applications.\n We are a remote-only company. We are rebuilding how residential construction gets from idea to approval, and we want engineers who see AI as the way the work now gets done.\n The role \n You will own product problems end to end, from a vague business goal to a feature that real customers and government reviewers use every day. We’re a small team and we put people where the priorities are, so you’ll work across the product as those priorities change.\n You will use frontier AI tools to build quickly, and AI models inside our product to do things that weren’t possible before. You will also bring enough engineering judgment that what you ship is correct, secure and maintainable. Our customers and government partners rely on our answers, so accuracy matters.\n Your first mission: improve one high-friction pre-construction workflow, from understanding the user’s problem through prototyping, evaluation and production delivery. You’ll work with our product and domain experts to choose the right approach, show measurable improvement, and turn what works into a repeatable capability.\n What you’ll do \n You’ll own your first mission end to end, and over time contribute across areas like these:\n Own each problem end to end: use customer feedback and usage data to frame what’s worth solving, then design, build, test, ship and iterate across database, APIs and UI.\n Build AI into the product: agents, document and plan analysis, rules extraction, and the AI checks in PlanCheck, with evaluations that prove they work.\n Expand the permissibility engine: turn zoning codes, plans and parcel data into structured, checkable rules across new jurisdictions.\n Work on 3D siting and spatial features (MapLibre, Three.js, geospatial data) used by builders and councils.\n Talk directly to builders, planners and county staff, and turn messy feedback into shipped improvements.\n Raise the bar for the team: share the tools, models and workflows that work, and help colleagues adopt them.\n What we’re looking for \n Must-haves (non-negotiable) \n We’re hiring for all three.\n AI-native and curious. AI coding tools (Claude Code, Cursor, Codex or similar) are a core part of how you work every day. You can explain how you direct, review, test and improve their output, and you stay accountable for what you ship. You also try new technologies and frontier models on your own initiative, bring what works to the team, and can explain why you adopted a tool or decided against it.\n Product sense. You start from the customer’s problem, not the feature request. You talk to users, read the usage data, and choose the simplest thing that improves the outcome. You can point to something you changed or stopped building because of what you learned.\n Full stack, with a make-it-work attitude. You take an unclear problem, investigate the unknowns, propose an approach and deliver it across front end, back end, data and deployment, turning a promising prototype into a reliable product. You get up to speed on an unfamiliar part of the product or codebase quickly.\n Also important \n Proven production delivery. Evidence that you’ve shipped and supported production software that real users depend on, ideally including time at a startup or other fast-moving team.\n Production AI experience (strongly preferred). You’ve built with models in production: LLM APIs, agents, structured outputs and evaluations.\n Judgment and rigor. You can explain, test, secure and maintain AI-generated code, and you know when to move fast, when to slow down, and when AI isn’t the right approach.\n Stack: strong in TypeScript/JavaScript and/or Python, relational databases and API design.\n Nice to have: geospatial or mapping experience; Three.js or 3D; construction, AEC, proptech or govtech background; experience with document or plan parsing; side projects you’re proud of.\n What success looks like \n First 30 days: understand one bounded customer problem and ship a small production improvement against it.\n First 90 days: deliver an AI-powered feature end to end, with evaluations, that customers use and that measurably improves the problem it set out to solve.\n First 6 months: be someone the team learns from: a source of new tools, faster workflows and better solutions.\n How to apply \n Skip the cover letter. Send us:\n Something you built: a repo, live app or demo, ideally made with AI tools. Tell us what you built, who it was for and what you changed after they used it, which tools and models you used, and what you’d do differently.\n A short answer: What has changed in how you build software in the last three months? \n A second short answer: Tell us about a tool or model you evaluated and decided not to use. What did you test, and what drove your decision? \n Flexible remote work opportunities with career development opportunities\n Engagement with a supportive and collaborative global team\n Competitive market based salary",
+  "found_by": "research agent 2026-12-04: Workable job search API (remote + India) -> Canibuild Workable posting (also emb"
+ },
+ {
+  "company": "Tether",
+  "title": "Frontend Software Engineer (100% Remote - worldwide)",
+  "apply_url": "https://tether.recruitee.com/o/frontend-software-engineer-100-remote-worldwide",
+  "location_text": "100% Remote - worldwide",
+  "pay": "",
+  "posted_date": "2026-09-23",
+  "found_by": "research agent 2026-12-04: Tether Recruitee board"
+ },
+ {
+  "company": "Tether",
+  "title": "Fullstack Engineer - AgenticOps (100% Remote)",
+  "apply_url": "https://tether.recruitee.com/o/fullstack-engineer-agenticops-100-remote",
+  "location_text": "100% Remote",
+  "pay": "",
+  "posted_date": "2026-10-15",
+  "found_by": "research agent 2026-12-04: Tether Recruitee board"
+ },
+ {
+  "company": "Marrina Decisions",
+  "title": "REMOTE (INDIA): Frontend Engineer – SaaS Maintenance",
+  "apply_url": "https://marrinadecisions.bamboohr.com/careers/738",
+  "location_text": "REMOTE (INDIA)",
+  "pay": "",
+  "posted_date": "2026-10-15",
+  "found_by": "research agent 2026-12-04: Himalayas (India) -> Marrina Decisions BambooHR"
+ },
+ {
+  "company": "ANNAM.AI (IIT Ropar / Vicharanashala)",
+  "title": "Full Stack Developer (MERN)",
+  "apply_url": "https://himalayas.app/companies/vicharanashala/jobs/full-stack-developer",
+  "location_text": "India / Remote",
+  "pay": "",
+  "posted_date": "2026-11-19",
+  "jd_text": "This is a remote position.\n About ANNAM.AI\n ANNAM.AI is a transformative initiative established as a Center of Excellence (CoE) under the Ministry of Education at the prestigious Indian Institute of Technology (IIT) Ropar. Dedicated to revolutionizing India's agricultural landscape, ANNAM.AI integrates cutting-edge Artificial Intelligence (AI) technologies into sustainable and scalable farming practices.\n The name “Annam” signifies nourishment and the sustenance of life, embodying our mission to ensure food security while advancing eco-friendly and efficient agricultural solutions through AI innovation.\n Job Title: MERN Stack Developer\n Location: Remote\n Employment Type: Full-Time\n Experience Level: Senior Level \n Job Summary:\n We are looking for a skilled and motivatedMERN Stack Developerto join our team. You will work on building full-stack web applications usingMongoDB, Express.js, React.js, and Node.js. The ideal candidate should be comfortable working across both front-end and back-end, and be familiar with collaborative tools like GitHub and basic deployment and testing practices.\n Key Responsibilities: \n Develop and maintain applications using theMERN stack(MongoDB, Express, React, Node). \n Collaborate with team members to create responsive, high-performance web features. \n Use GitHub for version control and team collaboration. \n Support the deployment process and help ensure smooth releases. \n Contribute to writing and updating basic test cases to ensure application reliability. \n Participate in team discussions, reviews, and planning sessions. \n Required Qualifications: \n Hands-on experience with theMERN stackor similar technologies. \n Good understanding of front-end and back-end development. \n Familiarity with GitHub and version control best practices. \n Exposure to basic deployment workflows (manual or automated). \n Basic understanding of writing and managing test cases. \n Strong problem-solving ability and willingness to learn. \n Requirements\n Preferred Qualifications: \n Experience working in agile or fast-paced development teams.\n Personal or open-source projects showcasing MERN skills.\n Interest in automation, testing, or performance optimization.\n Benefits\n What We Offer: \n A collaborative and growth-oriented team culture.\n Exciting projects with real-world impact.\n Flexible working hours and remote options.\n Learning opportunities and skill development support.\n Originally posted on Himalayas",
+  "found_by": "research agent 2026-12-04: Himalayas search API (live listing; no separate company ATS posting found - Hima"
+ }
+]
