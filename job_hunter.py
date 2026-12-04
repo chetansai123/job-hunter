@@ -6287,6 +6287,14 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
                      "(reason LIKE 'board-only%' OR reason LIKE 'opening date could not%')")
         conn.commit()
         _kv_set("reject_fix3", "2026-12-04-himalayas")
+    if _kv_get("manual_reject") != "v1":                   # checked by hand (2026-12-05): salary on the listing, scam risk
+        for pat, why in (("%wellfound.com/jobs/4943180%", "Salary ₹8–11L < 15 LPA (stated on the listing)"),
+                         ("%allowfi.com/careers%", "Excluded company: AllowFi (paid 'review' on live swap app — wallet-drain risk)")):
+            for (u,) in conn.execute("SELECT direct_apply_url FROM jobs WHERE direct_apply_url LIKE ?", (pat,)).fetchall():
+                conn.execute("INSERT OR REPLACE INTO rejected_urls (url, reason, at) VALUES (?,?,?)", (norm_url(u), why, now_utc()))
+            conn.execute("DELETE FROM jobs WHERE direct_apply_url LIKE ? AND status NOT IN ('applied','saved')", (pat,))
+        conn.commit()
+        _kv_set("manual_reject", "v1")
     if _kv_get("board_purge_fix") != "v2":                 # company-hosted board pages were wiped at start-up (bug, 2026-12-04)
         conn.execute("DELETE FROM seen_jobs WHERE (url LIKE 'https://jobs.workable.com/view/%' OR url LIKE 'https://himalayas.app/companies/%') "
                      "AND first_seen >= '2026-12-04' AND url NOT IN (SELECT direct_apply_url FROM jobs WHERE direct_apply_url IS NOT NULL)")
