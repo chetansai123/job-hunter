@@ -366,6 +366,13 @@ def init_db() -> None:
     conn.close()
 
 
+def company_hosted_board_page(url: str) -> bool:
+    """Board-domain pages that ARE the company's own posting: a role the company posted on Himalayas itself
+    (kept when no other company link exists), and Workable-hosted pages of the company's Workable posting."""
+    u = (url or "").lower()
+    return bool(re.match(r"https?://jobs\.workable\.com/view/", u) or re.match(r"https?://(?:www\.)?himalayas\.app/companies/[^/]+/jobs/", u))
+
+
 def _purge_and_migrate(conn: sqlite3.Connection) -> None:
     """Re-key old rows by exact apply URL, drop rows that break the rules, backfill seen_jobs."""
     rows = conn.execute("SELECT id, company, title, direct_apply_url, job_hash FROM jobs").fetchall()
@@ -374,7 +381,7 @@ def _purge_and_migrate(conn: sqlite3.Connection) -> None:
         if looks_like_listing(url):
             conn.execute("DELETE FROM jobs WHERE id=?", (r["id"],))
             continue
-        if is_aggregator(url):                       # board-only rows are re-vetted (direct link / e-mail) or removed
+        if is_aggregator(url) and not company_hosted_board_page(url):   # board-only rows are re-vetted (direct link / e-mail) or removed
             conn.execute("UPDATE jobs SET link_type='board' WHERE id=? AND link_type!='email'", (r["id"],))
         nu = norm_url(url)
         h = make_hash(nu)
@@ -6276,6 +6283,12 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
                      "(reason LIKE 'board-only%' OR reason LIKE 'opening date could not%')")
         conn.commit()
         _kv_set("reject_fix3", "2026-12-04-himalayas")
+    if _kv_get("board_purge_fix") != "v1":                 # company-hosted board pages were wiped at start-up (bug, 2026-12-04)
+        conn.execute("DELETE FROM seen_jobs WHERE (url LIKE 'https://jobs.workable.com/view/%' OR url LIKE 'https://himalayas.app/companies/%') "
+                     "AND first_seen >= '2026-12-04' AND url NOT IN (SELECT direct_apply_url FROM jobs)")
+        conn.commit()
+        _kv_set("board_purge_fix", "v1")
+        _kv_set("curated_judged", "[]")
     if _kv_get("reject_fix4") != "2026-12-04-senior-world":  # worldwide Senior roles with no stated years are now shown
         conn.execute("DELETE FROM rejected_urls WHERE reason LIKE 'Senior title and the JD states no years%' "
                      "OR reason LIKE 'Senior role in JD body%' OR reason LIKE 'board-only%' OR reason LIKE 'location%'")
