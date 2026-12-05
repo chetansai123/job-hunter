@@ -771,7 +771,7 @@ _AI_TITLE = re.compile(
     r"\b(?:gen(?:erative)?[\s-]?ai|a\.?i\.?|llm|ml|ai\s*/\s*ml|ml\s*/\s*ai|agentic(?:[\s-]ai)?|ai[\s-]agents?|conversational ai|nlp)"
     r"(?![\s-]+(?:native|first|powered|assisted|enabled|augmented|driven))[\s-]+(?:[a-z.+]+[\s-]+){0,2}?(?:engineer|developer|specialist|scientist|architect|researcher)\b|"
     r"\b(?:engineer|developer)\b[^|,]{0,12}[\s(\-–,]+(?:gen(?:erative)?[\s-]?ai|ai\s*/\s*ml|llm|ml|agentic ai)\b(?![\s-]+(?:tools|assisted|native))|"
-    r"prompt engineer|machine learning|\bmlops\b|\brag\b|\blangchain\b|\blanggraph\b|"
+    r"prompt engineer|llm engineering|\bai agents?\b|machine learning|\bmlops\b|\brag\b|\blangchain\b|\blanggraph\b|"
     r"\bgen(?:erative)?[\s-]?ai\b|\bagentic\b|\bai\s*(?:&|and)\s*(?:backend|rpa|ml|data)\b|\bai engineering\b|[-–]\s*agents?\s*$", re.I)
 # frameworks that make a JD an AI-engineering job on their own (the user named LangChain / LangGraph)
 _AI_FRAMEWORK = re.compile(r"lang[\s-]?chain|lang[\s-]?graph|lang[\s-]?smith|lang[\s-]?fuse|llama[\s-]?index|crew[\s-]?ai|\bautogen\b|"
