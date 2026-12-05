@@ -621,12 +621,12 @@ def http_get(url: str, timeout: int = 20, quiet: bool = False) -> dict | list:
         return {}
 
 
-def http_get_text(url: str, timeout: int = 20, quiet: bool = False) -> str:
+def http_get_text(url: str, timeout: int = 20, quiet: bool = False, limit: int = 1_500_000) -> str:
     hdr = {"User-Agent": BROWSER_UA, "Accept": "text/html,*/*", "Accept-Language": "en-US,en;q=0.9"} if quiet else _HEADERS
     req = urllib.request.Request(url, headers=hdr)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read(1_500_000).decode("utf-8", errors="replace")
+            return r.read(limit).decode("utf-8", errors="replace")
     except Exception as e:
         if not quiet:
             print(f"  [GET-text ✗] {url[:80]} → {e}")
@@ -761,7 +761,7 @@ def stack_hits(text: str, rules: dict) -> list[str]:
 
 _ROLE_WORDS = re.compile(
     r"\b(software|developer|programmer|full[\s-]?stack|front[\s-]?end|back[\s-]?end|mern|sde|swe|"
-    r"react|node(?:\.?js)?|javascript|typescript|next\.?js|web|product engineer|founding engineer|"
+    r"react|node(?:\.?js)?|javascript|typescript|next\.?js|python|fastapi|web|product engineer|founding engineer|"
     r"application engineer|ui engineer|api engineer|platform engineer|"
     r"(?:applied |gen(?:erative)? )?ai (?:software |product |application |applications |full[\s-]?stack )?engineer|"
     r"llm (?:application |app )?engineer|(?:software|product|founding|full[\s-]?stack) builder)\b", re.I)    # judged on the JD's stack
@@ -770,7 +770,7 @@ _ROLE_WORDS = re.compile(
 _NEGATIVE_TITLE = [
     # niche platforms / non-software roles that slipped through (2026-11-29 audit)
     "siebel", "pl/sql", "plsql", "avaloq", "uv developer", "universe developer", "nc programmer", "cnc",
-    "test specialist", "tester", "software test", "spark developer", "big data", "integration developer",
+    "test specialist", "tester", "software test", "spark developer", "pyspark", "big data", "integration developer",
     "data scientist", "data analyst", "devops", "sre", "site reliability",
     "machine learning", "ml engineer", "quality assurance", "test engineer",
     "security engineer", "sales", "solutions engineer", "support engineer", "customer",
@@ -1394,7 +1394,7 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
     # the stack must be confirmed (rule 2). A frontend / full-stack / web title is a JS role by nature, so it stays
     # even when the page hides the stack (JS-rendered career sites such as Eightfold); unreadable pages never get here
     if not _hits(S.get("core", []), full) and not re.search(r"front[\s-]?end|full[\s-]?stack|\bweb\b|\bui\b|mern|mean stack|react|node", t):
-        return False, "No JS / TS stack in the JD", {}
+        return False, "No JS / TS / Python stack in the JD", {}
     # Java rule (user, 2026-11-26): plain Java is fine, but NOT Java full-stack roles and NOT anything Spring-based.
     if re.search(r"java\s*(?:/|\+|&|and)?\s*(?:react\s*)?full[\s-]?stack|java\s*fullstack|full[\s-]?stack[\s\-–(:/,]*java\b|java\s*(?:/|\+|&|and)\s*react|react\s*(?:/|\+|&|and)\s*java", t):
         return False, "Java full-stack role (Spring-based — not your stack)", {}
@@ -1411,8 +1411,10 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
         blocked.append("spring")
     b_title = _hits(blocked, t)
     b_occ = _occurrences(blocked, b)
-    _js_core = [c for c in S.get("core", []) if c not in ("python", "java", "fastapi")]
-    core_occ = _occurrences(_js_core, b) + (core_occ - _occurrences(S.get("core", []), b) if False else 0)
+    # your stack = JS / TS / React / Node / Next.js AND Python / FastAPI (user, 2026-12-05: "I added Python, FastAPI,
+    # TypeScript, JS"); Java stays out, so it is the only core term that doesn't outweigh a blocked framework
+    _your_core = [c for c in S.get("core", []) if c != "java"]
+    core_occ = _occurrences(_your_core, b)
     if b_title and b_occ >= core_occ and not (core_title and b_occ < 2):
         return False, f"Framework outside your stack in title ('{b_title[0]}')", {}
     # one passing mention ("e.g., Java, C, C++") in a Python / plain-Java JD is not a stack mismatch
@@ -3324,7 +3326,7 @@ def _vet_post_base(p: dict, rules: dict) -> tuple[bool, str]:
     blocked = list(S.get("blocked", []))
     if re.search(r"\bjava\b", low) and re.search(r"\bspring\b", low):
         blocked.append("spring")
-    b_occ, c_occ = _occurrences(blocked, low), _occurrences([c for c in S.get("core", []) if c not in ("python", "java", "fastapi")], low)
+    b_occ, c_occ = _occurrences(blocked, low), _occurrences([c for c in S.get("core", []) if c != "java"], low)
     if b_occ and b_occ >= max(c_occ, 1):
         return False, "stack outside yours (" + ", ".join(_hits(blocked, low)[:2]) + ")"
     generic = re.search(r"\b(software|full[\s-]?stack|front[\s-]?end|back[\s-]?end|web|application|product) (?:engineer|developer)|"
@@ -4733,6 +4735,44 @@ def zoho_jobs(token: str) -> list[dict] | None:
     return None
 
 
+_ZOHO_PAGE = re.compile(r"/jobs/Careers/\d{10,}", re.I)      # Zoho Recruit career site (zohorecruit.* or a custom domain)
+
+
+def _zoho_page_job(url: str) -> dict | None:
+    """A Zoho Recruit job page renders through JavaScript: its readable text is script code, and the real posting
+    sits in `jobs = JSON.parse('…')`. → {jd, date, location} for the job id in the URL, or None."""
+    page = http_get_text(url, 25, quiet=True, limit=6_000_000) or ""   # the job JSON sits near the end of a ~1.7 MB page
+    m = re.search(r"jobs = JSON\.parse\('(.*?)'\);", page, re.S)
+    if not m:
+        return None
+    def _unjs(s: str) -> str:
+        return re.sub(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)",
+                      lambda e: chr(int(e.group(1)[1:], 16)) if e.group(1)[0] in "xu" and len(e.group(1)) > 1 else e.group(1), s)
+    try:
+        jobs = json.loads(_unjs(m.group(1)))
+    except ValueError:
+        return None
+    jid = _ZOHO_PAGE.search(url).group(0).rsplit("/", 1)[1]
+    j = next((x for x in jobs if str(x.get("id")) == jid), jobs[0] if len(jobs) == 1 else None)
+    if not j:
+        return None
+    raw = (j.get("Date_Opened") or "").strip()
+    date = ""
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y"):
+        try:
+            date = datetime.strptime(raw, fmt).strftime("%Y-%m-%d")
+            break
+        except ValueError:
+            continue
+    loc = ", ".join(x for x in (j.get("City"), j.get("State"), j.get("Country")) if x)
+    if str(j.get("Remote_Job", "")).lower() == "true":
+        loc = (loc + " / Remote").strip(" /")
+    jd = _html_to_text(j.get("Job_Description") or "")
+    head = " · ".join(f"{k.replace('_', ' ')}: {j[k]}" for k in ("Posting_Title", "Job_Type", "Work_Experience", "Salary")
+                      if j.get(k))
+    return {"jd": (head + "\n\n" + jd).strip(), "date": date, "location": loc}
+
+
 _ATS_LIST_CACHE: dict[tuple[str, str], tuple[float, list | None]] = {}
 
 
@@ -5237,6 +5277,14 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
             _POSTED_CACHE.setdefault(url, d["first_published"][:10])
         if txt:
             jd = _html_to_text(htmllib.unescape(txt))
+    if len(jd) < 300 and _ZOHO_PAGE.search(url):
+        zj = _zoho_page_job(url)                             # page text is only script code; the job sits in embedded JSON
+        if zj:
+            jd = zj["jd"]
+            if zj["date"]:
+                _POSTED_CACHE[url] = zj["date"]              # the job system's own "date opened" beats any board's crawl date
+            if zj["location"]:
+                job["location"] = zj["location"]
     if len(jd) < 300 or job.get("need_fetch"):
         md, links = _fetch_page(url)
         if len(jd) < 300:
@@ -6306,6 +6354,12 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
                      "OR reason LIKE 'Senior role in JD body%' OR reason LIKE 'board-only%' OR reason LIKE 'location%'")
         conn.commit()
         _kv_set("reject_fix4", "2026-12-04-senior-world")
+    if _kv_get("reject_fix5") != "2026-12-05-python":     # Python / FastAPI now count as your stack; Zoho pages now readable
+        conn.execute("DELETE FROM rejected_urls WHERE reason LIKE 'No JS / TS stack%' OR reason LIKE 'JD built on a stack outside yours%' "
+                     "OR reason LIKE 'stack outside yours%' OR reason LIKE 'Framework outside your stack%' "
+                     "OR reason LIKE 'opening date could not%' OR url LIKE '%/jobs/Careers/%'")
+        conn.commit()
+        _kv_set("reject_fix5", "2026-12-05-python")
     if _kv_get("reject_fix2") != "2026-12-02-remote":     # remote / title / senior / Java rules fixed today: judge again
         conn.execute("DELETE FROM rejected_urls")
         conn.commit()
