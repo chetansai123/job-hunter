@@ -763,8 +763,42 @@ _ROLE_WORDS = re.compile(
     r"\b(software|developer|programmer|full[\s-]?stack|front[\s-]?end|back[\s-]?end|mern|sde|swe|"
     r"react|node(?:\.?js)?|javascript|typescript|next\.?js|python|fastapi|web|product engineer|founding engineer|"
     r"application engineer|ui engineer|api engineer|platform engineer|"
-    r"(?:applied |gen(?:erative)? )?ai (?:software |product |application |applications |full[\s-]?stack )?engineer|"
-    r"llm (?:application |app )?engineer|(?:software|product|founding|full[\s-]?stack) builder)\b", re.I)    # judged on the JD's stack
+    r"(?:software|product|founding|full[\s-]?stack) builder)\b", re.I)    # judged on the JD's stack
+
+# AI / ML engineering roles are not yours (user, 2026-12-05: "I use AI … with tools like Claude, Codex, OpenAI … I'm not
+# an AI engineer who does AI, ML"). A web role that calls an LLM API is fine; a role built on an AI stack is not.
+_AI_TITLE = re.compile(
+    r"\b(?:gen(?:erative)?[\s-]?ai|a\.?i\.?|llm|ml|ai\s*/\s*ml|ml\s*/\s*ai|agentic(?:[\s-]ai)?|ai[\s-]agents?|conversational ai|nlp)"
+    r"(?![\s-]+(?:native|first|powered|assisted|enabled|augmented|driven))[\s-]+(?:[a-z.+]+[\s-]+){0,2}?(?:engineer|developer|specialist|scientist|architect|researcher)\b|"
+    r"\b(?:engineer|developer)\b[^|,]{0,12}[\s(\-–,]+(?:gen(?:erative)?[\s-]?ai|ai\s*/\s*ml|llm|ml|agentic ai)\b(?![\s-]+(?:tools|assisted|native))|"
+    r"prompt engineer|machine learning|\bmlops\b|\brag\b|\blangchain\b|\blanggraph\b", re.I)
+# frameworks that make a JD an AI-engineering job on their own (the user named LangChain / LangGraph)
+_AI_FRAMEWORK = re.compile(r"lang[\s-]?chain|lang[\s-]?graph|lang[\s-]?smith|lang[\s-]?fuse|llama[\s-]?index|crew[\s-]?ai|\bautogen\b|"
+                           r"\bhaystack\b|\bdspy\b|semantic kernel|\bpydantic[\s-]?ai\b|openai agents sdk|\bmastra\b", re.I)
+# ML-stack terms: two or more different ones = the job is building AI/ML, not using it
+_AI_STACK = re.compile(r"pytorch|tensorflow|\bkeras\b|hugging[\s-]?face|scikit[\s-]?learn|\bsklearn\b|fine[\s-]?tun|\bmlops\b|"
+                       r"\brag\b|retrieval[\s-]augmented|vector (?:db|database|store|search)s?|\bpinecone\b|\bweaviate\b|\bqdrant\b|"
+                       r"\bmilvus\b|chroma ?db|\bfaiss\b|pgvector|\bembeddings?\b|model training|train(?:ing)? (?:ml |llm )?models|"
+                       r"prompt engineering|\bvllm\b|\bollama\b", re.I)          # skills, not domain words a company blurb uses
+
+
+def ai_engineering_reason(title: str, body: str) -> str:
+    """Why a role is AI / ML engineering rather than web development ('' when it isn't)."""
+    m = _AI_TITLE.search(title or "")
+    if m:
+        return f"AI / ML engineering role (title: '{m.group(0).strip()}')"
+    m = _AI_FRAMEWORK.search(body or "")
+    if m:
+        return f"AI-engineering stack in the JD ({m.group(0).strip()})"
+    found = []
+    for m in _AI_STACK.finditer(body or ""):
+        k = re.sub(r"[\s-]+", " ", m.group(0).lower().strip())
+        k = {"retrieval augmented": "rag", "embedding": "embeddings"}.get(k, k)
+        if k not in found:
+            found.append(k)
+    if len(found) >= 2:
+        return f"AI / ML-engineering JD ({', '.join(found[:3])})"
+    return ""
 
 # Titles that are clearly a different discipline. (Stack is NOT checked on titles.)
 _NEGATIVE_TITLE = [
@@ -1124,6 +1158,9 @@ def passes_hard_filters(title: str, company: str, url: str, body: str, rules: di
         return False, f"Not a full-stack / frontend / backend / SDE role ('{off.group(0).strip()}')"
     if _ADMIN_TITLE.search(t):
         return False, "Admin / IT-support role, not development"
+    ai = ai_engineering_reason(title, "")
+    if ai:
+        return False, ai
     if re.search(r"react[\s-]?native", t) and not re.search(r"full[\s-]?stack|front[\s-]?end|\bweb\b|\bnode", t):
         return False, "React Native / mobile role"
     if re.search(r"\banalyst\b", t) and not re.search(r"programmer analyst|developer|engineer|\bsde\b", t):
@@ -1421,6 +1458,9 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
     _lone = b_occ == 1 and _occurrences(["python", "java", "fastapi"], b) >= 2 and not re.search(r"django|flask|spring|hibernate", b)
     if not core_title and not _lone and ((b_occ >= 2 and b_occ >= core_occ) or (b_occ >= 1 and core_occ == 0)):
         return False, f"JD built on a stack outside yours ({', '.join(_hits(blocked, b)[:2])})", {}
+    ai = ai_engineering_reason(t, b)
+    if ai:
+        return False, ai, {}
 
     # ── experience: the JD's MINIMUM must be <= 3 ──
     stmts = parse_experience(jd or "")
@@ -3329,6 +3369,9 @@ def _vet_post_base(p: dict, rules: dict) -> tuple[bool, str]:
     b_occ, c_occ = _occurrences(blocked, low), _occurrences([c for c in S.get("core", []) if c != "java"], low)
     if b_occ and b_occ >= max(c_occ, 1):
         return False, "stack outside yours (" + ", ".join(_hits(blocked, low)[:2]) + ")"
+    ai = ai_engineering_reason(head, low)
+    if ai:
+        return False, ai
     generic = re.search(r"\b(software|full[\s-]?stack|front[\s-]?end|back[\s-]?end|web|application|product) (?:engineer|developer)|"
                         r"\bsde\b|\bsoftware development\b|\bfounding engineer|\bfull[\s-]?stack\b", head)
     if not core and not generic:
