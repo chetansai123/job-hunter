@@ -4349,7 +4349,7 @@ def import_board_datasets(conn: sqlite3.Connection) -> int:
 
 
 _TOKEN_PACK = BASE_DIR / "data" / "board_tokens.json.gz"
-_TOKEN_PACK_VERSION = "2026-11-27"
+_TOKEN_PACK_VERSION = "2026-12-05"
 _BAD_WD_SITES = {"robots.txt", "en", "es", "fr", "de", "wday", "en-us", "login", "jobs"}
 
 
