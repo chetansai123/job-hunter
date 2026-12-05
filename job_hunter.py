@@ -783,8 +783,16 @@ _AI_STACK = re.compile(r"pytorch|tensorflow|\bkeras\b|hugging[\s-]?face|scikit[\
                        r"prompt engineering|\bvllm\b|\bollama\b", re.I)          # skills, not domain words a company blurb uses
 
 
+_WEB_ROLE_TITLE = re.compile(r"full[\s-]?stack|front[\s-]?end|back[\s-]?end|\bweb\b|react(?![\s-]?native)|\bnode|"
+                             r"javascript|typescript|next\.?js|\bmern\b|\bui\b|fast[\s-]?api|\bapi\b", re.I)
+
+
 def ai_engineering_reason(title: str, body: str) -> str:
     """Why a role is AI / ML engineering rather than web development ('' when it isn't)."""
+    # Full-stack / frontend / backend roles that build AI features ARE yours (user, 2026-12-06: "FullStack AI engineer
+    # is my domain"): only pure AI / ML engineer roles are out. The usual stack check still applies to them.
+    if _WEB_ROLE_TITLE.search(title or ""):
+        return ""
     m = _AI_TITLE.search(title or "")
     if m:
         return f"AI / ML engineering role (title: '{m.group(0).strip()}')"
@@ -6398,6 +6406,10 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
                      "OR reason LIKE 'Senior role in JD body%' OR reason LIKE 'board-only%' OR reason LIKE 'location%'")
         conn.commit()
         _kv_set("reject_fix4", "2026-12-04-senior-world")
+    if _kv_get("reject_fix6") != "2026-12-06-fullstack-ai":   # full-stack / backend AI roles are yours after all
+        conn.execute("DELETE FROM rejected_urls WHERE reason LIKE 'AI / ML%' OR reason LIKE 'AI-engineering stack%'")
+        conn.commit()
+        _kv_set("reject_fix6", "2026-12-06-fullstack-ai")
     if _kv_get("reject_fix5") != "2026-12-05-python":     # Python / FastAPI now count as your stack; Zoho pages now readable
         conn.execute("DELETE FROM rejected_urls WHERE reason LIKE 'No JS / TS stack%' OR reason LIKE 'JD built on a stack outside yours%' "
                      "OR reason LIKE 'stack outside yours%' OR reason LIKE 'Framework outside your stack%' "
