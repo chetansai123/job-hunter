@@ -3522,6 +3522,14 @@ LI_SEARCH_PHRASES = [
 ]
 
 
+LI_EXTRA_PHRASES = [                                   # backend / Python / FastAPI are your stack too (2026-12-05)
+    '"hiring" "backend developer" python OR fastapi', '"hiring" "python developer" fastapi', '"hiring" "backend engineer" node OR python',
+    '"hiring" "full stack" "python" react', '"we are hiring" "SDE" india', '"hiring" "software engineer" "1-3 years"',
+    '"hiring" "frontend engineer" "next.js"', '"immediate joiners" "full stack developer"', '"hiring" "react" "years of experience" founder',
+    '"my team is hiring" "full stack"', '"we\'re hiring" "backend" node', '"hiring" "software developer" bangalore OR hyderabad OR remote',
+]
+
+
 def _search_post_urls(query: str) -> list[str]:
     out: list[str] = []
     try:
@@ -3614,14 +3622,18 @@ def collect_linkedin_search(rules: dict) -> list[dict]:
     if not (SERPER_API_KEY or TAVILY_API_KEY) and os.environ.get("DDG_FALLBACK", "1") != "1":
         return []
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    if _kv_get("li_search_day") == today:             # the phrases only change daily: repeating them re-finds the same posts
+    forced = SCAN_MODE == "posts"                     # the posts-only run started by hand: search now
+    if _kv_get("li_search_day") == today and not forced:   # the phrases only change daily: repeating them re-finds the same posts
         print("[linkedin-search] already searched today, skipped")
         return []
-    if not serper_scan_ok("linkedin-search"):
+    if not forced and not serper_scan_ok("linkedin-search"):
         return []
+    # founder / recruiter posts were found by only 6 searches a day (user, 2026-12-06: "many opportunities in my feed were
+    # not on our posts page"): ~30 a day from the full phrase list, rotating daily (≈900 Serper searches a month)
+    allp = list(dict.fromkeys(LI_SEARCH_PHRASES + GN_TERMS + LI_EXTRA_PHRASES))
     day = datetime.now().toordinal()
-    n = int(os.environ.get("LI_SEARCH_QUERIES", "6"))
-    phrases = [LI_SEARCH_PHRASES[(day * n + i) % len(LI_SEARCH_PHRASES)] for i in range(n)]      # rotate through the list daily
+    n = min(int(os.environ.get("LI_SEARCH_QUERIES", "30")), len(allp))
+    phrases = [allp[(day * n + i) % len(allp)] for i in range(n)]      # rotate through the list daily
     conn = get_db()
     known = {r[0] for r in conn.execute("SELECT post_url FROM posts")}
     conn.close()
@@ -3636,7 +3648,7 @@ def collect_linkedin_search(rules: dict) -> list[dict]:
           f"({'Serper' if SERPER_API_KEY else 'Tavily' if TAVILY_API_KEY else 'keyless'})")
     out = []
     urls = [u for u in urls if (_post_age_days({"post_url": u}) or 0) <= POST_MAX_DAYS]
-    for u in urls[: int(os.environ.get("LI_SEARCH_FETCH", "40"))]:
+    for u in urls[: int(os.environ.get("LI_SEARCH_FETCH", "150"))]:
         p = _li_public_post(u, rules)
         if p:
             out.append(p)
@@ -9672,7 +9684,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Job Hunter v3")
     parser.add_argument("--init-db",    action="store_true")
     parser.add_argument("--scan",       action="store_true", help="Run one-off scan and exit")
-    parser.add_argument("--mode",       choices=["light", "full", "discovery"], help="With --scan: light = job APIs only, full = everything")
+    parser.add_argument("--mode",       choices=["light", "full", "discovery", "posts"], help="With --scan: light = job APIs only, full = everything")
     parser.add_argument("--serve",      action="store_true", help="Start dashboard + discovery loop")
     parser.add_argument("--export-static", metavar="DIR", help="Write the encrypted static dashboard (for Vercel) to DIR and exit")
     parser.add_argument("--discover",   action="store_true", help="Run the daily discovery step now and exit")
@@ -9717,6 +9729,15 @@ def main() -> None:
 
     if args.mode:
         globals()["SCAN_MODE"] = args.mode
+    if args.scan and args.mode == "posts":             # posts only: founder / recruiter LinkedIn posts, right now
+        conn = get_db()
+        per: dict = {}
+        added, rej = ingest_posts(conn, load_rules(), (collect_linkedin_search, collect_linkedin_gnews), per)
+        conn.commit()
+        conn.close()
+        print(f"[posts-only] found {per} → posts added: {added}")
+        print("[post rejects]", sorted(rej.items(), key=lambda x: -x[1])[:15])
+        return
     if args.scan:
         summary = run_full_scan()
         print("Scan complete:", json.dumps(summary, indent=2))

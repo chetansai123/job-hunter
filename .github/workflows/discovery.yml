@@ -17,7 +17,7 @@ on:
       mode:
         description: 'Scan mode'
         type: choice
-        options: [light, full, discovery]
+        options: [light, full, discovery, posts]
         default: full
 
 permissions:
@@ -64,7 +64,7 @@ jobs:
           ls -la jobs.db 2>/dev/null || true
 
       - name: Install Playwright browser (full scans only)
-        if: env.MODE != 'light'
+        if: env.MODE != 'light' && env.MODE != 'posts'
         run: |
           pip install --quiet playwright
           playwright install --with-deps chromium
