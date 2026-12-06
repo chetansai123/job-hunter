@@ -6650,8 +6650,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
                 collect_linkedin_gnews)
     if fc_search_available():                          # Firecrawl search only exists with a cloud key; without one it always returned 0
         post_fns += (collect_linkedin_posts,)
+    post_fns += (collect_linkedin_search,)             # founder / recruiter posts: every scan type, once a day (its own guard)
     if SCAN_MODE == "full":
-        post_fns += (collect_linkedin_companies, collect_linkedin_search)   # no Apify (user rule, 2026-12)
+        post_fns += (collect_linkedin_companies,)       # no Apify (user rule, 2026-12)
     purge_posts_once(conn)
     if _due("startups_revalidated_at", 20):            # once a day: roles must still be open on the live board
         try:
