@@ -3251,7 +3251,12 @@ def vet_post(p: dict, rules: dict) -> tuple[bool, str]:
         if _THIRD_PERSON_SHARE.search(low[:300]) and not re.search(r"\b(?:we|we're|our|my team)\b", low[:700]):
             return False, "someone else's job shared in the third person (job-feed style)"
         if not role and not own:
-            return False, "author unverifiable and the post isn't written by the hirer"
+            # LinkedIn hides profile headlines from GitHub's servers, so most authors arrive without one. A recruiter's
+            # "Hiring: React Dev | 2-4 yrs | send CV to …" is still hiring when it gives a way to apply and the author is
+            # a person with a normal audience and posting volume (job feeds have tens of thousands of followers / posts)
+            ap = p.get("_author_posts")
+            if not (_CONTACT_ROUTE.search(low) and (p.get("_followers") or 0) < 15000 and (ap is None or ap < 600)):
+                return False, "author unverifiable and the post isn't written by the hirer"
         if (p.get("_followers") or 0) >= 15000 and not re.search(r"\b(?:we|we're|our|my team)\b", low[:500]):
             return False, "large audience account sharing a job (job-feed style)"
     ok, why = _vet_post_base(p, rules)
@@ -3611,9 +3616,15 @@ def _li_public_post(url: str, rules: dict) -> dict | None:
             stats = a.get("interactionStatistic") or []
             stats = stats if isinstance(stats, list) else [stats]
             followers = max([int(x.get("userInteractionCount") or 0) for x in stats if isinstance(x, dict)] or [0])
+            # the public page has no headline, but its author card shows "5,896 followers · 82 Posts": a job feed posts thousands
+            pc = re.search(r"public-post-author-card__posts[\s\S]{0,400}?([\d,]+)\s*Posts", h)
+            author_posts = int(pc.group(1).replace(",", "")) if pc else None
+            if not followers:
+                fc = re.search(r"([\d,]+)\s*followers\s*</", h)
+                followers = int(fc.group(1).replace(",", "")) if fc else 0
             return {"source": "LinkedIn", "poster_name": unicodedata.normalize("NFKC", a.get("name", "")), "poster_role": head or "",
                     "poster_url": purl or url, "post_url": url, "post_text": body[:1800], "skills_found": _extract_skills(body, rules),
-                    "location": "", "posted_at": date, "_headline": head, "_followers": followers}
+                    "location": "", "posted_at": date, "_headline": head, "_followers": followers, "_author_posts": author_posts}
     return None
 
 
