@@ -3137,7 +3137,16 @@ def _feed_or_agency(who: str, rules: dict) -> bool:
     w = (who or "").lower()
     if not w or any(a in w for a in rules.get("staffing_filter", {}).get("it_services_allowed", [])):
         return False
-    return bool(_FEED_HEADLINE.search(w) or is_staffing_company(w, rules))
+    if _FEED_HEADLINE.search(w):
+        return True
+    # a person's headline ("Senior Technical Recruiter at Acme"): only the EMPLOYER part can make them an agency —
+    # "recruiter" is their job title, and in-house recruiters are exactly who we want (bug found 2026-12-06)
+    emp = re.split(r"\s(?:at|@)\s|\s@|@", w, maxsplit=1)
+    if len(emp) == 2:
+        return bool(is_staffing_company(emp[1].split("|")[0].strip(), rules))
+    if re.search(r"recruit|talent|\bhr\b|human resources|people", w) and not re.search(r"recruitment|staffing|placement|consult", w):
+        return False                                    # a bare job title ("Technical Recruiter | Hiring for startups")
+    return bool(is_staffing_company(w, rules))
 
 
 _SEEKER_TEXT = re.compile(r"refer me|can anyone refer|my resume|available for hire|for hire\b|open to work|#opentowork|available immediately|looking for (?:my next|a new|new) (?:role|opportunit|position|job)|"
@@ -3337,14 +3346,17 @@ def vet_post(p: dict, rules: dict) -> tuple[bool, str]:
     if src in ("LinkedIn", "X/Twitter") and role != "Company page":
         own = re.search(r"\b(?:we|we're|our|us|my team|i'm hiring|i am hiring|i'm looking|i am looking|dm me|message me|ping me|refer)\b", low[:700])
         if _THIRD_PERSON_SHARE.search(low[:300]) and not re.search(r"\b(?:we|we're|our|my team)\b", low[:700]):
-            return False, "someone else's job shared in the third person (job-feed style)"
-        if not role and not own:
-            # LinkedIn hides profile headlines from GitHub's servers, so most authors arrive without one. A recruiter's
-            # "Hiring: React Dev | 2-4 yrs | send CV to …" is still hiring when it gives a way to apply and the author is
-            # a person with a normal audience and posting volume (job feeds have tens of thousands of followers / posts)
-            ap = p.get("_author_posts")
-            if not (_CONTACT_ROUTE.search(low) and (p.get("_followers") or 0) < 15000 and (ap is None or ap < 600)):
-                return False, "author unverifiable and the post isn't written by the hirer"
+            # "UST is hiring …" from someone whose headline says they work at UST is the employer's own recruiter
+            who = re.match(r"^\W*([\w&.'\- ]{2,40}?)\s+(?:is|are)\s+(?:now\s+)?hiring\b", low[:300])
+            ck = _company_key(who.group(1)) if who else ""
+            if not (ck and len(ck) >= 2 and ck in _company_key(role)):
+                return False, "someone else's job shared in the third person (job-feed style)"
+        # unknown author (user, 2026-12-06: "if it's a genuine hiring post, give them even if the author is unknown"):
+        # no longer a reason on its own. Feeds are still caught by follower count, posting history, headline and
+        # wording checks, and a post with no way to apply is still rejected further down.
+        ap = p.get("_author_posts")
+        if not role and not own and ap is not None and ap >= 600 and not _CONTACT_ROUTE.search(low):
+            return False, "high-volume account with no way to apply (job-feed style)"
         if (p.get("_followers") or 0) >= 15000 and not re.search(r"\b(?:we|we're|our|my team)\b", low[:500]):
             return False, "large audience account sharing a job (job-feed style)"
     ok, why = _vet_post_base(p, rules)
@@ -3496,7 +3508,11 @@ def _vet_post_base(p: dict, rules: dict) -> tuple[bool, str]:
     _req = required_experience(text)
     if _req and max(x[0] for x in _req) > rules.get("experience", {}).get("max_min_years", 3):
         return False, f"requires {max(x[0] for x in _req)}+ yrs of experience"
-    if _SENIOR_HEAD.search(head) and not re.search(r"junior|\bsde[\s-]?(1|2|i|ii)\b|[123]\s*(?:-|to)\s*[34]\s*(?:years|yrs)|\b[123]\+?\s*(?:years|yrs)", low):
+    # "Senior" with a range that includes 3 yrs or less ("3-5 yrs", "2–5 years", "3+") is a real chance (user, 2026-12-06):
+    # only a senior post whose minimum is above 3, or that states no years at all, is out
+    _lows = [x[0] for x in stmts]
+    if _SENIOR_HEAD.search(head) and not re.search(r"junior|\bsde[\s-]?(1|2|i|ii)\b", low) \
+            and not (_lows and min(_lows) <= rules.get("experience", {}).get("max_min_years", 3)):
         return False, "senior-level post"
     if stmts and all((x[1] is not None and x[1] <= 1) for x in stmts):
         return False, "entry-level post"
