@@ -2882,6 +2882,94 @@ def collect_reddit_posts(rules: dict) -> list[dict]:
     return out
 
 
+def _rsc_objects(html: str, key: str) -> list[dict]:
+    """Objects stored under "key": {...} in a Next.js app-router page (the self.__next_f.push payload)."""
+    txt = "".join(json.loads('"' + m + '"') for m in re.findall(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)', html or ""))
+    # long strings are sent as separate text rows ("35:T1a4,<text>") and referenced as "$35" inside the objects
+    raw, texts = txt.encode("utf-8"), {}
+    for m in re.finditer(rb"(?:^|\n|\})([0-9a-f]{1,6}):T([0-9a-f]{1,8}),", raw):
+        start = m.end()
+        texts["$" + m.group(1).decode()] = raw[start:start + int(m.group(2), 16)].decode("utf-8", "replace")
+    dec, out = json.JSONDecoder(), []
+    for m in re.finditer(r'"' + re.escape(key) + r'":\{', txt):
+        try:
+            o = dec.raw_decode(txt, m.end() - 1)[0]
+        except ValueError:
+            continue
+        if isinstance(o, dict):
+            o = {k: (texts.get(v, v) if isinstance(v, str) and re.fullmatch(r"\$[0-9a-f]{1,6}", v) else v) for k, v in o.items()}
+        out.append(o)
+    return out
+
+
+# Aggregators of hiring posts (user, 2026-12-06: "gather all those job boards which are gathering hiring posts from
+# LinkedIn, X, Reddit … so we keep finding unique posts"). Each item still goes through the normal post vetting.
+_FEED_COMPANY_NAME = re.compile(r"\bjobs?\b|careers?\b|hiring|vacanc|openings|opportunit|remote ?(?:work|or)|talent ?(?:hub|pool)|"
+                                r"community|freelanc|recruit|staffing|placement|consult", re.I)
+
+
+def _aggregated_post(platform: str, author: str, headline: str, author_type: str, author_url: str, post_url: str, text: str,
+                     date: str, location: str, company: str, rules: dict) -> dict | None:
+    """Common shape for posts read from an aggregator. Company pages must be the hiring company itself."""
+    if not (post_url and text):
+        return None
+    src = "X/Twitter" if platform.lower() in ("x", "twitter") or "twitter.com/" in post_url or "x.com/" in post_url else "LinkedIn"
+    fol = re.search(r"([\d,]+)\s*followers", headline or "")
+    followers = int(fol.group(1).replace(",", "")) if fol else 0
+    if author_type == "company":
+        if _FEED_COMPANY_NAME.search(author or ""):
+            return None                                 # "OpenJobs", "Careers Page Official", "… Community": a job feed
+        if company and _company_key(company) and _company_key(company) not in _company_key(author or "") \
+                and _company_key(author or "") not in _company_key(company):
+            return None                                 # a page sharing another company's opening
+        role = "Company page"
+    else:
+        role = headline or ""
+    return {"source": src, "poster_name": author or "", "poster_role": role, "poster_url": (author_url or "").split("?")[0],
+            "post_url": post_url.split("?")[0], "post_text": unicodedata.normalize("NFKC", text)[:1800],
+            "skills_found": _extract_skills(text, rules), "location": location or "", "posted_at": (date or "")[:10],
+            "_headline": role or None, "_followers": followers}
+
+
+def collect_jobboardpage(rules: dict) -> list[dict]:
+    """jobboardpage.com — public feed of LinkedIn / X hiring posts with the original post link and the author's headline.
+    India + remote engineering posts of the last 7 days, newest first; stops paging at posts already stored."""
+    if SCAN_MODE != "posts" and not _due("jobboardpage_at", 6):
+        return []
+    conn = get_db()
+    known = {r[0] for r in conn.execute("SELECT post_url FROM posts")}
+    conn.close()
+    out, seen, pages = [], set(), 0
+    for base in ({"location": "India", "role": "Engineering", "time": "7d"}, {"remote": "true", "role": "Engineering", "time": "7d"}):
+        for pg in range(1, int(os.environ.get("JBP_PAGES", "25")) + 1):
+            h = http_get_text("https://jobboardpage.com/?" + urllib.parse.urlencode({**base, "page": pg}), 30, quiet=True)
+            pages += 1
+            items = _rsc_objects(h, "post")
+            if not items:
+                break
+            fresh = 0
+            for it in items:
+                u = (it.get("post_url") or "").split("?")[0]
+                if not u or u in seen:
+                    continue
+                seen.add(u)
+                if u in known:
+                    continue
+                fresh += 1
+                p = _aggregated_post(it.get("source_platform", ""), it.get("author_name", ""), it.get("author_headline", ""),
+                                     it.get("author_type", ""), it.get("author_url", ""), u, it.get("content", ""),
+                                     it.get("posted_at", ""), it.get("location_raw") or it.get("location_country") or "",
+                                     it.get("company_name") or "", rules)
+                if p:
+                    out.append(p)
+            if not fresh and pg > 2:
+                break                                   # newest first: a page of known posts means the rest is known too
+            time.sleep(1.2)
+    _kv_set("jobboardpage_at", now_utc())
+    print(f"[jobboardpage] {pages} pages → {len(seen)} posts, {len(out)} new from people / hiring companies")
+    return out
+
+
 def collect_onlyhiring(rules: dict) -> list[dict]:
     """onlyhiring (a free public feed of AI-checked Reddit [Hiring] posts, incl. subs we don't poll): it gives the post ids;
     the full text and author come from arctic-shift, so every post goes through the same Reddit vetting."""
@@ -3633,7 +3721,7 @@ def collect_linkedin_search(rules: dict) -> list[dict]:
     if not (SERPER_API_KEY or TAVILY_API_KEY) and os.environ.get("DDG_FALLBACK", "1") != "1":
         return []
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    forced = SCAN_MODE == "posts"                     # the posts-only run started by hand: search now
+    forced = SCAN_MODE == "posts" and os.environ.get("LI_SEARCH_FORCE") == "1"   # re-search today only when asked
     if _kv_get("li_search_day") == today and not forced:   # the phrases only change daily: repeating them re-finds the same posts
         print("[linkedin-search] already searched today, skipped")
         return []
@@ -6661,7 +6749,7 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
                 collect_linkedin_gnews)
     if fc_search_available():                          # Firecrawl search only exists with a cloud key; without one it always returned 0
         post_fns += (collect_linkedin_posts,)
-    post_fns += (collect_linkedin_search,)             # founder / recruiter posts: every scan type, once a day (its own guard)
+    post_fns += (collect_linkedin_search, collect_jobboardpage)   # founder / recruiter posts; each has its own time guard
     if SCAN_MODE == "full":
         post_fns += (collect_linkedin_companies,)       # no Apify (user rule, 2026-12)
     purge_posts_once(conn)
@@ -9692,6 +9780,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 # ─────────────────────────── entry point ────────────────────────────────────
 
+def POSTS_ONLY_FNS() -> tuple:
+    """Collectors for the posts-only run: aggregators of hiring posts first, then the LinkedIn searches."""
+    return (collect_jobboardpage, collect_linkedin_search, collect_linkedin_gnews)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Job Hunter v3")
     parser.add_argument("--init-db",    action="store_true")
@@ -9744,7 +9837,7 @@ def main() -> None:
     if args.scan and args.mode == "posts":             # posts only: founder / recruiter LinkedIn posts, right now
         conn = get_db()
         per: dict = {}
-        added, rej = ingest_posts(conn, load_rules(), (collect_linkedin_search, collect_linkedin_gnews), per)
+        added, rej = ingest_posts(conn, load_rules(), POSTS_ONLY_FNS(), per)
         conn.commit()
         conn.close()
         print(f"[posts-only] found {per} → posts added: {added}")
