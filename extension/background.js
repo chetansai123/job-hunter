@@ -9,9 +9,17 @@ async function enc(obj, pass) {                           // same format as the 
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, new TextEncoder().encode(JSON.stringify(obj))));
   return JSON.stringify({ v: 1, iter, salt: b64(salt), iv: b64(iv), ct: b64(ct) });
 }
+async function viaMac(posts) {                             // the Job Hunter helper on this Mac (uses the Mac's GitHub login)
+  try {
+    const r = await fetch('http://127.0.0.1:47321/save', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-JH': '1' },
+                                                           body: JSON.stringify({ posts }) });
+    const d = await r.json(); return d && d.ok ? { ok: true } : { ok: false, error: (d && d.error) || 'Mac helper answered ' + r.status };
+  } catch (e) { return null; }                             // helper not running: try the token route
+}
 async function send(posts) {
+  const mac = await viaMac(posts); if (mac) return mac;
   const { token, key, repo } = await chrome.storage.local.get(['token', 'key', 'repo']);
-  if (!token || !key) { chrome.runtime.openOptionsPage(); return { ok: false, error: 'Set up the extension first (the page that just opened).' }; }
+  if (!token || !key) return { ok: false, error: "The Job Hunter helper on your Mac isn't running. Ask Claude to restart it." };
   const payload = await enc({ z: await gz(JSON.stringify({ v: 1, posts })) }, key);
   const req = ('ext-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)).toLowerCase();
   const r = await fetch(`https://api.github.com/repos/${repo || 'chetansai123/job-hunter'}/actions/workflows/sync.yml/dispatches`, {
