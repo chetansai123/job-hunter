@@ -2970,6 +2970,108 @@ def collect_jobboardpage(rules: dict) -> list[dict]:
     return out
 
 
+def _ago_date(txt: str) -> str:
+    """'2h' / '3d' / '45m' / '1w' → ISO date."""
+    m = re.match(r"\s*(\d+)\s*([mhdw])", txt or "")
+    if not m:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    n, u = int(m.group(1)), m.group(2)
+    delta = {"m": timedelta(minutes=n), "h": timedelta(hours=n), "d": timedelta(days=n), "w": timedelta(weeks=n)}[u]
+    return (datetime.now(timezone.utc) - delta).strftime("%Y-%m-%d")
+
+
+def collect_hiringfeed(rules: dict) -> list[dict]:
+    """hiringfeed.app — public feed of X hiring posts by the people hiring (original tweet link, role, company, stack, place)."""
+    if SCAN_MODE != "posts" and not _due("hiringfeed_at", 6):
+        return []
+    conn = get_db()
+    known = {r[0] for r in conn.execute("SELECT post_url FROM posts")}
+    conn.close()
+    out, seen = [], set()
+    views = [f"/?role=engineering&stack={st}&t=7d" for st in ("react", "node", "typescript", "javascript", "python")] + \
+            ["/?role=engineering&level=junior&t=7d", "/?role=engineering&level=mid&t=7d", "/?role=engineering&loc=remote&t=7d"]
+    for v in views:
+        h = http_get_text("https://www.hiringfeed.app" + v, 30, quiet=True, limit=3_000_000)
+        for pid, art in re.findall(r'<article[^>]*data-post="(\d+)"[^>]*>(.*?)</article>', h or "", re.S):
+            st = re.search(r'href="(https://x\.com/([A-Za-z0-9_]+)/status/\d+)"', art)
+            if not st or st.group(1) in seen:
+                continue
+            u = st.group(1)
+            seen.add(u)
+            if u in known:
+                continue
+            def _t(rx):
+                m = re.search(rx, art, re.S)
+                return htmllib.unescape(re.sub(r"<[^>]+>", "", m.group(1))).strip() if m else ""
+            title = _t(r'class="post-title[^"]*">(.*?)<span')
+            company = _t(r'aria-describedby="company-\d+"[^>]*>(.*?)</span>')
+            facts = [htmllib.unescape(re.sub(r"<[^>]+>", "", x)).strip() for x in re.findall(r"<li>(.*?)</li>", art, re.S)]
+            body = _t(r'class="quote-text[^"]*">(.*?)</div>')
+            author = _t(r'class="post-author[^"]*"[^>]*>(.*?)</a>') or st.group(2)
+            text = f"{body}\n\nRole: {title}" + (f" · {company}" if company else "") + (f"\nDetails: {' · '.join(facts)}" if facts else "")
+            p = _aggregated_post("x", author, "", "person", f"https://x.com/{st.group(2)}", u, text,
+                                 _ago_date(_t(r'class="term-gutter[^"]*">(.*?)</div>')), facts[0] if facts else "", company, rules)
+            if p:
+                out.append(p)
+        time.sleep(1.5)
+    _kv_set("hiringfeed_at", now_utc())
+    print(f"[hiringfeed] {len(views)} views → {len(seen)} X posts, {len(out)} new")
+    return out
+
+
+def _li_activity_date(url: str) -> str:
+    """LinkedIn activity ids carry their creation time: id >> 22 = milliseconds since 1970."""
+    m = re.search(r"activity[-:](\d{16,20})", url or "")
+    if not m:
+        return ""
+    try:
+        return datetime.fromtimestamp((int(m.group(1)) >> 22) / 1000, timezone.utc).strftime("%Y-%m-%d")
+    except (ValueError, OverflowError, OSError):
+        return ""
+
+
+_LI_HIRING_SLUG = re.compile(r"hiring|wearehiring|nowhiring|job|opening|vacanc|career|recruit|developer|engineer|react|node|"
+                             r"fullstack|full-stack|frontend|backend|javascript|typescript|nextjs|mern|python|sde", re.I)
+
+
+def collect_li_related(rules: dict) -> list[dict]:
+    """Every public LinkedIn post page lists "More Relevant Posts". Starting from fresh hiring posts we already accepted,
+    follow those links (hiring-looking ones from the last 14 days) to reach posts no search returned."""
+    if SCAN_MODE != "posts" and not _due("li_related_at", 3):
+        return []
+    conn = get_db()
+    known = {r[0] for r in conn.execute("SELECT post_url FROM posts")}
+    seeds = [r[0] for r in conn.execute("SELECT post_url FROM posts WHERE source='LinkedIn' AND post_url LIKE '%linkedin.com/posts/%' "
+                                        "ORDER BY created_at DESC LIMIT ?", (int(os.environ.get("LI_RELATED_SEEDS", "15")),))]
+    conn.close()
+    queue, seen_u, out = list(seeds), set(seeds), []
+    fetched, cap = 0, int(os.environ.get("LI_RELATED_FETCH", "160"))
+    while queue and fetched < cap:
+        u = queue.pop(0)
+        time.sleep(1.2)
+        h = http_get_text(u, 25, quiet=True)
+        fetched += 1
+        if not h:
+            continue
+        for link in re.findall(r'href="(https://(?:[a-z]{2,3}\.)?linkedin\.com/posts/[^"?#]+)', h):
+            link = re.sub(r"^https://[a-z]{2,3}\.linkedin", "https://www.linkedin", link)
+            if link in seen_u or link in known:
+                continue
+            seen_u.add(link)
+            d = _li_activity_date(link)
+            if not _LI_HIRING_SLUG.search(link.rsplit("/", 1)[-1]) or (d and (days_ago(d) or 0) > 14):
+                continue
+            queue.append(link)
+        if u not in seeds:                               # a new post: read it like any searched one (same page)
+            p = _li_public_post(u, rules, h)
+            if p:
+                p["posted_at"] = p.get("posted_at") or _li_activity_date(u)
+                out.append(p)
+    _kv_set("li_related_at", now_utc())
+    print(f"[linkedin-related] {len(seeds)} seed posts → {fetched} pages read → {len(out)} new readable posts")
+    return out
+
+
 def collect_onlyhiring(rules: dict) -> list[dict]:
     """onlyhiring (a free public feed of AI-checked Reddit [Hiring] posts, incl. subs we don't poll): it gives the post ids;
     the full text and author come from arctic-shift, so every post goes through the same Reddit vetting."""
@@ -3697,9 +3799,10 @@ def _li_headline(profile_url: str) -> str | None:
     return head
 
 
-def _li_public_post(url: str, rules: dict) -> dict | None:
-    time.sleep(1.2)
-    h = http_get_text(url, 25, quiet=True)
+def _li_public_post(url: str, rules: dict, h: str | None = None) -> dict | None:
+    if h is None:
+        time.sleep(1.2)
+        h = http_get_text(url, 25, quiet=True)
     if not h:
         return None
     for m in re.finditer(r'<script type="application/ld\+json">(.*?)</script>', h, re.S):
@@ -3888,17 +3991,26 @@ def _gn_decode(gids: list[str]) -> dict[str, str]:
 def collect_linkedin_gnews(rules: dict) -> list[dict]:
     """LinkedIn hiring posts found through Google News RSS. Light scans: a rotating slice of the terms, last 24 h.
     Full scans: every term, both editions, last 3 days. Items already looked at are never fetched again (gn_seen)."""
-    full = SCAN_MODE == "full"
+    full = SCAN_MODE in ("full", "posts")
     n = len(GN_TERMS) if full else int(os.environ.get("GN_TERMS_LIGHT", "12"))
     turn = int(_kv_get("gn_turn") or 0)
     terms = GN_TERMS if full else [GN_TERMS[(turn * n + i) % len(GN_TERMS)] for i in range(n)]
     _kv_set("gn_turn", str(turn + 1))
-    window = os.environ.get("GN_WINDOW", "3d" if full else "1d")
+    window = os.environ.get("GN_WINDOW", "7d" if SCAN_MODE == "posts" else "3d" if full else "1d")
     editions = _GN_EDITIONS if full else (_GN_EDITIONS[turn % 2],)
     conn = get_db()
     seen_g = {r[0] for r in conn.execute("SELECT gid FROM gn_seen")}
     known = {r[0] for r in conn.execute("SELECT post_url FROM posts")}
+    # good items not decoded yet wait here between runs (2026-12-06: the ~150 RSS calls used to come FIRST and use up
+    # Google's patience, so 0 got decoded). Now the queue is decoded first, while this runner's IP is fresh.
+    conn.execute("CREATE TABLE IF NOT EXISTS gn_queue (gid TEXT PRIMARY KEY, title TEXT, date TEXT)")
+    conn.execute("DELETE FROM gn_queue WHERE date < ?", ((datetime.now(timezone.utc) - timedelta(days=POST_MAX_DAYS)).strftime("%Y-%m-%d"),))
+    queued = [{"gid": g, "title": t, "date": d} for g, t, d in
+              conn.execute("SELECT gid, title, date FROM gn_queue ORDER BY date DESC LIMIT 200") if g not in seen_g]
+    conn.commit()
     conn.close()
+    cap = int(os.environ.get("GN_DECODE_MAX", "60" if full else "40"))
+    pre = _gn_decode([it["gid"] for it in queued[:cap]]) if queued else {}
     items: dict[str, dict] = {}
     raw = 0
     sites = _GN_SITES if full else (_GN_SITES[(turn // 2) % 2],)
@@ -3912,13 +4024,19 @@ def collect_linkedin_gnews(rules: dict) -> list[dict]:
             time.sleep(1.0)
     fresh = [it for it in items.values() if (days_ago(it["date"]) or 0) <= POST_MAX_DAYS]
     good = [it for it in fresh if _gn_title_ok(it["title"], rules)]
-    cap = int(os.environ.get("GN_DECODE_MAX", "60" if full else "40"))   # Google answers 429 after ~65 decodes in a row
-    todo = sorted(good, key=lambda it: it["date"], reverse=True)[:cap]
-    urls = _gn_decode([it["gid"] for it in todo]) if todo else {}
+    left = max(0, cap - len(pre))                      # Google answers 429 after ~65 decodes in a row
+    newest = sorted(good, key=lambda it: it["date"], reverse=True)
+    urls = dict(pre)
+    if left and not _GN_429[0]:
+        urls.update(_gn_decode([it["gid"] for it in newest[:left]]))
+    todo = [it for it in queued if it["gid"] in pre] + [it for it in newest if it["gid"] in urls]
     stamp = now_utc()
     conn = get_db()
     done = {it["gid"] for it in items.values() if it not in good} | set(urls)      # title-rejected items are settled too
     conn.executemany("INSERT OR IGNORE INTO gn_seen (gid, url, at) VALUES (?,?,?)", [(g, urls.get(g, ""), stamp) for g in done])
+    conn.executemany("INSERT OR IGNORE INTO gn_queue (gid, title, date) VALUES (?,?,?)",
+                     [(it["gid"], it["title"], it["date"]) for it in newest if it["gid"] not in urls])
+    conn.executemany("DELETE FROM gn_queue WHERE gid=?", [(g,) for g in urls])
     conn.commit()
     conn.close()
     out = []
@@ -3930,8 +4048,8 @@ def collect_linkedin_gnews(rules: dict) -> list[dict]:
         if p:
             p["posted_at"] = p.get("posted_at") or it["date"]
             out.append(p)
-    print(f"[google-news] {len(terms)} terms × {len(editions)} edition(s) × {len(sites)} site form(s), when:{window} → {raw} items, {len(items)} new, "
-          f"{len(good)} pass the title check → {len(urls)} decoded → {len(out)} readable LinkedIn posts"
+    print(f"[google-news] queue {len(queued)} → {len(pre)} decoded first; {len(terms)} terms × {len(editions)} edition(s) × {len(sites)} site form(s), "
+          f"when:{window} → {raw} items, {len(items)} new, {len(good)} pass the title check → {len(urls)} decoded in all → {len(out)} readable LinkedIn posts"
           + (" (stopped early: rate-limited)" if _GN_429[0] else ""))
     return out
 
@@ -6765,7 +6883,7 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
                 collect_linkedin_gnews)
     if fc_search_available():                          # Firecrawl search only exists with a cloud key; without one it always returned 0
         post_fns += (collect_linkedin_posts,)
-    post_fns += (collect_linkedin_search, collect_jobboardpage)   # founder / recruiter posts; each has its own time guard
+    post_fns += (collect_linkedin_search, collect_jobboardpage, collect_hiringfeed, collect_li_related)   # own time guards
     if SCAN_MODE == "full":
         post_fns += (collect_linkedin_companies,)       # no Apify (user rule, 2026-12)
     purge_posts_once(conn)
@@ -9798,7 +9916,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 def POSTS_ONLY_FNS() -> tuple:
     """Collectors for the posts-only run: aggregators of hiring posts first, then the LinkedIn searches."""
-    return (collect_jobboardpage, collect_linkedin_search, collect_linkedin_gnews)
+    return (collect_jobboardpage, collect_hiringfeed, collect_linkedin_search, collect_linkedin_gnews, collect_li_related)
 
 
 def main() -> None:
