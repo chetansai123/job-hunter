@@ -3506,7 +3506,13 @@ def _li_item_to_post(it: dict, rules: dict) -> dict | None:
 
 
 # ── LinkedIn posts via FREE search APIs (no Apify): find post URLs → read the PUBLIC post page (no login) ──
-SERPER_API_KEY = os.environ.get("SERPER_API_KEY", "")     # serper.dev — 2,500 free searches, no card
+# serper.dev — 2,500 free searches per account, no card. Several accounts (user, 2026-12-06: "keep using one API key …
+# when the credits ran out, switch to another"): SERPER_API_KEY first, then SERPER_API_KEY_2, _3 (or a comma list in
+# SERPER_API_KEYS). serper_balance() picks the first key that still has SERPER_SCAN_FLOOR searches left.
+_SERPER_KEYS = list(dict.fromkeys(k.strip() for k in [os.environ.get("SERPER_API_KEY", ""), os.environ.get("SERPER_API_KEY_2", ""),
+                                                      os.environ.get("SERPER_API_KEY_3", "")]
+                                  + os.environ.get("SERPER_API_KEYS", "").split(",") if k.strip()))
+SERPER_API_KEY = _SERPER_KEYS[0] if _SERPER_KEYS else ""
 TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "")     # tavily.com — 1,000 free searches / month, no card
 LI_SEARCH_PHRASES = [
     '"we are hiring" "react developer"', '"hiring" "full stack developer" "node.js"', '"hiring" "typescript" "react" engineer',
@@ -5076,18 +5082,31 @@ _SERPER_GATE_NOTED: set = set()
 
 
 def serper_balance() -> int | None:
-    """Serper credits left (one free /account call, cached for the rest of this run). None = unknown."""
+    """Serper credits left on the key this run uses (free /account calls, cached for the rest of this run). None = unknown.
+    With several keys, the first that still has SERPER_SCAN_FLOOR searches becomes SERPER_API_KEY for the whole run;
+    when every key is under the floor, the one with the most searches left is used."""
+    global SERPER_API_KEY
     if not SERPER_API_KEY:
         return None
     if not _SERPER_BALANCE:
-        bal = None
-        try:
-            req = urllib.request.Request("https://google.serper.dev/account", headers={"X-API-KEY": SERPER_API_KEY})
-            with urllib.request.urlopen(req, timeout=15) as r:
-                bal = int(json.loads(r.read().decode()).get("balance"))
-        except Exception:
-            bal = None
-        _SERPER_BALANCE.append(bal)
+        best = None                                     # (index, key, balance)
+        for i, key in enumerate(_SERPER_KEYS):
+            try:
+                req = urllib.request.Request("https://google.serper.dev/account", headers={"X-API-KEY": key})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    bal = int(json.loads(r.read().decode()).get("balance"))
+            except Exception:
+                continue                                # unreadable / revoked key: try the next one
+            if best is None or bal > best[2]:
+                best = (i, key, bal)
+            if bal >= SERPER_SCAN_FLOOR:
+                best = (i, key, bal)
+                break
+        if best:
+            SERPER_API_KEY = best[1]
+            if len(_SERPER_KEYS) > 1:                   # index and count only: the logs of this public repo are public
+                print(f"[serper] using key {best[0] + 1} of {len(_SERPER_KEYS)} ({best[2]} searches left)")
+        _SERPER_BALANCE.append(best[2] if best else None)
     return _SERPER_BALANCE[0]
 
 
@@ -9666,6 +9685,8 @@ def main() -> None:
     parser.add_argument("--host",       default=SERVE_HOST,
                         help="Bind host (use 0.0.0.0 for cloud/public access)")
     args = parser.parse_args()
+    if len(_SERPER_KEYS) > 1:
+        serper_balance()                                # choose the Serper account with credits before anything searches
 
     if args.compose_run:
         compose_run(args.compose_run)
