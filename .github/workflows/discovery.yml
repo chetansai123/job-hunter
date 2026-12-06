@@ -44,6 +44,8 @@ jobs:
       TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
       DASH_PASSWORD: ${{ secrets.DASH_PASSWORD }}
       EXCLUDE_COMPANIES: ${{ secrets.EXCLUDE_COMPANIES }}
+      COMPOSE_KEY: ${{ secrets.COMPOSE_KEY }}         # reads the encrypted post inbox (posts you saved / the Mac found)
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -93,7 +95,9 @@ jobs:
       - name: Scan (${{ env.MODE }})
         id: scan
         timeout-minutes: 50            # a slow scan stops here, so the steps below still save what it found
-        run: python -u job_hunter.py --scan --mode "$MODE"
+        run: |
+          pip install --quiet cryptography || true
+          python -u job_hunter.py --scan --mode "$MODE"
 
       - name: Publish database to the data branch
         if: (success() || failure()) && (steps.scan.outcome == 'success' || steps.scan.outcome == 'failure')   # also after a timed-out scan

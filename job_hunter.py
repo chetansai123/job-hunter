@@ -6201,7 +6201,7 @@ def ingest_posts(conn: sqlite3.Connection, rules: dict, fns, per_source: dict | 
                     head = post["poster_role"]
                 if ok_post and head and re.search(r"open to (?:new )?(?:opportunit|work|roles)|looking for (?:new |my next )?(?:opportunit|role|job)|seeking (?:new )?(?:opportunit|role)", head.lower()):
                     ok_post, why = False, "author is a job-seeker"
-                if ok_post and head is not None and not _POSTER_TITLE.search(head):
+                if ok_post and head is not None and not _POSTER_TITLE.search(head) and not post.get("_user_saw"):
                     ok_post, why = False, "author is not a founder / recruiter / engineer"
                 if ok_post and head is not None and _feed_or_agency(head, rules):
                     ok_post, why = False, "job-feed / agency author"
@@ -6883,7 +6883,7 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
                 collect_linkedin_gnews)
     if fc_search_available():                          # Firecrawl search only exists with a cloud key; without one it always returned 0
         post_fns += (collect_linkedin_posts,)
-    post_fns += (collect_linkedin_search, collect_jobboardpage, collect_hiringfeed, collect_li_related)   # own time guards
+    post_fns = (collect_inbox,) + post_fns + (collect_linkedin_search, collect_jobboardpage, collect_hiringfeed, collect_li_related)
     if SCAN_MODE == "full":
         post_fns += (collect_linkedin_companies,)       # no Apify (user rule, 2026-12)
     purge_posts_once(conn)
@@ -8266,6 +8266,8 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
 .cmp-cloud button{background:#0b57d0;border-radius:18px;justify-self:start;}
 .cmp-cloud label{display:grid;gap:3px;font-size:11px;color:#5f6368;} .cmp-cloud code{background:#e8eaed;padding:1px 5px;border-radius:4px;}
 @media (max-width:640px){ .cmp-ctx{grid-template-columns:1fr;} }
+.capbox{margin:8px 0 12px;padding:10px 12px;border:1px dashed var(--border,#999);border-radius:8px;line-height:1.6}
+.capbox .bm{display:inline-block;padding:2px 10px;border-radius:6px;background:#0a66c2;color:#fff!important;font-weight:600;text-decoration:none;cursor:grab}
 </style>
 </head>
 <body>
@@ -8408,6 +8410,11 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
       <option value="deleted">Deleted</option>
     </select>
   </div>
+  <div class="sub capbox" id="capBox" style="display:none">📥 <b>Save hiring posts from your own LinkedIn / X feed:</b>
+    drag <a id="jhBm" class="bm" href="#" onclick="alert('Drag this button to your bookmarks bar, then click it while you scroll LinkedIn or X.');return false">💼 Save hiring posts</a>
+    to your bookmarks bar. While scrolling LinkedIn (your feed, or a posts search like <i>hiring react developer</i> → Posts → Past week) or X,
+    click it: the hiring posts on your screen are sent here, checked with the same filters, and show up within about 30 minutes.
+    <span id="capNote"></span></div>
   <div class="grid" id="posts"><div class="loader">Loading posts…</div></div>
 </div>
 
@@ -8884,7 +8891,7 @@ function cloudReady(){ return IS_STATIC && !!localStorage.getItem('jh_gh_token')
 function saveCloudSetup(){
   const t=document.getElementById('cmpGhTok').value.trim(), k=document.getElementById('cmpKey').value.trim();
   if(t) localStorage.setItem('jh_gh_token',t); if(k) localStorage.setItem('jh_compose_key',k);
-  document.getElementById('cmpCloud').className='cmp-cloud'; syncNow();
+  document.getElementById('cmpCloud').className='cmp-cloud'; syncNow(); importFromHash();
   openCompose(CMP.type,CMP.id,true);
 }
 function toggleCloudSetup(){ const c=document.getElementById('cmpCloud'); c.className=c.className.includes('show')?'cmp-cloud':'cmp-cloud show';
@@ -9035,7 +9042,7 @@ function saveSync(){
   const t=document.getElementById('syGhTok').value.trim(), k=document.getElementById('syKey').value.trim();
   if(t) localStorage.setItem('jh_gh_token',t); if(k) localStorage.setItem('jh_compose_key',k);
   if(!cloudReady()){ document.getElementById('syMsg').textContent='Both the GitHub token and the compose key are needed.'; return; }
-  closeSync(); syncNow();
+  closeSync(); syncNow(); importFromHash();
 }
 function setupLink(){ return location.origin+location.pathname+'#setup='+encodeURIComponent(btoa(JSON.stringify({t:localStorage.getItem('jh_gh_token'),k:localStorage.getItem('jh_compose_key')}))); }
 async function copySetupLink(){
@@ -9310,9 +9317,100 @@ async function triggerAutoScan(){
   watchScan();
 }
 
+
+/* ── Save hiring posts from your own screen (bookmarklet) ──────────────────────────────────────────────────────────
+   The bookmark runs on LinkedIn / X in YOUR browser: it reads the hiring posts already on screen (no scrolling, no
+   requests of its own) and opens this dashboard with them packed in the #fragment, which browsers never send to any
+   server. The dashboard encrypts them with your compose key and hands them to the "Dashboard sync" workflow, which
+   queues them for the next scan; the scan checks each one like any other post. */
+async function bmMain(DASH){
+  const host=location.hostname, onLI=/(^|\.)linkedin\.com$/.test(host), onX=/(^|\.)(x|twitter)\.com$/.test(host);
+  if(!onLI && !onX){ alert('Open LinkedIn (your feed or a posts search) or X first, then click this bookmark.'); return; }
+  const HIRE=/hiring|we'?re looking|we are looking|looking for (?:a|an)\b|join (?:our|my) team|open (?:role|position)|opening|vacanc|send (?:your |me )?(?:cv|resume)|share (?:your )?(?:cv|resume)|drop (?:your )?(?:cv|resume)|apply|referral|immediate joiner|notice period/i;
+  const T=el=>el?(el.innerText||'').trim():'', first=(el,sels)=>{ for(const q of sels){ const x=el.querySelector(q); if(x&&T(x)) return x; } return null; };
+  const posts=[], seen=new Set();
+  if(onLI){
+    for(const b of document.querySelectorAll('button')){ const t=(b.innerText||b.getAttribute('aria-label')||'').trim().toLowerCase();
+      if(b.offsetParent && t.length<30 && /(^|…|\s)(see )?more$|see more/.test(t)) { try{ b.click(); }catch(e){} } }
+    await new Promise(r=>setTimeout(r,700));
+    const URN=/urn:li:(?:activity|share|ugcPost):\d{15,22}/g, best=new Map();
+    for(const el of document.querySelectorAll('[data-urn],[data-id],.feed-shared-update-v2,[role="article"],[data-view-name="feed-full-update"]')){
+      const own=((el.getAttribute('data-urn')||'')+' '+(el.getAttribute('data-id')||'')).match(URN);
+      let urn=own?own[0]:null;
+      if(!urn){ const all=new Set((el.outerHTML.slice(0,400000).match(URN)||[])); if(!all.size||all.size>3) continue; urn=[...all][0]; }
+      const len=T(el).length; if(len<40) continue;
+      const cur=best.get(urn); if(!cur || len>cur.len) best.set(urn,{el,len});
+    }
+    for(const [urn,{el}] of best){
+      if(/\bPromoted\b/.test(T(el).slice(0,300))) continue;
+      const txtEl=first(el,['.update-components-text','.feed-shared-update-v2__description','.feed-shared-inline-show-more-text','[data-view-name="feed-commentary"]','[data-test-id="main-feed-activity-card__commentary"]']);
+      const text=T(txtEl)||T(el); if(!HIRE.test(text)) continue;
+      const actor=el.querySelector('a[href*="/in/"],a[href*="/company/"]');
+      let name=T(first(el,['.update-components-actor__title span[aria-hidden="true"]','.update-components-actor__name span[aria-hidden="true"]','.update-components-actor__title','.update-components-actor__name']))||(actor?(T(actor)||actor.getAttribute('aria-label')||''):'');
+      let head=T(first(el,['.update-components-actor__description span[aria-hidden="true"]','.update-components-actor__description']));
+      if(!head && name){ const L=T(el).split('\n').map(s=>s.trim()).filter(Boolean), i=L.indexOf(name.split('\n')[0]);
+        if(i>=0) head=(L.slice(i+1).find(x=>x!==name && !/^•|^\d+\s*(?:[smhdw]|mo|yr)\b|^Follow$|^Promoted$|^View/.test(x))||''); }
+      const u='https://www.linkedin.com/feed/update/'+urn+'/'; if(seen.has(u)) continue; seen.add(u);
+      posts.push({u, n:name.split('\n')[0].replace(/^View\s+|’s\s+profile.*$/g,'').slice(0,120), h:head.split('\n')[0].slice(0,200),
+                  a:actor?actor.href.split('?')[0]:'', t:text.slice(0,3500), s:'LinkedIn', o:'you'});
+    }
+  } else {
+    for(const art of document.querySelectorAll('article[data-testid="tweet"], article')){
+      const link=[...art.querySelectorAll('a[href*="/status/"]')].map(a=>a.href.split('?')[0]).find(h=>/\/status\/\d+$/.test(h)); if(!link) continue;
+      const text=T(art.querySelector('[data-testid="tweetText"]'))||T(art); if(!HIRE.test(text) || seen.has(link)) continue; seen.add(link);
+      const un=T(art.querySelector('[data-testid="User-Name"]')).split('\n'), handle=(link.match(/(?:x|twitter)\.com\/([^/]+)\/status/)||[])[1]||'';
+      posts.push({u:link.replace('twitter.com','x.com'), n:un[0]||handle, h:'', a:handle?'https://x.com/'+handle:'', t:text.slice(0,3500), s:'X/Twitter', o:'you'});
+    }
+  }
+  const note=msg=>{ const d=document.createElement('div'); d.textContent=msg;
+    d.style.cssText='position:fixed;z-index:2147483647;right:20px;bottom:20px;max-width:360px;background:#111;color:#fff;padding:12px 16px;border-radius:10px;font:14px system-ui;box-shadow:0 4px 20px rgba(0,0,0,.4)';
+    document.body.appendChild(d); setTimeout(()=>d.remove(),6000); };
+  if(!posts.length){ note('No hiring posts on screen yet. Scroll a bit (or search posts for "hiring react developer") and click again.'); return; }
+  const gz=new Uint8Array(await new Response(new Blob([JSON.stringify({v:1,posts})]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+  let bin=''; for(let i=0;i<gz.length;i+=0x8000) bin+=String.fromCharCode.apply(null,gz.subarray(i,i+0x8000));
+  const url=DASH+'#import='+btoa(bin).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+  const w=window.open(url,'jh_dashboard');
+  if(w) note('✓ '+posts.length+' hiring post'+(posts.length>1?'s':'')+' sent to your job dashboard tab.');
+  else if(confirm('Your browser blocked the dashboard tab. Open it here instead? ('+posts.length+' hiring posts)')) location.href=url;
+}
+function bmInit(){
+  const box=document.getElementById('capBox'), a=document.getElementById('jhBm'); if(!box||!a) return;
+  if(!IS_STATIC){ box.style.display='none'; return; }
+  box.style.display='';
+  a.href='javascript:'+encodeURIComponent('('+bmMain.toString()+')('+JSON.stringify(location.origin+location.pathname)+')');
+}
+function capNote(msg){ const n=document.getElementById('capNote'); if(n) n.innerHTML='<br>'+msg; }
+async function inboxPush(posts){                       // encrypted, split so each workflow input stays under GitHub's size limit
+  const enc=await syncEncode({v:1,posts});
+  if(enc.length>60000 && posts.length>1){ const h=Math.ceil(posts.length/2); return (await inboxPush(posts.slice(0,h)))+(await inboxPush(posts.slice(h))); }
+  const req=('in-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,8)).toLowerCase();
+  const r=await gh(`/repos/${ghRepo()}/actions/workflows/sync.yml/dispatches`,{method:'POST',body:JSON.stringify({ref:'main',inputs:{req,payload:enc}})});
+  if(r.status!==204) throw ghErr(r,'send the saved posts');
+  return posts.length;
+}
+async function importFromHash(){
+  const h=location.hash||'';
+  if(h.startsWith('#import=')){ try{ sessionStorage.setItem('jh_import',h.slice(8)); }catch(e){}
+    history.replaceState(null,'',location.pathname+location.search); }
+  let b=''; try{ b=sessionStorage.getItem('jh_import')||''; }catch(e){}
+  if(!b || !IS_STATIC) return;
+  switchTab('posts');
+  if(!cloudReady()){ capNote('⚠️ Posts are waiting to be saved: set up <a onclick="openSync()">Sync</a> in this browser first (the same GitHub token + compose key as your other device), then reload.'); return; }
+  try{
+    const bin=atob(b.replace(/-/g,'+').replace(/_/g,'/'));
+    const txt=await new Response(new Blob([Uint8Array.from(bin,c=>c.charCodeAt(0))]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+    const posts=(JSON.parse(txt).posts||[]).filter(p=>p && p.u && p.t);
+    capNote(`⏳ Sending ${posts.length} saved post${posts.length===1?'':'s'}…`);
+    const n=await inboxPush(posts);
+    sessionStorage.removeItem('jh_import');
+    capNote(`✅ ${n} hiring post${n===1?'':'s'} saved. The next scan (within about 30 minutes) checks them with your filters and adds the ones that fit to this tab.`);
+  }catch(e){ capNote('⚠️ Could not save the posts: '+esc(String(e && e.message || e))+' — click the bookmark again on LinkedIn to retry.'); }
+}
 { let t0=''; try{ t0=(location.hash||'').slice(1)||localStorage.getItem('jh_tab')||''; }catch(e){}
+  if(t0.startsWith('import=')) t0='posts';
   if(['jobs','remote','posts','startups'].includes(t0)) switchTab(t0); }      // a refresh stays on the tab you were on
 refresh();
+bmInit(); importFromHash();
 pollScan().then(r=>{ if(r) watchScan(); });
 setInterval(()=>{ if(!scanTimer) refresh(); }, 60000);   // auto-refresh so new jobs show up without a reload
 </script>
@@ -9628,6 +9726,118 @@ def sync_merge(a: dict, b: dict) -> dict:
     return {"v": 1, "m": m, "o": o[:2000], "r": r}
 
 
+INBOX_PATH = "inbox/posts.json"         # on the `compose` branch; hiring posts you saved (bookmarklet) or the Mac found
+
+
+def _compose_rw(path: str, mutate, key: str, repo: str, gh_token: str, message: str) -> list | None:
+    """Read an encrypted list file on the `compose` branch, apply mutate(list) → list, write it back (retries on a race).
+    Returns the list as it was read (before mutate), or None when it could not be read / written."""
+    import base64, gzip as _gz
+    api = f"https://api.github.com/repos/{repo}/contents/{path}"
+    H = {"Authorization": f"Bearer {gh_token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    for attempt in range(6):
+        sha, cur = None, []
+        try:
+            with urllib.request.urlopen(urllib.request.Request(api + "?ref=compose", headers=H), timeout=30) as r:
+                f = json.loads(r.read().decode())
+            sha = f["sha"]
+            raw = base64.b64decode(f["content"]) if f.get("content") else b""
+            if not raw and f.get("download_url"):
+                with urllib.request.urlopen(f["download_url"], timeout=30) as r2:
+                    raw = r2.read()
+            got = _sync_open(_decrypt_payload(json.loads(raw.decode()), key)) if raw.strip() else {}
+            cur = list(got.get("items") or [])
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                print(f"[inbox] read failed: {e.code}"); time.sleep(3); continue
+        except Exception as e:
+            print(f"[inbox] stored file unreadable ({type(e).__name__}); starting fresh")
+        new = mutate(list(cur))
+        if new == cur and sha:
+            return cur                                   # nothing to change
+        blob = _encrypt_payload({"z": base64.b64encode(_gz.compress(json.dumps({"items": new}).encode())).decode()}, key)
+        body = {"message": message, "branch": "compose", "content": base64.b64encode(json.dumps(blob).encode()).decode()}
+        if sha:
+            body["sha"] = sha
+        try:
+            req = urllib.request.Request(api, data=json.dumps(body).encode(), method="PUT", headers={**H, "Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=30).close()
+            return cur
+        except urllib.error.HTTPError as e:
+            print(f"[inbox] write race ({e.code}), retrying"); time.sleep(2 + attempt * 2)
+    return None
+
+
+def _inbox_env() -> tuple[str, str, str]:
+    return os.environ.get("COMPOSE_KEY", ""), os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GH_TOKEN", "")
+
+
+def collect_inbox(rules: dict) -> list[dict]:
+    """Hiring posts waiting in the inbox — saved from your own LinkedIn / X screen with the dashboard's bookmarklet, or
+    found by the Mac's Google News job. Each still goes through the normal vetting. Empties what it read."""
+    key, repo, tok = _inbox_env()
+    if not (key and repo and tok):
+        return []
+    taken: list = []
+
+    def take(items):
+        taken.extend(items)
+        return []
+    if _compose_rw(INBOX_PATH, take, key, repo, tok, "inbox: read by scan") is None:
+        return []
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    out, seen = [], set()
+    for it in taken:
+        u = (it.get("u") or "").split("?")[0]
+        text = (it.get("t") or "").strip()
+        if not u or not text or u in seen:
+            continue
+        seen.add(u)
+        au = (it.get("a") or "").split("?")[0]
+        src = it.get("s") or ("X/Twitter" if re.search(r"//(?:www\.)?(?:x|twitter)\.com/", u) else "LinkedIn")
+        role = "Company page" if "/company/" in au else (it.get("h") or "").strip()
+        out.append({"source": src, "poster_name": (it.get("n") or "").strip(), "poster_role": role, "poster_url": au,
+                    "post_url": u, "post_text": unicodedata.normalize("NFKC", text)[:1800], "skills_found": _extract_skills(text, rules),
+                    "location": "", "posted_at": (it.get("d") or _li_activity_date(u) or today)[:10],
+                    "_headline": role or None, "_followers": int(it.get("f") or 0), "_user_saw": it.get("o") == "you"})
+    print(f"[inbox] {len(taken)} saved posts read ({sum(1 for p in out if p['_user_saw'])} from your screen, "
+          f"{sum(1 for p in out if not p['_user_saw'])} from the Mac)")
+    return out
+
+
+def inbox_submit(items: list[dict]) -> int:
+    """(Mac) send posts to the cloud inbox through the 'Dashboard sync' workflow, encrypted with COMPOSE_KEY."""
+    import base64, gzip as _gz, subprocess
+    key = os.environ.get("COMPOSE_KEY", "")
+    if not key or not items:
+        return 0
+    repo = os.environ.get("JH_REPO", "")
+    if not repo:
+        try:
+            remote = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "remote", "get-url", "origin"],
+                                    capture_output=True, text=True, timeout=20).stdout.strip()
+            repo = re.search(r"github\.com[:/]([^/]+/[^/.\s]+)", remote).group(1)
+        except Exception:
+            print("[inbox] could not read the GitHub repo (set JH_REPO)"); return 0
+    sent = 0
+
+    def push(chunk):
+        nonlocal sent
+        blob = json.dumps(_encrypt_payload({"z": base64.b64encode(_gz.compress(json.dumps({"v": 1, "posts": chunk}).encode())).decode()}, key))
+        if len(blob) > 60000 and len(chunk) > 1:
+            h = len(chunk) // 2
+            push(chunk[:h]); push(chunk[h:]); return
+        req = (datetime.now().strftime("%y%m%d%H%M%S") + "-" + os.urandom(3).hex())
+        r = subprocess.run(["gh", "api", "-X", "POST", f"repos/{repo}/actions/workflows/sync.yml/dispatches", "-f", "ref=main",
+                            "-f", f"inputs[req]=mac-{req}", "-f", f"inputs[payload]={blob}"], capture_output=True, text=True, timeout=60)
+        if r.returncode == 0:
+            sent += len(chunk)
+        else:
+            print(f"[inbox] dispatch failed: {(r.stderr or r.stdout)[:160]}")
+    push(items)
+    return sent
+
+
 def sync_store_run() -> int:
     """GitHub Actions entry point (sync.yml): merge one encrypted batch of dashboard changes into sync/state.json.
     Uses the workflow's own token, so the browser's GitHub token never needs write access. Retries on a race."""
@@ -9638,6 +9848,15 @@ def sync_store_run() -> int:
         delta = _sync_open(_decrypt_payload(json.loads(payload), key))
     except Exception:
         print("could not decrypt the batch (different compose key?)"); return 1
+    if isinstance(delta, dict) and isinstance(delta.get("posts"), list):      # saved hiring posts → the scan's inbox
+        add = [x for x in delta["posts"] if isinstance(x, dict) and x.get("u")]
+
+        def append(items):
+            have = {i.get("u") for i in items}
+            return (items + [x for x in add if x.get("u") not in have])[-3000:]
+        ok = _compose_rw(INBOX_PATH, append, key, repo, gh_token, "inbox: saved posts") is not None
+        print(f"inbox: {len(add)} posts queued" if ok else "inbox: write failed")
+        return 0 if ok else 1
     api = f"https://api.github.com/repos/{repo}/contents/{SYNC_PATH}"
     H = {"Authorization": f"Bearer {gh_token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
     for attempt in range(6):
@@ -9916,7 +10135,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 def POSTS_ONLY_FNS() -> tuple:
     """Collectors for the posts-only run: aggregators of hiring posts first, then the LinkedIn searches."""
-    return (collect_jobboardpage, collect_hiringfeed, collect_linkedin_search, collect_linkedin_gnews, collect_li_related)
+    return (collect_inbox, collect_jobboardpage, collect_hiringfeed, collect_linkedin_search, collect_linkedin_gnews, collect_li_related)
 
 
 def main() -> None:
@@ -9929,6 +10148,7 @@ def main() -> None:
     parser.add_argument("--discover",   action="store_true", help="Run the daily discovery step now and exit")
     parser.add_argument("--startups",   action="store_true", help="Collect + enrich funded startups and exit")
     parser.add_argument("--posts",      action="store_true", help="Pull + vet hiring posts only (LinkedIn via Apify) and exit")
+    parser.add_argument("--gnews-local", action="store_true", help="(Mac) Google News LinkedIn posts → the cloud post inbox")
     parser.add_argument("--compose-run", metavar="OUT", help="(GitHub Actions) run one encrypted composer request, write the result to OUT")
     parser.add_argument("--sync-store", action="store_true", help="(GitHub Actions) merge one encrypted batch of dashboard marks")
     parser.add_argument("--pack-compose-kit", action="store_true", help="Encrypt the ColdEmail rules + resume into compose/kit.enc")
@@ -9939,6 +10159,17 @@ def main() -> None:
     if len(_SERPER_KEYS) > 1:
         serper_balance()                                # choose the Serper account with credits before anything searches
 
+    if args.gnews_local:                               # (Mac, every 30 min via launchd) Google News → the cloud inbox
+        globals()["SCAN_MODE"] = "posts"
+        init_db()
+        rules = load_rules()
+        found = collect_linkedin_gnews(rules)
+        keep = [p for p in found if vet_post(p, rules)[0]]
+        items = [{"u": p["post_url"], "n": p.get("poster_name", ""), "h": p.get("poster_role", ""), "a": p.get("poster_url", ""),
+                  "t": p.get("post_text", ""), "d": p.get("posted_at", ""), "s": p.get("source", "LinkedIn"),
+                  "f": p.get("_followers") or 0, "o": "mac"} for p in keep]
+        print(f"[gnews-local] {len(found)} readable posts → {len(keep)} pass the filters → sent {inbox_submit(items)} to the cloud inbox")
+        return
     if args.compose_run:
         compose_run(args.compose_run)
         return
