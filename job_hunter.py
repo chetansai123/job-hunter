@@ -921,7 +921,9 @@ def location_ok(loc: str, rules: dict, jd: str | None = None) -> tuple[bool, str
         return False, f"Location not India-eligible: {loc}"
     if has_india:
         return True, "ok"
-    if any(p in l for p in L.get("global_ok_phrases", [])) and not re.search(r"anywhere in (?!the world)", l):
+    # whole words: "ist" (India time) must not match "Istanbul", "asia" not "Caucasian", "earth" not "Hearthstone"
+    if any(_has(p, l) if re.fullmatch(r"[a-z ]+", p) else p in l for p in L.get("global_ok_phrases", [])) \
+            and not re.search(r"anywhere in (?!the world)", l):
         return True, "ok"
     words = set(re.sub(r"[^a-z0-9]+", " ", l).split())
     if words <= _AMBIG_TOKENS:
@@ -6942,6 +6944,13 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
                      "OR reason LIKE 'Senior role in JD body%' OR reason LIKE 'board-only%' OR reason LIKE 'location%'")
         conn.commit()
         _kv_set("reject_fix4", "2026-12-04-senior-world")
+    if _kv_get("loc_fix_ist") != "2026-12-08":           # "ist" (India time) matched Istanbul / District: drop those rows once
+        bad = [r["id"] for r in conn.execute("SELECT id, location FROM jobs") if not location_ok(r["location"] or "", rules)[0]]
+        if bad:
+            conn.executemany("DELETE FROM jobs WHERE id=?", [(i,) for i in bad])
+            print(f"[fix] removed {len(bad)} stored jobs outside India (location rule fix)")
+        conn.commit()
+        _kv_set("loc_fix_ist", "2026-12-08")
     if _kv_get("reject_fix6") != "2026-12-06-fullstack-ai":   # full-stack / backend AI roles are yours after all
         conn.execute("DELETE FROM rejected_urls WHERE reason LIKE 'AI / ML%' OR reason LIKE 'AI-engineering stack%'")
         conn.commit()
