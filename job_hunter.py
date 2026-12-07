@@ -2027,6 +2027,141 @@ def collect_himalayas(rules: dict) -> list[dict]:
 
 
 # ── 5. Jobicy ────────────────────────────────────────────────────────────────
+# ── Dover job board (user, 2026-12-07): ~500 seed–Series B startup roles; Dover is the company's own hiring system,
+# so app.dover.com/apply/<company>/<job> is a direct company posting. Full JD from the public application-portal API.
+def _dover_loc(it: dict) -> str:
+    wt = (it.get("workplace_type") or "").upper()
+    names = []
+    for l in it.get("locations") or []:
+        opt = l.get("location_option") or {}
+        nm = opt.get("display_name") or l.get("name") or opt.get("country") or ""
+        if nm and nm not in names:
+            names.append(nm)
+        if (l.get("location_type") or "").upper() == "REMOTE":
+            wt = "REMOTE"
+    loc = " / ".join(names)
+    if wt == "REMOTE":
+        loc = (loc + " / Remote") if loc else "Remote"
+    return loc
+
+
+def collect_dover(rules: dict) -> list[dict]:
+    print("[dover] jobs.dover.com job board ...")
+    items, seen = [], set()
+    for off in range(0, 1200, 100):
+        d = http_get(f"https://jobs.dover.com/api/v1/job-board/jobs/?limit=100&offset={off}&ordering=recent", timeout=25, quiet=True)
+        res = (d or {}).get("results") if isinstance(d, dict) else None
+        if not res:
+            break
+        for it in res:
+            if it.get("id") not in seen:
+                seen.add(it.get("id"))
+                items.append(it)
+        if not d.get("next"):
+            break
+        time.sleep(0.5)
+    cands = []
+    for it in items:
+        cl = it.get("client") or {}
+        title, company, loc = it.get("title", ""), cl.get("name", ""), _dover_loc(it)
+        date_s = (it.get("date_posted") or "")[:10]
+        if not cl.get("slug") or not _fresh_enough(date_s, rules, loc) or not _board_ok(title, company, loc, rules):
+            continue
+        cands.append((it, cl, title, company, loc, date_s))
+
+    def jd(c):
+        dj = http_get(f"https://app.dover.com/api/v1/inbound/application-portal-job/{c[0]['id']}", timeout=20, quiet=True) or {}
+        return c, _html_to_text((dj.get("user_provided_description") or "") if isinstance(dj, dict) else "")
+    out = []
+    with ThreadPoolExecutor(4) as ex:
+        for (it, cl, title, company, loc, date_s), text in ex.map(jd, cands):
+            comp = it.get("compensation") or {}
+            sal = ""
+            if comp.get("lower_bound") and comp.get("upper_bound"):
+                sal = f"{comp.get('currency_code') or 'USD'} {int(comp['lower_bound']):,}–{int(comp['upper_bound']):,}"
+                sal += " / yr" if (comp.get("salary_range_type") or "YEARLY") == "YEARLY" else ""
+            out.append(_job(company, title, f"https://app.dover.com/apply/{cl['slug']}/{it['id']}", "dover", rules,
+                            location=loc, date=date_s, salary=sal, jd_text=text, reason="Dover job board (company's own posting)"))
+    print(f"  → {len(items)} listed → {len(out)} candidates")
+    return out
+
+
+# ── ILoveResume (user, 2026-12-07): crawls ~520 company job systems and lists roles posted in the last day, each linking
+# to the company's own posting (Greenhouse / Ashby / Workday …). Its source list also feeds our board rotation.
+_ILR_KINDS = {"greenhouse", "lever", "ashby", "smartrecruiters", "workable", "gem", "rippling", "freshteam", "pinpoint"}
+
+
+def _ilr_import_boards() -> int:
+    if not _due("ilr_boards_at", 24 * 7):
+        return 0
+    _kv_set("ilr_boards_at", now_utc())
+    d = http_get("https://iloveresume.tech/api/jobs/crawler/sources", timeout=25, quiet=True)
+    src = ((d or {}).get("sources") or []) if isinstance(d, dict) else []
+    conn = get_db()
+    n = 0
+    try:
+        for x in src:
+            kind, slug = x.get("ats_type", ""), (x.get("slug") or "").strip()
+            if not slug:
+                continue
+            if kind in _ILR_KINDS:
+                tok = slug if kind == "smartrecruiters" else slug.lower()
+                n += conn.execute("INSERT OR IGNORE INTO ats_boards (kind, token, source, added_at) VALUES (?,?,?,?)",
+                                  (kind, tok, "iloveresume", now_utc())).rowcount
+            elif kind == "workday" and slug.count("|") == 2:
+                ten, wd, site = slug.split("|")
+                n += conn.execute("INSERT OR IGNORE INTO workday_boards (host, tenant, site, source) VALUES (?,?,?,?)",
+                                  (f"{ten}.{wd}.myworkdayjobs.com", ten, site, "iloveresume")).rowcount
+            elif kind == "eightfold" and "|" in slug:
+                host, dom = slug.split("|", 1)
+                n += conn.execute("INSERT OR IGNORE INTO ats_boards (kind, token, source, added_at) VALUES (?,?,?,?)",
+                                  ("eightfold", f"https://{host.replace('https://', '')}|{dom}", "iloveresume", now_utc())).rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    return n
+
+
+def collect_iloveresume(rules: dict) -> list[dict]:
+    print("[iloveresume] roles posted in the last day ...")
+    try:
+        added = _ilr_import_boards()
+        if added:
+            print(f"  + {added} company job boards from its source list")
+    except Exception as exc:
+        print(f"  [ilr boards ✗] {exc}")
+    out, seen = [], set()
+    for body in ({"job_categories": ["engineering"], "locations": ["India"]}, {"job_categories": ["engineering"], "location": "Remote"},
+                 {"job_categories": ["engineering"]}):
+        for page in range(1, 11):
+            req = dict(body, query="", page=page, page_size=50)
+            try:
+                r = urllib.request.Request("https://iloveresume.tech/api/jobs/match", data=json.dumps(req).encode(), method="POST",
+                                           headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (Macintosh) Chrome/131"})
+                with urllib.request.urlopen(r, timeout=30) as resp:
+                    d = json.loads(resp.read().decode())
+            except Exception:
+                break
+            for m in d.get("matches") or []:
+                url = m.get("job_link") or ""
+                if not url or url in seen or is_aggregator(url):
+                    continue
+                seen.add(url)
+                title, company, loc, date_s = m.get("title", ""), m.get("company_name", ""), m.get("location", "") or "", m.get("posted_date", "")
+                lo = m.get("experience_years_min")
+                if isinstance(lo, (int, float)) and lo > 3:                 # its own parse of the JD; we still read the JD ourselves
+                    continue
+                if not _fresh_enough(date_s, rules, loc) or not _board_ok(title, company, loc, rules):
+                    continue
+                out.append(_job(company, title, url, "iloveresume", rules, location=loc, date=date_s,
+                                reason="ILoveResume (company's own posting)", **_jd_hints(url)))
+            if page >= int(d.get("total_pages") or 1):
+                break
+            time.sleep(0.4)
+    print(f"  → {len(out)} candidates")
+    return out
+
+
 def collect_jobicy(rules: dict) -> list[dict]:
     print("[jobicy] fetching API (rate-limited → sequential)...")
     urls = [f"https://jobicy.com/api/v2/remote-jobs?count=50&tag={t}{g}"
@@ -6849,6 +6984,8 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
             collect_huntyourtribe, collect_urbanodx, collect_jsguru,
             collect_remoteok, collect_remotive, collect_himalayas, collect_jobicy, collect_weworkremotely, collect_web3,
             collect_shared_sheets,       # shared Google Sheets of openings → company's own posting
+            collect_dover,               # jobs.dover.com: seed–Series B startups, Dover is their own hiring system
+            collect_iloveresume,         # iloveresume.tech: last-day roles from ~520 company job systems (direct links)
             collect_curated,             # curated_roles.json: roles found by research (direct links)
             collect_linkedin_jobs,       # LinkedIn search → the company's own careers page (light: last 24 h only)
             collect_enterprise_ats,      # Oracle HCM / Eightfold / Phenom / SuccessFactors (big companies)
@@ -7024,10 +7161,11 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     if SCAN_MODE == "full":
         post_fns += (collect_linkedin_companies,)       # no Apify (user rule, 2026-12)
     purge_posts_once(conn)
-    if _due("startups_revalidated_at", 20):            # once a day: roles must still be open on the live board
+    if _due("startups_revalidated_at", 20) or _kv_get("startups_rule") != "2026-12-07-unrelated":   # daily; and once for a new rule
         try:
             revalidate_startups(rules)
             _kv_set("startups_revalidated_at", now_utc())
+            _kv_set("startups_rule", "2026-12-07-unrelated")
         except Exception as exc:
             print(f"  [!] startup re-validation failed: {exc}")
     posts_added, post_rejects = ingest_posts(conn, rules, post_fns, per_source)
@@ -7897,6 +8035,23 @@ def company_sde_salary(company: str) -> float | None:
     return v
 
 
+# Funded companies whose business is physical / non-software (user, 2026-12-07: "only remove the unrelated ones"):
+# chips, robots, drones, satellites, IoT devices, restaurants / food brands, EVs. Consumer apps, agritech marketplaces
+# etc. stay — they hire web developers.
+_NON_SOFTWARE = re.compile(r"semiconductor|robotic|aerial vehicle|drone|spacetech|aerospace|aviation|iot\b|internet of things|"
+                           r"\bqsr\b|f&b|food ?&? ?beverage|restaurant|cleantech|electric vehicle|\bev\b|materials", re.I)
+
+
+def startup_unrelated(d: dict) -> bool:
+    """Hide only when EVERYTHING points away from you: a non-software industry, no open role on its board, no
+    engineering hiring post — and no dev role found anywhere."""
+    sector = f"{d.get('sector', '')} {d.get('subsector', '')}"
+    roles = d.get("roles") or {}
+    if re.search(r"\bapps?\b|platform|software|saas|e-?commerce|marketplace", d.get("description", "") or "", re.I):
+        return False                                   # a hardware company that also runs an app / online store
+    return bool(_NON_SOFTWARE.search(sector) and not roles.get("dev") and not roles.get("total") and not d.get("hiring_posts"))
+
+
 def startup_visible(d: dict, funded_on: str, rules: dict | None = None) -> bool:
     """User rule: show a startup only if it was funded in the last 6 months, OR it has a developer role that is OPEN RIGHT
     NOW on its OWN job board (any location — founders can be cold-mailed). Roles are re-checked against the live board
@@ -7904,6 +8059,8 @@ def startup_visible(d: dict, funded_on: str, rules: dict | None = None) -> bool:
     if d.get("source") == "layoffsandhires":
         return False
     if d.get("pay_est") is not None and d["pay_est"] < SALARY_FLOOR_EST:
+        return False
+    if startup_unrelated(d):
         return False
     if funded_on and (days_ago(funded_on) or 999) <= 183:
         return True
