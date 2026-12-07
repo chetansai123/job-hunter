@@ -2160,7 +2160,10 @@ def collect_curated(rules: dict) -> list[dict]:
 # Iris' Bengaluru sheet links to irisjobs.live, an auto-apply app with no JD or company link → never shown as the link.
 # (The micro1 / Mercor sheet the user also shared is all micro1 / Mercor listings: micro1 is an excluded platform and
 #  Mercor pages are bot-protected, so it isn't read.)
-SHARED_SHEETS = [("182mCYN2zibLJToZ3fDRYc-Ki0dFesZ0jD0EBHlsFzpk", "0", "iris")]
+# (sheet id, tab gid, kind, location the sheet's roles are in)
+# Iris' Hyderabad sheet (user, 2026-12-07): ~650 roles across 93 companies; its CSV export carries "Apply →" text, not links.
+SHARED_SHEETS = [("182mCYN2zibLJToZ3fDRYc-Ki0dFesZ0jD0EBHlsFzpk", "0", "iris", "Bengaluru, India"),
+                 ("1GdRo_4SA-61HA4hZbnZm7-bzDj0NL2hD0wP_R5opZ4k", "1637830925", "iris", "Hyderabad, India")]
 _SHEET_SKIP_LEVELS = {"internship", "director", "vp", "c-level", "principal", "lead"}
 _SHEET_DOMAINS = {"software engineering", "data & ai", "cloud, devops & security", "other roles", "internships & freshers"}
 
@@ -2171,7 +2174,7 @@ def _sheet_rows_iris(text: str) -> list[dict]:
     for r in csv.reader(io.StringIO(text)):
         for off in (0, 7):                                   # the sheet has two side-by-side tables
             x = r[off:off + 6]
-            if len(x) == 6 and x[4].startswith("http") and x[0] and x[1]:
+            if len(x) == 6 and (x[4].startswith("http") or x[4].startswith("Apply")) and x[0] and x[1] and x[0] != "Company":
                 out.append({"company": x[0].strip(), "title": x[1].strip(), "domain": x[2].strip().lower(),
                             "level": x[3].strip().lower(), "added": x[5].strip()})
     seen, uniq = set(), []
@@ -2184,16 +2187,17 @@ def _sheet_rows_iris(text: str) -> list[dict]:
 
 
 def collect_shared_sheets(rules: dict) -> list[dict]:
-    if not _due("shared_sheets_at", float(os.environ.get("SHEETS_EVERY_HOURS", "8"))):
-        return []
-    _kv_set("shared_sheets_at", now_utc())
     out = []
     budget = int(os.environ.get("SHEET_RESOLVE_MAX", "150"))   # per run; the rest next run
-    for sid, gid, kind in SHARED_SHEETS:
+    for sid, gid, kind, sheet_loc in SHARED_SHEETS:
+        gate = "shared_sheets_at" if sid.startswith("182mCYN") else f"shared_sheets_at:{sid[:12]}"   # per sheet: a new one is read at once
+        if not _due(gate, float(os.environ.get("SHEETS_EVERY_HOURS", "8"))):
+            continue
+        _kv_set(gate, now_utc())
         text = http_get_text(f"https://docs.google.com/spreadsheets/d/{sid}/export?format=csv&gid={gid}", 40, quiet=True)
         rows = _sheet_rows_iris(text or "") if kind == "iris" else []
         todo = [x for x in rows if x["level"] not in _SHEET_SKIP_LEVELS and x["domain"] in _SHEET_DOMAINS
-                and _prefilter(x["title"], x["company"], "", "Bengaluru, India", rules)]
+                and _prefilter(x["title"], x["company"], "", sheet_loc, rules)]
         conn = get_db()
         known = {r["key"]: (r["url"], r["loc"]) for r in conn.execute(
             "SELECT key, url, loc FROM sheet_resolved WHERE url != '' OR at > ?",          # unmatched: look again after a week
@@ -2227,9 +2231,9 @@ def collect_shared_sheets(rules: dict) -> list[dict]:
             if not url or is_aggregator(url):
                 continue
             n += 1
-            out.append(_job(x["company"], x["title"], url, f"sheet:{kind}", rules, location=loc or "Bengaluru, India",
+            out.append(_job(x["company"], x["title"], url, f"sheet:{kind}", rules, location=loc or sheet_loc,
                             reason=f"shared sheet ({kind}) → company posting", **_jd_hints(url)))
-        print(f"[sheets] {kind}: {len(rows)} roles → {len(todo)} pass title / level → {len(new)} looked up now → "
+        print(f"[sheets] {kind} ({sheet_loc}): {len(rows)} roles → {len(todo)} pass title / level → {len(new)} looked up now → "
               f"{n} matched to the company's own posting")
     return out
 
@@ -5179,8 +5183,15 @@ def resolve_direct(company: str, title: str, rules: dict | None = None) -> tuple
     if not want:
         return None
     want_lv = set(_LEVEL_TOKENS.findall(want))
-    for slug in _slug_candidates(company):
-        for kind in ("greenhouse", "lever", "ashby", "workable", "recruitee", "smartrecruiters", "bamboohr", "breezy", "keka", "zoho"):
+    kinds_all = ("greenhouse", "lever", "ashby", "workable", "recruitee", "smartrecruiters", "bamboohr", "breezy", "keka", "zoho")
+    slugs = [(s, kinds_all) for s in _slug_candidates(company)]
+    # global companies often keep India roles on a separate regional board (DoorDash: doordashusa vs doordashindia)
+    base = (_slug_candidates(company) or [""])[0]
+    if base:
+        slugs += [(base + "india", ("greenhouse", "lever", "ashby")), (base + "-india", ("lever", "ashby"))]
+    fallback = None                                          # a matching posting outside India: used only if no India one exists
+    for slug, kinds in slugs:
+        for kind in kinds:
             posts = _ats_postings(kind, slug)
             if not posts:
                 continue
@@ -5196,9 +5207,13 @@ def resolve_direct(company: str, title: str, rules: dict | None = None) -> tuple
                     cands.append((r, u, loc))
             if cands:
                 ok_loc = [c for c in cands if not rules or location_ok(c[2], rules)[0]]
-                pick = max(ok_loc or cands, key=lambda c: c[0])
-                return pick[1], pick[2]
-    return None
+                if ok_loc:
+                    pick = max(ok_loc, key=lambda c: c[0])
+                    return pick[1], pick[2]
+                if fallback is None:
+                    pick = max(cands, key=lambda c: c[0])
+                    fallback = (pick[1], pick[2])
+    return fallback
 
 
 _SITE_RES_CACHE: dict[tuple[str, str], tuple[str, str] | None] = {}
