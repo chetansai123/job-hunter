@@ -8279,6 +8279,7 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
     <div class="sub" id="lastScan">GitHub scans in the cloud: light every 4 h, full twice a day · only direct company links or apply-by-email are shown</div>
   </div>
   <div class="hbtns">
+    <button class="purple" onclick="openCompose('manual','')" title="Blank email: fill everything yourself; no job, post or startup is marked">✉ New email</button>
     <button class="sec" onclick="toggleScan()">+ Manual Scan</button>
     <button id="scanAllBtn" onclick="triggerAutoScan()">🔍 Scan Now</button>
     <button class="sec" onclick="syncCloud()" id="syncBtn">☁️ Sync Cloud</button>
@@ -9083,7 +9084,8 @@ async function openCompose(type,id,keep){
   const local=!!CMP_CFG.local, cloud=cloudReady();
   if(keep){ applyComposeState(local,cloud); return; }
   let d={company:'',role:'',link:'',type:'recruiter',name:'',to:'',context:''};
-  if(type==='job'){ const j=allJobs.find(x=>String(x.id)===String(id)); if(!j) return;
+  if(type==='manual'){ /* blank composer from the header: nothing is filled in and nothing gets marked after sending */ }
+  else if(type==='job'){ const j=allJobs.find(x=>String(x.id)===String(id)); if(!j) return;
     d={company:j.company,role:j.title,link:j.direct_apply_url,type:j.founder_email&&!j.apply_email?'founder':'recruiter',
        name:j.founder_email&&!j.apply_email?firstName(j.founder_name):'', to:j.apply_email||j.founder_email||'',
        context:[`${j.title} at ${j.company}`, j.location&&('Location: '+j.location), j.experience_req&&('Experience: '+j.experience_req), j.salary&&('Salary: '+j.salary), j.match_reason].filter(Boolean).join('\n')};
@@ -9127,7 +9129,7 @@ document.addEventListener('keydown',e=>{ if(e.key==='Escape' && document.getElem
 function checkRepeat(){
   const to=document.getElementById('cmpTo').value.trim().toLowerCase(), w=document.getElementById('cmpWarn');
   const prev=to && OUTREACH.find(o=>o.mode==='sent' && (o.to_email||'').toLowerCase()===to);
-  const same=outreachFor(CMP.type,CMP.id);
+  const same=CMP.type==='manual'?null:outreachFor(CMP.type,CMP.id);
   if(prev){ w.textContent=`You already emailed ${prev.to_email} on ${prev.at.slice(0,10)} ("${prev.subject}").`; w.className='cmp-warn show'; }
   else if(same){ w.textContent=`You already ${same.mode==='sent'?'emailed':'drafted an email to'} ${same.to_email} for this on ${same.at.slice(0,10)}.`; w.className='cmp-warn show'; }
   else w.className='cmp-warn';
