@@ -3124,8 +3124,8 @@ def reddit_author_is_feed(author: str) -> bool:
 
 
 # ── LinkedIn Jobs (public guest endpoint, no login) ─────────────────────────────
-_LI_KEYWORDS = ["react developer", "node.js developer", "full stack developer", "typescript developer", "next.js developer",
-                "javascript developer", "mern stack developer", "frontend developer react", "backend developer node",
+_LI_KEYWORDS = ["react developer", "node.js developer", "full stack developer", "software engineer", "software developer",
+                "typescript developer", "next.js developer", "javascript developer", "mern stack developer", "frontend developer react", "backend developer node",
                 "software engineer react", "software development engineer", "founding engineer", "react js", "nodejs",
                 "frontend engineer", "backend engineer javascript", "full stack engineer startup", "web developer react",
                 "software engineer typescript", "sde 1", "sde 2", "software engineer 2", "product engineer", "react native web"]
@@ -3158,7 +3158,7 @@ def collect_linkedin_jobs(rules: dict) -> list[dict]:
             h = ""
             for attempt in range(3):                              # LinkedIn answers 429 when hit too fast → back off
                 h = http_get_text("https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?"
-                                  f"keywords={urllib.parse.quote(k)}&location={urllib.parse.quote(loc)}&f_TPR={tpr}&f_E=2%2C3&start={start}",
+                                  f"keywords={urllib.parse.quote(k)}&location={urllib.parse.quote(loc)}&f_TPR={tpr}&f_E=2%2C3%2C4&start={start}",
                                   timeout=25, quiet=True)
                 if h:
                     break
@@ -5315,11 +5315,133 @@ def resolve_workday(company: str, title: str, rules: dict | None = None) -> tupl
     return None
 
 
-def resolve_bigco(company: str, title: str, rules: dict | None = None) -> tuple[str, str] | None:
-    """Companies with their own public job API (no ATS board): Amazon / AWS."""
-    key = _company_key(company)
-    if not (key.startswith("amazon") or key in ("aws", "amazonwebservices", "amazondevelopmentcentre")):
+_BIGCO_CACHE: dict[tuple[str, str], tuple[str, str] | None] = {}
+
+
+def _india_pick(title: str, rows, rules: dict | None) -> tuple[str, str] | None:
+    """rows = [(title, url, location)] → the same role, an India-eligible posting first."""
+    hits = [(u, loc) for t, u, loc in rows if u and _same_title(title, t)]
+    ok = [h for h in hits if not rules or location_ok(h[1], rules)[0]]
+    return (ok or hits or [None])[0]
+
+
+def resolve_apple(title: str, rules: dict | None = None) -> tuple[str, str] | None:
+    """jobs.apple.com India search: the page embeds its results (title, positionId, locations, date)."""
+    h = http_get_text("https://jobs.apple.com/en-in/search?" + urllib.parse.urlencode(
+        {"location": "india-INDC", "search": title[:100], "sort": "relevance"}), timeout=25, quiet=True)
+    m = re.search(r'__staticRouterHydrationData = JSON\.parse\(("(?:[^"\\]|\\.)*")\);', h or "")
+    if not m:
         return None
+    try:
+        data = json.loads(json.loads(m.group(1)))
+        res = (((data.get("loaderData") or {}).get("search")) or {}).get("searchResults") or []
+    except (ValueError, AttributeError):
+        return None
+    rows = []
+    for j in res:
+        url = f"https://jobs.apple.com/en-in/details/{j.get('positionId')}/{j.get('transformedPostingTitle', '')}"
+        rows.append((j.get("postingTitle", ""), url, ", ".join(l.get("name", "") for l in j.get("locations") or []) + ", India"))
+        if j.get("postDateInGMT"):
+            _POSTED_CACHE[url] = str(j["postDateInGMT"])[:10]
+    return _india_pick(title, rows, rules)
+
+
+def resolve_google(title: str, rules: dict | None = None) -> tuple[str, str] | None:
+    if not xs:
+        return None
+    recs = xs.fetch_google(title[:100], levels=("EARLY", "MID", "ADVANCED"), pages=1)
+    for r in recs:
+        if r.get("posted_date"):
+            _POSTED_CACHE[r["url"]] = r["posted_date"]
+    return _india_pick(title, [(r.get("title", ""), r.get("url", ""), r.get("location", "")) for r in recs], rules)
+
+
+def resolve_enterprise(company: str, title: str, rules: dict | None = None) -> tuple[str, str] | None:
+    """Companies on Eightfold / Phenom / SuccessFactors / Oracle HCM (Microsoft, Qualcomm, PayPal, Deloitte, HCLTech,
+    JPMorgan …) whose career site is already in ats_boards: search that site for the exact title."""
+    if not xs:
+        return None
+    key = _company_key(company)
+    if len(key) < 3:
+        return None
+    conn = get_db()
+    try:
+        boards = [(r["kind"], r["token"]) for r in conn.execute(
+            "SELECT kind, token FROM ats_boards WHERE kind IN ('eightfold','phenom','successfactors','oracle') "
+            "ORDER BY (source = 'seed') DESC, failures ASC")]                 # a busy site (429) still answers one search
+    finally:
+        conn.close()
+    names = {k: v for k, v in getattr(xs, "ORACLE_NAMES", {}).items()}
+
+    def owner(kind: str, tok: str) -> str:
+        if kind == "oracle":
+            label = tok.split(".")[0]
+            return _company_key(names.get(label, ""))
+        host = urllib.parse.urlparse(tok.split("|")[0] if "://" in tok else "https://" + tok.split("|")[0]).netloc.lower()
+        dom = tok.split("|")[1] if kind == "eightfold" and "|" in tok else host
+        parts = [p for p in re.split(r"[.\-]", dom) if p not in ("www", "jobs", "careers", "apply", "com", "in", "co", "eightfold",
+                                                                    "ai", "southasiacareers", "ta", "net", "org")]
+        return parts[0] if parts else ""
+    mine = [(k, t) for k, t in boards if owner(k, t) and (owner(k, t) == key or (len(owner(k, t)) >= 4 and key.startswith(owner(k, t))))]
+    for kind, tok in mine[:3]:
+        try:
+            if kind == "eightfold":                       # one search, backing off on 429 (Microsoft rate-limits bursts)
+                base, dom = tok.split("|")
+                recs, pos = [], None
+                for wait in (0, 4, 10):
+                    time.sleep(wait)
+                    code, txt = xs._req(f"{base}/api/pcsx/search?domain={dom}&query={urllib.parse.quote(title[:100])}"
+                                        f"&location=India&start=0", headers={"Accept": "application/json"})
+                    if code == 200:
+                        try:
+                            pos = ((json.loads(txt).get("data")) or {}).get("positions") or []
+                        except ValueError:
+                            pos = []
+                        break
+                for q in pos or []:
+                    recs.append({"title": q.get("name", ""), "url": f"{base}{q.get('positionUrl', '')}" if q.get("positionUrl") else "",
+                                 "location": " / ".join(q.get("locations") or []),
+                                 "posted_date": xs._d(q.get("postedTs") or q.get("creationTs"))})
+            elif kind == "oracle":
+                recs = xs.fetch_oracle(tok, queries=[title[:100]])
+            elif kind == "phenom":
+                recs = xs.fetch_phenom(tok, queries=(title[:100],))
+            else:
+                recs = xs.fetch_successfactors(tok, title_ok=lambda t, _w=title: _same_title(_w, t or ""))
+        except Exception:
+            continue
+        for r in recs:
+            if r.get("posted_date"):
+                _POSTED_CACHE[r["url"]] = r["posted_date"]
+        hit = _india_pick(title, [(r.get("title", ""), r.get("url", ""), r.get("location", "")) for r in recs], rules)
+        if hit:
+            return hit
+    return None
+
+
+def resolve_bigco(company: str, title: str, rules: dict | None = None) -> tuple[str, str] | None:
+    """Big companies with their own career sites instead of an ATS board: Apple, Google, Amazon, and the
+    Eightfold / Phenom / SuccessFactors / Oracle sites we know (LinkedIn's company-site link is hidden when logged out)."""
+    key = _company_key(company)
+    ck = (key, _norm_title(title))
+    if ck in _BIGCO_CACHE:
+        return _BIGCO_CACHE[ck]
+    try:
+        if key == "apple":
+            r = resolve_apple(title, rules)
+        elif key in ("google", "googlecloud", "youtube", "deepmind", "googledeepmind"):
+            r = resolve_google(title, rules)
+        elif key.startswith("amazon") or key in ("aws", "amazonwebservices", "amazondevelopmentcentre"):
+            r = _resolve_amazon(title)
+        else:
+            r = resolve_enterprise(company, title, rules)
+    except Exception:
+        r = None
+    _BIGCO_CACHE[ck] = r
+    return r
+
+
+def _resolve_amazon(title: str) -> tuple[str, str] | None:
     d = http_get("https://www.amazon.jobs/en/search.json?" + urllib.parse.urlencode(
         {"base_query": title[:100], "loc_query": "India", "result_limit": 20}), timeout=20, quiet=True)
     for j in (d or {}).get("jobs", []) if isinstance(d, dict) else []:
