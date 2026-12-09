@@ -3705,10 +3705,25 @@ _JAVA_ROLE = re.compile(r"\bjava\b(?![\s-]*script)\s*(?:/\s*)?(?:full[\s-]?stack
                         r"#javafullstack\b|core java|\bjava\b(?![\s-]*script)[^\n]{0,15}\bspring", re.I)
 
 
+_US_STATES = "AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC"
+_US_PLACE = re.compile(r"\b[A-Z][a-z]+(?: [A-Z][a-z]+)?,\s*(?:" + _US_STATES + r")\b")
+_US_ONLY = re.compile(r"genuine visa|visa required|green ?card|\bgc\b|us citizens?|#?c2chiring|#usjobs|#uscitizenjobs|"
+                      r"local [a-z]{2,15} candidates only|\bw2\b", re.I)
+_ROUNDUP = re.compile(r"these \d+ (?:teams|companies|startups) (?:are|hiring)|teams hiring now|companies hiring now|"
+                      r"and \d+ more\b|find yours(?: free)?|\d+ (?:job )?openings? (?:across|from) \d+ compan", re.I)
+
+
 def post_role_problem(text: str) -> str:
-    """Whole-post checks the role filters missed (user, 2026-12-09): disability-only, Java, mobile-only, cloud / GPU infra."""
-    low = unicodedata.normalize("NFKC", text or "").replace("’", "'").lower()
+    """Whole-post checks the role filters missed (user, 2026-12-09): disability-only, Java, mobile-only, cloud / GPU infra,
+    US-only on-site roles, and round-up posts listing other companies' openings."""
+    raw = unicodedata.normalize("NFKC", text or "")
+    low = raw.replace("’", "'").lower()
     head = low[:450]
+    india = re.search(r"\bindia\b|bangalore|bengaluru|hyderabad|pune|mumbai|delhi|noida|gurugram|gurgaon|chennai|kolkata|ahmedabad|kochi|jaipur", low)
+    if not india and (_US_PLACE.search(raw[:600]) or _US_ONLY.search(low)):
+        return "US-only role (US city / visa / local candidates only)"
+    if _ROUNDUP.search(low):
+        return "round-up of other companies' openings (job-feed)"
     if _PWD_ONLY.search(low) and not re.search(r"regardless of[^.\n]{0,80}disabil|irrespective of[^.\n]{0,80}disabil", low):
         return "only for candidates with a disability (PwD)"
     if _JAVA_ROLE.search(low):
