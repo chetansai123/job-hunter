@@ -354,6 +354,8 @@ def init_db() -> None:
         "ALTER TABLE ats_boards ADD COLUMN last_polled TEXT DEFAULT ''",
         "ALTER TABLE workday_boards ADD COLUMN last_polled TEXT DEFAULT ''",
         "ALTER TABLE posts     ADD COLUMN norm_text TEXT DEFAULT ''",
+        "ALTER TABLE posts     ADD COLUMN link_key TEXT DEFAULT ''",
+        "ALTER TABLE posts     ADD COLUMN co_key TEXT DEFAULT ''",
     ]
     for sql in _migrations:
         try:
@@ -1634,6 +1636,10 @@ def _shingles(words: list[str], n: int = 5) -> set:
     return {" ".join(words[i:i + n]) for i in range(max(0, len(words) - n + 1))}
 
 
+POSTS_PER_COMPANY = 2
+POSTS_PER_AUTHOR = 2
+
+
 def insert_post(conn: sqlite3.Connection, post: dict) -> bool:
     """Skip exact repeats (same URL), the same opening reposted by others (same apply e-mail + role),
     and near-copies (≥ 60% identical wording to a post from the last 45 days)."""
@@ -1643,6 +1649,12 @@ def insert_post(conn: sqlite3.Connection, post: dict) -> bool:
     key = post_dedup_key(post)
     if key and conn.execute("SELECT id FROM posts WHERE dedup_key=?", (key,)).fetchone():
         return False
+    lkey = post_link_key(post.get("post_text", ""))
+    if lkey and conn.execute("SELECT id FROM posts WHERE link_key=?", (lkey,)).fetchone():
+        return False                                   # same apply link already shown (user, 2026-12-09)
+    ckey = post_company_key(post.get("post_text", ""))
+    if ckey and conn.execute("SELECT COUNT(*) FROM posts WHERE co_key=?", (ckey,)).fetchone()[0] >= POSTS_PER_COMPANY:
+        return False                                   # at most 2 posts per company
     words = _post_words(post.get("post_text", ""))
     sh = _shingles(words)
     if len(sh) >= 8:
@@ -1655,13 +1667,13 @@ def insert_post(conn: sqlite3.Connection, post: dict) -> bool:
         INSERT INTO posts (
             post_hash,source,poster_name,poster_role,poster_url,
             post_url,post_text,skills_found,location,posted_at,
-            status,created_at,dedup_key,norm_text
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            status,created_at,dedup_key,norm_text,link_key,co_key
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (h, post.get("source",""), post.get("poster_name",""),
          post.get("poster_role",""), post.get("poster_url",""),
          post.get("post_url",""), post.get("post_text","")[:2000],
          post.get("skills_found",""), post.get("location",""),
-         post.get("posted_at",""), "new", now_utc(), key, " ".join(words)))
+         post.get("posted_at",""), "new", now_utc(), key, " ".join(words), lkey, ckey))
     conn.commit()
     return True
 
@@ -3573,6 +3585,148 @@ _ENGAGEMENT_BAIT = re.compile(r"follow (?:me |us |the page |our page )?for (?:mo
                               r"drop (?:your )?(?:email|mail id|e-mail)|like (?:and|&) share|repost (?:to|for) (?:help|reach)", re.I)
 
 
+# ── Where does a post's "apply here" link really go? (user, 2026-12-09: 7-8 posts from different accounts all used
+#    one lnkd.in link that ended at jobnewspost.com/jobs, a job-search site promoting itself, not an opening.)
+_PROMO_HOSTS = ("jobnewspost.com", "pulsjob.com", "bestkaam.com", "onlyfrontendjobs.com", "jobsfordevelopers.co.uk", "provio.in",
+                "t.me", "telegram.me", "chat.whatsapp.com", "whatsapp.com", "wa.me", "youtube.com", "youtu.be")
+_URL_IN_TEXT = re.compile(r"https?://[^\s<>\"'()\[\]]+", re.I)
+_LINK_CACHE: dict[str, str] = {}
+
+
+def resolve_post_link(u: str) -> str:
+    """Follow lnkd.in / bit.ly / share.google / t.co … to the page a reader actually lands on (cached in kv)."""
+    u = u.rstrip(".,;:!…")
+    if _netloc(u) not in _SHORTENERS | {"share.google"}:
+        return u
+    if u in _LINK_CACHE:
+        return _LINK_CACHE[u]
+    hit = _plink_db(u)
+    if hit:
+        _LINK_CACHE[u] = hit
+        return hit
+    out, cur = u, u
+    for _ in range(4):
+        h = _netloc(cur)
+        if h == "lnkd.in":                              # LinkedIn shows an interstitial page that names the target
+            page = http_get_text(cur, timeout=12, quiet=True, limit=200_000)
+            m = next((x for x in re.findall(r'href="(https?://[^"]+)"', page)
+                      if not re.search(r"linkedin\.com|licdn\.com", x)), "")
+            if not m:
+                break
+            cur = m.replace("&amp;", "&")
+        elif h in _SHORTENERS | {"share.google"} or (h == "google.com" and "share.google" in cur):
+            nxt = follow_redirect(cur, timeout=12)
+            if not nxt or nxt == cur:
+                break
+            cur = nxt
+        else:
+            break
+        out = cur
+    _LINK_CACHE[u] = out
+    if out != u:
+        _plink_db(u, out)
+    return out
+
+
+def _plink_db(u: str, val: str | None = None) -> str:
+    """Short-link cache in kv. Own connection with a short timeout: a caller may hold an open write transaction,
+    so a locked database just means 'not cached' instead of waiting on ourselves."""
+    try:
+        c = sqlite3.connect(str(DB_PATH), timeout=2)
+        try:
+            if val is None:
+                r = c.execute("SELECT v FROM kv WHERE k=?", ("plink:" + u,)).fetchone()
+                return r[0] if r else ""
+            c.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?,?)", ("plink:" + u, val))
+            c.commit()
+        finally:
+            c.close()
+    except Exception:
+        pass
+    return ""
+
+
+def promo_link(u: str) -> bool:
+    """A job-search site, job board search page, Telegram / WhatsApp group or video: someone promoting a channel, not an opening."""
+    h = _netloc(u)
+    if any(h == x or h.endswith("." + x) for x in _PROMO_HOSTS):
+        return True
+    if h in ("linkedin.com", "lnkd.in", "docs.google.com", "forms.gle", "forms.office.com", "forms.cloud.microsoft"):
+        return False
+    if is_aggregator(u):
+        return True
+    q = urllib.parse.urlparse(u)
+    return bool(re.search(r"(?:^|&)(?:search|q|query|keywords?)=", q.query)) or q.path.rstrip("/").lower() in ("/search", "/job-search")
+
+
+def post_links(text: str) -> list[str]:
+    return [resolve_post_link(m.group(0)) for m in list(_URL_IN_TEXT.finditer(text or ""))[:5]]
+
+
+def post_link_key(text: str) -> str:
+    """The opening's own link (after short links are followed): two posts with the same one are the same opening."""
+    for u in post_links(text):
+        if _netloc(u) in ("linkedin.com", "lnkd.in") or promo_link(u):
+            continue
+        return norm_url(u)
+    return ""
+
+
+_FREE_MAIL = ("gmail", "yahoo", "outlook", "hotmail", "icloud", "rediffmail", "proton", "live", "aol", "zoho")
+
+
+def post_company_key(text: str) -> str:
+    """Best guess at the hiring company, for the 2-per-company cap ('Company: X', 'X is hiring', '… at X', e-mail domain)."""
+    t = unicodedata.normalize("NFKC", text or "")
+    for pat in (r"(?im)\bcompany(?:\s*name)?\s*[:\-–]\s*([^\n|,(]{2,50})",
+                r"(?m)^\W*([A-Z][\w&.'\-]*(?: [A-Z][\w&.'\-]*){0,3})\s+(?:is|are)\s+(?:now\s+)?hiring\b",
+                r"(?m)\b(?:hiring|join(?:ing)?|openings?)\b[^\n]{0,50}?\bat\s+([A-Z][\w&.'\-]+(?: [A-Z][\w&.'\-]+){0,2})"):
+        m = re.search(pat, t)
+        if m:
+            k = _company_key(m.group(1))
+            if len(k) >= 2 and k not in ("we", "our", "us", "the", "a"):
+                return k
+    for m in _MAIL_ANY.finditer(t.lower()):
+        dom = m.group(0).split("@")[1].split(".")[0]
+        if dom not in _FREE_MAIL:
+            return _company_key(dom)
+    return ""
+
+
+_WEB_ROLE_HEAD = re.compile(r"full[\s-]?stack|front[\s-]?end|back[\s-]?end|web (?:developer|engineer|app)|react(?:\.?js)?\b(?!\s*native)|"
+                            r"node[\s.]?js|next\.?js|mern|javascript|typescript|software (?:engineer|developer)|\bsde\b", re.I)
+_MOBILE_ROLE = re.compile(r"\b(?:mobile (?:app(?:lication)? )?(?:developer|engineer|engineering|development)|android|ios|react[\s-]?native|"
+                          r"flutter|kotlin|swift(?:ui)?|jetpack compose)\b", re.I)
+_INFRA_ROLE = re.compile(r"\bgpus?\b|cloud (?:engineer|infrastructure|ops|architect)|infrastructure (?:engineer|ops)|devops|"
+                         r"site reliability|\bsre\b|platform engineer|mlops|\bh100\b|kubernetes (?:admin|engineer)", re.I)
+_PWD_ONLY = re.compile(r"\bpwd\b|persons? with disabilit|differently[- ]abled|divyang|(?:disability|disabled)[^\n.]{0,40}"
+                       r"\b(?:only|exclusive|reserved|drive|hiring)\b|(?:only|exclusively|reserved) for[^\n.]{0,30}disab", re.I)
+_JAVA_ROLE = re.compile(r"\bjava\b(?![\s-]*script)\s*(?:/\s*)?(?:full[\s-]?stack|developer|engineer|back[\s-]?end|spring|j2ee|\+|8\b|11\b|17\b|21\b)|"
+                        r"#javafullstack\b|core java|\bjava\b(?![\s-]*script)[^\n]{0,15}\bspring", re.I)
+
+
+def post_role_problem(text: str) -> str:
+    """Whole-post checks the role filters missed (user, 2026-12-09): disability-only, Java, mobile-only, cloud / GPU infra."""
+    low = unicodedata.normalize("NFKC", text or "").replace("’", "'").lower()
+    head = low[:450]
+    if _PWD_ONLY.search(low) and not re.search(r"regardless of[^.\n]{0,80}disabil|irrespective of[^.\n]{0,80}disabil", low):
+        return "only for candidates with a disability (PwD)"
+    if _JAVA_ROLE.search(low):
+        return "Java role (Java full stack / Java developer)"
+    if (_MOBILE_ROLE.search(head) or "mobile engineering" in low) and not _WEB_ROLE_HEAD.search(_MOBILE_ROLE.sub(" ", head)):
+        return "mobile role (Android / iOS / React Native)"
+    if _INFRA_ROLE.search(head) and not _WEB_ROLE_HEAD.search(head):
+        return "cloud / GPU infrastructure role, not development"
+    return ""
+
+
+def post_link_problem(text: str) -> str:
+    for u in post_links(text):
+        if promo_link(u):
+            return f"its link goes to a job-search / promo site ({_netloc(u)}), not an opening"
+    return ""
+
+
 def vet_post(p: dict, rules: dict) -> tuple[bool, str]:
     soft = _soften_fresher_welcome(p.get("post_text") or "")
     if soft != (p.get("post_text") or ""):
@@ -3677,6 +3831,11 @@ def _vet_post_strict(p: dict, rules: dict) -> tuple[bool, str]:
         if not re.search(r"india|worldwide|anywhere|global|apac|asia|remote\s*\(?(?:global|any)", low[:500]) and \
                 (re.search(r",\s*[A-Z]{2}\b", text[:300]) or re.search(r"hybrid|on-?site|in[- ]office", head)):
             return False, "on-site / hybrid outside India"
+    if is_staffing_company(post_company_key(text), rules):
+        return False, "staffing / recruitment agency"
+    why = post_role_problem(text) or post_link_problem(text)
+    if why:
+        return False, why
     return True, "ok"
 
 
@@ -6481,8 +6640,8 @@ def ingest_posts(conn: sqlite3.Connection, rules: dict, fns, per_source: dict | 
                     ok_post, why = False, "job-feed / agency author"
                 akey = post.get("poster_name", "") or post.get("poster_url", "")
                 if ok_post and akey and conn.execute("SELECT COUNT(*) FROM posts WHERE poster_name=? AND source=?",
-                                                     (akey, post.get("source", ""))).fetchone()[0] >= 3:
-                    ok_post, why = False, "author already has 3 posts"
+                                                     (akey, post.get("source", ""))).fetchone()[0] >= POSTS_PER_AUTHOR:
+                    ok_post, why = False, "author already has 2 posts"
                 # rule 8b — hiring, not sharing: judge the author by their posting history, not one post
                 hk = _author_key(post)
                 if hk and post.get("post_url") and _HIRING_RE.search((post.get("post_text") or "").lower()):
@@ -6643,11 +6802,53 @@ def revet_existing_posts(rules: dict) -> int:
                 ok = False
         if not ok:
             conn.execute("DELETE FROM posts WHERE id=?", (r["id"],))
+            conn.commit()
             gone += 1
     conn.commit()
+    gone += enforce_post_caps(conn)
     conn.close()
     print(f"[re-vet] posts removed: {gone} of {len(rows)}")
     return gone
+
+
+def enforce_post_caps(conn: sqlite3.Connection) -> int:
+    """User, 2026-12-09: one post per apply link; a link shared by 3+ accounts is a promo ring (all go);
+    at most 2 posts per account and 2 per company. Saved / applied posts are never removed."""
+    rows = [dict(r) for r in conn.execute("SELECT id, poster_name, poster_url, post_url, source, post_text, status FROM posts ORDER BY id DESC")]
+    for r in rows:                                     # keys first (may follow short links), writes after
+        r["lk"], r["ck"], r["ak"] = post_link_key(r["post_text"]), post_company_key(r["post_text"]), \
+            (_author_key(r) or (r["source"] + ":" + (r["poster_name"] or "").lower()))
+    for r in rows:
+        conn.execute("UPDATE posts SET link_key=?, co_key=? WHERE id=?", (r["lk"], r["ck"], r["id"]))
+    ring = {}
+    for r in rows:
+        if r["lk"]:
+            ring.setdefault(r["lk"], set()).add(r["ak"])
+    drop, seen_l, n_a, n_c = set(), set(), {}, {}
+    for r in rows:                                     # newest first: the freshest copies are the ones kept
+        why = ""
+        if r["lk"] and len(ring[r["lk"]]) >= 3:
+            why = "same link posted by 3+ accounts"
+        elif r["lk"] and r["lk"] in seen_l:
+            why = "same apply link"
+        elif n_a.get(r["ak"], 0) >= POSTS_PER_AUTHOR:
+            why = "account cap"
+        elif r["ck"] and n_c.get(r["ck"], 0) >= POSTS_PER_COMPANY:
+            why = "company cap"
+        if why and r["status"] == "new":
+            drop.add(r["id"])
+            continue
+        if r["lk"]:
+            seen_l.add(r["lk"])
+        n_a[r["ak"]] = n_a.get(r["ak"], 0) + 1
+        if r["ck"]:
+            n_c[r["ck"]] = n_c.get(r["ck"], 0) + 1
+    for i in drop:
+        conn.execute("DELETE FROM posts WHERE id=?", (i,))
+    conn.commit()
+    if drop:
+        print(f"[post caps] removed {len(drop)} (repeat links, promo rings, >2 per account / company)")
+    return len(drop)
 
 
 
