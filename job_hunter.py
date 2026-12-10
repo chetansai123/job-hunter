@@ -6733,6 +6733,34 @@ def _ats_remote_scope(url: str) -> str:
     return ""
 
 
+def _zoho_age_check(rules: dict) -> None:
+    """Once a day, re-read every stored Zoho Recruit job's own Date Opened and drop the stale ones (a job site's
+    newer date may have been stored for it)."""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if _kv_get("zoho_age_check") == today:
+        return
+    conn = get_db()
+    rows = conn.execute("SELECT id, direct_apply_url, location, posted_date FROM jobs WHERE status NOT IN ('applied','saved') "
+                        "AND direct_apply_url LIKE '%/jobs/Careers/%'").fetchall()
+    conn.close()
+    found = [(r, posting_date(r["direct_apply_url"])) for r in rows]
+    conn = get_db()
+    gone = fixed = 0
+    for r, own in found:
+        if not own:
+            continue
+        if (days_ago(own) or 0) > _max_age(rules, r["location"] or ""):
+            conn.execute("DELETE FROM jobs WHERE id=?", (r["id"],))
+            gone += 1
+        elif own != (r["posted_date"] or "")[:10]:
+            conn.execute("UPDATE jobs SET posted_date=? WHERE id=?", (own, r["id"]))
+            fixed += 1
+    conn.commit()
+    conn.close()
+    _kv_set("zoho_age_check", today)
+    print(f"[zoho dates] {len(rows)} checked: {gone} removed as stale, {fixed} dates corrected")
+
+
 def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: float = 24) -> dict:
     conn = get_db()
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=stale_hours)).strftime("%Y-%m-%dT%H:%M:%S")
@@ -7464,6 +7492,7 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
         conn.commit()
         conn.close()
         print(f"[prune] removed {cut} stored jobs whose minimum experience is above your limit (or wrong stack / help-desk e-mail)")
+        _zoho_age_check(rules)
         c3 = get_db()
         undated = c3.execute("SELECT id, direct_apply_url, discovery_source, notes FROM jobs WHERE status NOT IN ('applied','saved') "
                              "AND IFNULL(posted_date,'')='' LIMIT 200").fetchall()
