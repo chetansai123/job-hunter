@@ -5913,11 +5913,24 @@ def _html_to_text(h: str) -> str:
 
 
 _POSTED_CACHE: dict = {}
+_ZOHO_DATES: dict = {}
 
 
 def posting_date(url: str, hint: str = "", source: str = "") -> str:
     """When the job was FIRST published (YYYY-MM-DD), from the job system itself — never 'last updated' (Greenhouse /
     Lever refresh that and make old roles look new). '' when it can't be verified."""
+    if _ZOHO_PAGE.search(url or ""):
+        # Zoho Recruit pages carry the real Date_Opened. It wins over a board's crawl date or a date stored earlier
+        # (user, 2026-12-10: a Fireblaze role opened 2025-01-28 was shown as 2026-12-03, the job site's date).
+        if url not in _ZOHO_DATES:
+            try:
+                zj = _zoho_page_job(url)
+            except Exception:
+                zj = None
+            _ZOHO_DATES[url] = (zj or {}).get("date", "")
+        if _ZOHO_DATES[url]:
+            _POSTED_CACHE[url] = _ZOHO_DATES[url]
+            return _ZOHO_DATES[url]
     if url in _POSTED_CACHE:
         return _POSTED_CACHE[url]
     d = ""
@@ -6742,6 +6755,11 @@ def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: floa
             scope = _ats_remote_scope(r["direct_apply_url"])     # "Remote" that the job system limits to some country
             if scope:
                 loc = f"Remote ({scope})"
+        if r["link_type"] == "email" and not (r["board_url"] or "").startswith("http"):
+            return r, None, "apply-by-email with no source link (user, 2026-12-10: the post / job page link is mandatory)"
+        own = posting_date(r["direct_apply_url"]) if _ZOHO_PAGE.search(r["direct_apply_url"] or "") else ""
+        if own and (days_ago(own) or 0) > _max_age(rules, r["location"] or ""):
+            return r, None, f"stale posting (the company's own page says opened {own})"
         if r["posted_date"]:                       # verified when it was stored (job systems whose page has no date)
             _POSTED_CACHE.setdefault(r["direct_apply_url"], r["posted_date"][:10])
         j = _job(r["company"], r["title"], r["direct_apply_url"], "revet", rules, location=loc, need_fetch=True,
@@ -9302,6 +9320,7 @@ function jobCard(j){ return `
   <div class="actions">
     ${j.link_type==='email'
       ? `<a class="apply-btn" href="mailto:${esc(j.apply_email)}?subject=${encodeURIComponent('Application: '+j.title)}">✉ Email ${esc(j.apply_email)}</a>`
+        +(j.board_url?`<a class="view-btn" href="${esc(j.board_url)}" target="_blank" rel="noopener" title="Where this job was found: open it to check the posting is real">🔗 Source: ${esc(srcLabel(j.board_url))} ↗</a>`:'<span class="badge">⚠ no source link</span>')
       : `<a class="apply-btn" href="${esc(j.direct_apply_url)}" target="_blank" rel="noopener">Direct Apply ↗</a>${j.apply_email?`<a class="view-btn" href="mailto:${esc(j.apply_email)}">✉ ${esc(j.apply_email)}</a>`:''}`}
     ${j.link_status==='unverified'?'<span class="badge">couldn\'t verify page is live</span>':''}
     ${reachBtn('job',j.id)}
@@ -9311,6 +9330,10 @@ function jobCard(j){ return `
     <button class="sec"  onclick="setJobStatus(${j.id},'deleted')" title="Remove from the dashboard">🗑 Delete</button>
   </div>
 </div>`; }
+
+function srcLabel(u){ try{ const h=new URL(u).hostname.replace(/^www\./,'');
+  if(h.endsWith('linkedin.com')) return /\/jobs\/view\//.test(u)?'LinkedIn job post':'LinkedIn post';
+  return h; }catch(e){ return 'job page'; } }
 
 function remoteLive(){ return allJobs.filter(j=>SCOPE_LBL[j.remote_scope]); }
 const payOk=(x,pay)=>pay==='all' || (pay==='stated' ? x.pay_usd==='stated' : !!x.pay_usd);
