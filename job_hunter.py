@@ -785,12 +785,18 @@ _AI_STACK = re.compile(r"pytorch|tensorflow|\bkeras\b|hugging[\s-]?face|scikit[\
                        r"prompt engineering|\bvllm\b|\bollama\b", re.I)          # skills, not domain words a company blurb uses
 
 
+_AGENT_ROLE = re.compile(r"\bagentic\b|\bai[\s-]agents?\b|\bagent (?:platform|framework|runtime|infrastructure)\b|orchestrat", re.I)
 _WEB_ROLE_TITLE = re.compile(r"full[\s-]?stack|front[\s-]?end|back[\s-]?end|\bweb\b|react(?![\s-]?native)|\bnode|"
                              r"javascript|typescript|next\.?js|\bmern\b|\bui\b|fast[\s-]?api|\bapi\b", re.I)
 
 
 def ai_engineering_reason(title: str, body: str) -> str:
     """Why a role is AI / ML engineering rather than web development ('' when it isn't)."""
+    # Agent-building / orchestration roles are out even when titled "Backend" (user, 2026-12-10: Ericsson "Agentic Backend
+    # Engineer - Orchestration" is "not even related to my domain"). Full-stack / frontend titles stay (rule below).
+    m = _AGENT_ROLE.search(title or "")
+    if m and not re.search(r"full[\s-]?stack|front[\s-]?end", title or "", re.I):
+        return f"agentic / orchestration role (title: '{m.group(0).strip()}')"
     # Full-stack / frontend / backend roles that build AI features ARE yours (user, 2026-12-06: "FullStack AI engineer
     # is my domain"): only pure AI / ML engineer roles are out. The usual stack check still applies to them.
     if _WEB_ROLE_TITLE.search(title or ""):
@@ -5479,7 +5485,113 @@ def _ats_postings(kind: str, slug: str) -> list[tuple[str, str, str]] | None:
     return res
 
 
-_LEVEL_TOKENS = re.compile(r"\b(senior|sr|staff|principal|lead|junior|jr|intern|manager|head|architect|associate|ii|iii|iv|2|3|4|5)\b")
+# ── Is the job still on the company's careers listing? ───────────────────────────────────────────────────────
+# User, 2026-12-10 (NielsenIQ): a job page that still opens is not proof the role is open — companies leave filled
+# roles' pages up. When the company's job system can tell us, the role must still be listed there; when it can't,
+# the job stays.
+def _api_get(url: str, timeout: int = 20) -> tuple[int, object]:
+    """(HTTP status, parsed JSON or None). Status 0 = network error / timeout: never read as 'closed'."""
+    req = urllib.request.Request(url, headers={**_HEADERS, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read()
+            try:
+                return r.status, json.loads(body.decode("utf-8", errors="replace"))
+            except ValueError:
+                return r.status, None
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception:
+        return 0, None
+
+
+def _in_listing(rows, key: str, tail: bool = False) -> bool | None:
+    """Is `key` (a job id) in one of the listing's URLs? tail=True: the URL must end with it ('/o/role' ≠ '/o/role-11')."""
+    if rows is None:
+        return None                                    # listing unreadable: can't tell
+    key = (key or "").lower()
+    return any(key and ((u or "").lower().split("?")[0].rstrip("/").endswith(key) if tail else key in (u or "").lower())
+               for _t, u, _l in rows)
+
+
+def job_still_listed(url: str) -> tuple[bool | None, str]:
+    """(True, how) = the company's job system lists it as open · (False, how) = closed / no longer on its careers
+    listing · (None, '') = this job system can't be checked (the job is kept)."""
+    u = url or ""
+    try:
+        if (m := re.search(r"jobs\.smartrecruiters\.com/([^/?#]+)/(\d{6,})", u, re.I)):
+            st, d = _api_get(f"https://api.smartrecruiters.com/v1/companies/{m.group(1)}/postings/{m.group(2)}")
+            if st in (404, 410):
+                return False, "SmartRecruiters: posting removed"
+            if st == 200 and isinstance(d, dict):
+                return (d.get("active") is not False), "SmartRecruiters: posting " + ("active" if d.get("active") is not False else "inactive (closed)")
+        elif (m := _GH_URL.match(u)):
+            st, _d = _api_get(f"https://boards-api{m.group(1) or ''}.greenhouse.io/v1/boards/{m.group(2)}/jobs/{m.group(3)}")
+            if st in (404, 410):
+                return False, "Greenhouse: job removed from the board"
+            if st == 200:
+                return True, "Greenhouse: on the board"
+        elif (m := re.search(r"https?://jobs(\.eu)?\.lever\.co/([^/]+)/([0-9a-f-]{36})", u)):
+            st, _d = _api_get(f"https://api{m.group(1) or ''}.lever.co/v0/postings/{m.group(2)}/{m.group(3)}")
+            if st in (404, 410):
+                return False, "Lever: posting removed"
+            if st == 200:
+                return True, "Lever: posting live"
+        elif (m := re.search(r"https?://jobs\.ashbyhq\.com/([^/]+)/([0-9a-f-]{36})", u)):
+            r = _in_listing(_ats_postings("ashby", m.group(1)), m.group(2))
+            if r is not None:
+                return r, "Ashby: " + ("on the job board" if r else "not on the job board any more")
+        elif (m := _WD_API.match(u)):
+            st, d = _api_get(f"https://{m.group(1)}.{m.group(2)}.myworkdayjobs.com/wday/cxs/{m.group(1)}/{m.group(3)}{m.group(4)}")
+            if st in (404, 410):
+                return False, "Workday: job removed"
+            info = d.get("jobPostingInfo") if st == 200 and isinstance(d, dict) else None
+            if isinstance(info, dict):
+                if info.get("canApply") is False:
+                    return False, "Workday: applications closed"
+                return True, "Workday: job open"
+        elif (m := re.search(r"https?://([a-z0-9-]+\.eightfold\.ai)/careers/job/([A-Za-z0-9_-]+)", u, re.I)):
+            st, d = _api_get(f"https://{m.group(1)}/api/apply/v2/jobs/{m.group(2)}")
+            if st in (404, 410):
+                return False, "Eightfold: job removed"
+            if st == 200 and isinstance(d, dict) and d.get("id"):
+                return True, "Eightfold: job open"
+        elif (m := re.search(r"https?://([^/]+)/hcmUI/CandidateExperience/[a-z-]+/sites/([^/]+)/job/([A-Za-z0-9_-]+)", u, re.I)):
+            st, d = _api_get(f"https://{m.group(1)}/hcmRestApi/resources/latest/recruitingCEJobRequisitionDetails?onlyData=true"
+                             f"&finder=ById;Id=%22{m.group(3)}%22,siteNumber={m.group(2)}")
+            if st == 200 and isinstance(d, dict) and isinstance(d.get("items"), list):
+                return bool(d["items"]), "Oracle: " + ("requisition open" if d["items"] else "requisition no longer posted")
+        elif (m := re.search(r"//([a-z0-9-]+)\.keka\.com/careers/jobdetails/(\d+)", u, re.I)):
+            kj = keka_jobs(m.group(1))
+            r = None if kj is None else any(j["url"].rstrip("/").endswith("/" + m.group(2)) for j in kj)
+            if r is not None:
+                return r, "Keka: " + ("on the careers page" if r else "not on the careers page any more")
+        elif (m := re.search(r"//([a-z0-9-]+)\.zohorecruit\.(in|com|eu)/jobs/Careers/(\d{10,})", u, re.I)):
+            r = _in_listing(_ats_postings("zoho", f"{m.group(1)}.{m.group(2)}"), m.group(3))
+            if r is not None:
+                return r, "Zoho Recruit: " + ("on the careers page" if r else "not on the careers page any more")
+        elif (m := re.search(r"//([a-z0-9-]+)\.recruitee\.com/o/([^/?#]+)", u, re.I)):
+            r = _in_listing(_ats_postings("recruitee", m.group(1)), "/o/" + m.group(2), tail=True)
+            if r is not None:
+                return r, "Recruitee: " + ("on the careers page" if r else "not on the careers page any more")
+        elif (m := re.search(r"//([a-z0-9-]+)\.bamboohr\.com/careers/(\d+)", u, re.I)):
+            r = _in_listing(_ats_postings("bamboohr", m.group(1)), f"/careers/{m.group(2)}", tail=True)
+            if r is not None:
+                return r, "BambooHR: " + ("on the careers page" if r else "not on the careers page any more")
+        elif (m := re.search(r"//([a-z0-9-]+)\.breezy\.hr/p/([0-9a-f]{8,})", u, re.I)):
+            r = _in_listing(_ats_postings("breezy", m.group(1)), m.group(2))
+            if r is not None:
+                return r, "Breezy: " + ("on the careers page" if r else "not on the careers page any more")
+        elif (m := re.search(r"apply\.workable\.com/([^/]+)/j/([A-Z0-9]+)", u, re.I)):
+            r = _in_listing(_ats_postings("workable", m.group(1)), m.group(2))
+            if r is not None:
+                return r, "Workable: " + ("on the careers page" if r else "not on the careers page any more")
+    except Exception:
+        pass
+    return None, ""
+
+
+_LEVEL_TOKENS =re.compile(r"\b(senior|sr|staff|principal|lead|junior|jr|intern|manager|head|architect|associate|ii|iii|iv|2|3|4|5)\b")
 
 
 def _norm_title(t: str) -> str:
@@ -6196,6 +6308,9 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     age = days_ago(opened)
     if age is not None and age > max_days:
         return None, f"opened {opened} ({age} days ago) — older than {max_days} days"
+    listed, how = job_still_listed(url)           # page opens ≠ role open: the company's own listing decides (2026-12-10)
+    if listed is False:
+        return None, f"closed: {how}"
     job["posted_date"] = opened
     job["_sig"] = hashlib.md5(re.sub(r"\W+", "", jd.lower())[:800].encode()).hexdigest()
     job["remote_scope"] = remote_scope(job.get("location", ""), jd, rules)
@@ -6840,6 +6955,50 @@ def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: floa
     return {"checked": len(rows), "removed": removed, "updated": updated, "why": reasons}
 
 
+def prune_unlisted_jobs(rules: dict, every_hours: float = 6) -> int:
+    """User, 2026-12-10: a role whose page still opens but is gone from the company's careers listing is closed.
+    Every stored job is re-checked against its job system's listing every few hours (the full re-check is daily);
+    closed ones are deleted (a saved one gets a warning note instead). Jobs on systems that can't be checked stay."""
+    conn = get_db()
+    last = {r["k"][7:]: r["v"] for r in conn.execute("SELECT k, v FROM kv WHERE k LIKE 'listed:%'")}
+    rows = [dict(r) for r in conn.execute("SELECT id, company, title, direct_apply_url, status FROM jobs WHERE status!='applied'")]
+    conn.close()
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=every_hours)).strftime("%Y-%m-%dT%H:%M:%S")
+    due = [r for r in rows if last.get(str(r["id"]), "") < cutoff]
+    if not due:
+        return 0
+
+    def work(r):
+        return r, *job_still_listed(r["direct_apply_url"])
+
+    with ThreadPoolExecutor(8) as ex:
+        results = list(ex.map(work, due))
+    conn = get_db()
+    stamp, gone, open_, unknown = now_utc(), 0, 0, 0
+    for r, listed, how in results:
+        conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?,?)", (f"listed:{r['id']}", stamp))
+        if listed is None:
+            unknown += 1
+            continue
+        if listed:
+            open_ += 1
+            continue
+        reason = f"closed: {how}"
+        if r["status"] == "saved":
+            conn.execute("UPDATE jobs SET notes=? WHERE id=?", (f"⚠ {reason}", r["id"]))
+        else:
+            conn.execute("DELETE FROM jobs WHERE id=?", (r["id"],))
+            conn.execute("INSERT OR REPLACE INTO rejected_urls (url, reason, at) VALUES (?,?,?)",
+                         (norm_url(r["direct_apply_url"]), reason[:200], stamp))
+            print(f"  [closed] {r['company']} — {r['title'][:60]} ({how})")
+            gone += 1
+    conn.execute("DELETE FROM kv WHERE k LIKE 'listed:%' AND CAST(substr(k, 8) AS INTEGER) NOT IN (SELECT id FROM jobs)")
+    conn.commit()
+    conn.close()
+    print(f"[careers listing] {len(due)} checked: {gone} closed and removed · {open_} still listed · {unknown} can't be checked")
+    return gone
+
+
 def purge_posts_once(conn: sqlite3.Connection, tag: str = "posts_purge_2026_11_24") -> None:
     """User asked to wipe every stored post once so only posts passing the full-text rules come back."""
     if conn.execute("SELECT 1 FROM kv WHERE k=?", (tag,)).fetchone():
@@ -7481,6 +7640,10 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
                 conn.execute("DELETE FROM jobs WHERE id=?", (r["id"],))      # Java full-stack / Go titles — never your stack
                 cut += 1
                 continue
+            if ai_engineering_reason(r["title"] or "", ""):
+                conn.execute("DELETE FROM jobs WHERE id=?", (r["id"],))      # AI-engineering / agentic-orchestration titles
+                cut += 1
+                continue
             mm = re.match(r"\s*(\d+)", r["experience_req"] or "")
             if mm and int(mm.group(1)) > rules.get("experience", {}).get("max_min_years", 3):
                 conn.execute("DELETE FROM jobs WHERE id=?", (r["id"],))
@@ -7493,6 +7656,10 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
         conn.close()
         print(f"[prune] removed {cut} stored jobs whose minimum experience is above your limit (or wrong stack / help-desk e-mail)")
         _zoho_age_check(rules)
+        try:
+            prune_unlisted_jobs(rules)              # still on the company's careers listing? (every 6 h per job)
+        except Exception as exc:
+            print(f"  [!] careers-listing check failed: {exc}")
         c3 = get_db()
         undated = c3.execute("SELECT id, direct_apply_url, discovery_source, notes FROM jobs WHERE status NOT IN ('applied','saved') "
                              "AND IFNULL(posted_date,'')='' LIMIT 200").fetchall()
