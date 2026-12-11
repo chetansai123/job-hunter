@@ -1,0 +1,28 @@
+{
+  "_about": "Every mistake the user reports becomes a permanent test here. Each scan runs self_check() first: a case that the filters get wrong is printed as a failure in the scan log, so a later rule change can never quietly bring the mistake back. Add a case for every new complaint (expect 'reject'), plus a 'keep' case so the fix does not over-block.",
+  "cases": [
+    {"reported": "2026-12-11", "what": "Thinqzo: salary is monthly (Rs 15k-30k a month = 3.6 LPA)", "kind": "job", "expect": "reject",
+     "title": "Associate Product & MERN Stack Developer", "company": "Thinqzo", "location": "Chennai, TN, India",
+     "jd": "Posting Title: Associate Product & MERN Stack Developer · Job Type: Full time · Work Experience: 1-3 years · Salary: 25 - 30K\nWe build web products with React, Node.js, Express and MongoDB (MERN).\nRequirements\n1–3 years of professional experience in a development role\n1–2 years of hands-on MERN stack development experience with React and Node.js\nSalary: ₹15,000 – ₹30,000 per month (based on skills & experience)\nInterview Mode: In-Person"},
+    {"reported": "2026-12-11", "what": "Thinqzo: bare '25 - 30K' with no currency on an India job", "kind": "job", "expect": "reject",
+     "title": "MERN Stack Developer", "company": "Example", "location": "Chennai, India",
+     "jd": "Work Experience: 1-3 years · Salary: 25 - 30K\nWe build web apps with React, Node.js, Express and MongoDB. You will build React frontends and Node.js APIs.\nRequirements: 1-3 years of experience with React and Node.js."},
+    {"reported": "2026-12-11", "what": "ZeaByte: 'Up to Rs 40,000/month' = 4.8 LPA", "kind": "job", "expect": "reject",
+     "title": "JavaScript Developer & AI Support (Work From Home)", "company": "Zeabyte Limited", "location": "Surat, Gujarat, India",
+     "jd": "You will build features in JavaScript and TypeScript, React front ends and Node.js scripts.\nRequirements: 1-2 years of experience with JavaScript and TypeScript.\nWhat we offer\n- Up to ₹40,000/month, depending on skills and experience, with a review after probation"},
+    {"reported": "2026-12-11", "what": "guard: a yearly 18-24 LPA job with '50K users' in the text must stay", "kind": "job", "expect": "keep",
+     "title": "Full Stack Developer", "company": "Example", "location": "Bengaluru, India",
+     "jd": "We serve 50K users across India.\nYou will build React and Next.js frontends and Node.js / TypeScript APIs.\nRequirements: 2-4 years of experience with React, Node.js and TypeScript.\nCTC: 18-24 LPA"},
+    {"reported": "2026-12-11", "what": "guard: Rs 1,50,000 per month (18 LPA) must stay", "kind": "job", "expect": "keep",
+     "title": "Backend Developer (Node.js)", "company": "Example", "location": "Pune, India",
+     "jd": "You will build Node.js and TypeScript services and React dashboards.\nRequirements: 2-3 years of experience with Node.js and TypeScript.\nSalary: ₹1,50,000 per month"},
+    {"reported": "2026-12-10", "what": "Ericsson 'Agentic Backend Engineer - Orchestration' is not the user's domain", "kind": "title", "expect": "reject",
+     "title": "Agentic Backend Engineer - Orchestration"},
+    {"reported": "2026-12-06", "what": "guard: Full Stack AI Engineer is the user's domain", "kind": "title", "expect": "keep",
+     "title": "Full Stack AI Engineer"},
+    {"reported": "2026-12-09", "what": "Java full stack posts", "kind": "post", "expect": "reject",
+     "text": "We're hiring! Java Full Stack Developer (Spring Boot + React), 2-4 years, Bangalore. Send your CV to jobs@example.com #javafullstack"},
+    {"reported": "2026-12-09", "what": "Android / React Native mobile posts", "kind": "post", "expect": "reject",
+     "text": "Hiring React Native Developer for our Android and iOS apps. 2+ years. Remote India. DM me."}
+  ]
+}

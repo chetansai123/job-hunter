@@ -1333,6 +1333,79 @@ _LPA_PATTERNS = [
 _INR_RE = re.compile(r"(?:₹|rs\.?|inr)\s*([\d,]{6,10})(?!\s*(?:/|per)\s*(?:month|mo|hour|hr))", re.I)
 
 
+_PAY_WORD = re.compile(r"salary|\bctc\b|stipend|compensation|remuneration|\bpackage\b|\bpay\b|in[\s-]?hand|take[\s-]?home|"
+                       r"earn(?:ing)?s?\b", re.I)
+_MONTH_MARK = re.compile(r"per\s*month|/\s*(?:month|mo|m)\b|\bpm\b|p\.m\.|monthly|a month|per\s*mo\b|month\b", re.I)
+_YEAR_MARK = re.compile(r"per\s*annum|p\.?\s?a\.?\b|annual|yearly|\byears?\b(?!\s*(?:of|in|\+|experience))|/\s*(?:yr|annum)|\blpa\b|lakhs?|lacs?|\bctc\b(?!.*month)", re.I)
+_FOREIGN_CUR = re.compile(r"\$|\busd\b|€|\beur\b|£|\bgbp\b|\baed\b|\bsgd\b|\baud\b|\bcad\b", re.I)
+_RUPEE_AMT = re.compile(r"(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?)\s*(k\b)?", re.I)
+_K_AMT = re.compile(r"(?<![\d.,])(\d{1,3}(?:\.\d+)?)\s*(?:k\b|(?=\s*(?:-|–|to)\s*\d{1,3}(?:\.\d+)?\s*k\b))", re.I)
+
+
+def self_check(rules: dict) -> list[str]:
+    """Run every case in lessons.json (each one a mistake the user reported, or a guard against over-blocking) through
+    the real filters. Returns the failures; the scan prints them so a regression is visible on the very next run."""
+    p = Path(__file__).with_name("lessons.json")
+    try:
+        cases = json.loads(p.read_text()).get("cases", [])
+    except Exception as exc:
+        return [f"lessons.json unreadable: {exc}"]
+    fails = []
+    for c in cases:
+        try:
+            if c["kind"] == "job":
+                ok, why, _ = analyze_jd(c["title"], c.get("company", ""), c["jd"], rules, location=c.get("location", ""))
+                rejected = not ok
+            elif c["kind"] == "title":
+                why = ai_engineering_reason(c["title"], "")
+                rejected = bool(why)
+            else:
+                why = post_role_problem(c["text"]) or post_link_problem(c["text"])
+                rejected = bool(why)
+        except Exception as exc:
+            fails.append(f"{c.get('what')}: crashed ({exc})")
+            continue
+        if rejected != (c["expect"] == "reject"):
+            fails.append(f"{c.get('what')}: expected {c['expect']}, got {'reject (' + why + ')' if rejected else 'keep'}")
+    return fails
+
+
+def monthly_salary_lpa(text: str, india: bool = True) -> tuple[float | None, str]:
+    """Highest MONTHLY INR pay in the text, annualised to LPA (user, 2026-12-11: 'Salary: ₹15,000 – ₹30,000 per month'
+    and 'Up to ₹40,000/month' slipped past the 15 LPA floor because only yearly figures were read). Only pay lines
+    count (a pay word, or ₹ with a per-month marker); lines in another currency are skipped; a bare '25 - 30K' with
+    no currency counts only for India-located jobs."""
+    best, snip = None, ""
+    for seg in re.split(r"\n|·|\||;|•", text or ""):
+        if not seg.strip() or _FOREIGN_CUR.search(seg):
+            continue
+        monthly = bool(_MONTH_MARK.search(seg))
+        has_rupee = bool(re.search(r"₹|\brs\.?\s*\d|\binr\b", seg, re.I))
+        if not (_PAY_WORD.search(seg) or (has_rupee and monthly)):
+            continue
+        if _YEAR_MARK.search(seg) and not monthly:
+            continue                                         # yearly figure: parse_salary_lpa's patterns handle it
+        vals = []
+        for m in _RUPEE_AMT.finditer(seg):
+            try:
+                v = float(m.group(1).replace(",", ""))
+            except ValueError:
+                continue
+            v = v * 1000 if m.group(2) else v
+            if 1000 <= v < 300000:
+                vals.append(v)
+        if india or has_rupee:
+            for m in _K_AMT.finditer(seg):
+                v = float(m.group(1)) * 1000
+                if 1000 <= v < 300000:
+                    vals.append(v)
+        if vals:
+            lpa = round(max(vals) * 12 / 100000, 2)
+            if best is None or lpa > best:
+                best, snip = lpa, seg.strip()[:120]
+    return best, snip
+
+
 def parse_salary_lpa(text: str) -> tuple[float | None, str]:
     """Highest INR annual figure disclosed, in LPA (None if nothing disclosed). Needs INR/LPA/per-annum context —
     '10 lakh users' is not a salary."""
@@ -1508,6 +1581,9 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
 
     # ── salary: reject only when an INR figure is disclosed and below the floor ──
     lpa, snip = parse_salary_lpa((salary or "") + " \n" + (jd or ""))
+    mlpa, msnip = monthly_salary_lpa((salary or "") + " \n" + (jd or ""), india=_loc_india)
+    if mlpa is not None and (lpa is None or mlpa > lpa):
+        lpa, snip = mlpa, msnip + f" (= {mlpa:g} LPA a year)"
     floor = rules.get("compensation", {}).get("india_min_lpa", 15)
     if lpa is not None and lpa < floor:
         return False, f"Salary {lpa:g} LPA < {floor} LPA", {}
@@ -1879,6 +1955,12 @@ def render_page(url: str, budget_ms: int = 9000) -> str:
 
 def _fetch_page(url: str) -> tuple[str, list[str]]:
     """Firecrawl-local render (JS pages) with plain-HTTP fallback → (markdown/text, links)."""
+    li = re.search(r"linkedin\.com/jobs/view/(?:[^/?#]*?-)?(\d{8,})", url or "")
+    if li:                                  # the job page itself answers 429 to scripts; the public job endpoint doesn't
+        h = http_get_text(f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{li.group(1)}", timeout=25, quiet=True)
+        txt = _html_to_text(h) if h else ""
+        if len(txt) >= 400:
+            return txt[:30000], re.findall(r'href="(https?://[^"]+)"', h)
     sc = fc_scrape(url)
     md = (sc.get("markdown") or "") if isinstance(sc, dict) else ""
     links = [l for l in (sc.get("links") or []) if isinstance(l, str)] if isinstance(sc, dict) else []
@@ -7402,6 +7484,11 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     run_id = cur.lastrowid
     conn.commit()
     per_source: dict[str, int] = {}
+    _lesson_fails = self_check(rules)               # every mistake the user reported is re-tested before each scan
+    _kv_set("self_check", json.dumps({"at": now_utc(), "failures": _lesson_fails}))
+    print(f"[self-check] lessons.json: {'all pass' if not _lesson_fails else str(len(_lesson_fails)) + ' FAILING'}")
+    for f in _lesson_fails:
+        print(f"  [self-check ✗] {f}")
 
     # 1. gather candidates ------------------------------------------------------
     if custom_urls:
@@ -7617,9 +7704,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        if _kv_get("jobs_rejudged") != "v-2026-12-05-no-ai-roles":
+        if _kv_get("jobs_rejudged") != "v-2026-12-11-monthly-salary":
             revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
-            _kv_set("jobs_rejudged", "v-2026-12-05-no-ai-roles")
+            _kv_set("jobs_rejudged", "v-2026-12-11-monthly-salary")
         else:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()
