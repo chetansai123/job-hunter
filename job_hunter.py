@@ -7140,11 +7140,18 @@ def apply_himalayas_dates(rules: dict) -> int:
     return gone
 
 
+_LISTED_LOGIC = "2026-12-11-page-check-himalayas"   # bump whenever job_still_listed / the page check changes
+
+
 def prune_unlisted_jobs(rules: dict, every_hours: float = 6) -> int:
     """User, 2026-12-10: a role whose page still opens but is gone from the company's careers listing is closed.
     Every stored job is re-checked against its job system's listing every few hours (the full re-check is daily);
     closed ones are deleted (a saved one gets a warning note instead). Jobs on systems that can't be checked stay."""
     conn = get_db()
+    if (conn.execute("SELECT v FROM kv WHERE k='listed_logic'").fetchone() or [""])[0] != _LISTED_LOGIC:
+        conn.execute("DELETE FROM kv WHERE k LIKE 'listed:%'")      # the check itself changed: re-check every job now
+        conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES ('listed_logic', ?)", (_LISTED_LOGIC,))
+        conn.commit()
     last = {r["k"][7:]: r["v"] for r in conn.execute("SELECT k, v FROM kv WHERE k LIKE 'listed:%'")}
     rows = [dict(r) for r in conn.execute("SELECT id, company, title, direct_apply_url, status FROM jobs WHERE status!='applied'")]
     conn.close()
