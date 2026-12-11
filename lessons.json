@@ -189,6 +189,26 @@
    "company": "DataCo",
    "location": "Pune, India",
    "jd": "Build REST APIs in Python with FastAPI and PostgreSQL. Write Python scripts for data migration. Requirements: 2-4 years of Python experience, FastAPI, SQL."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Post linking a JD for two levels: 'React Developer / Senior React Developer, 3-6 yrs' (senior band 5-7) must stay",
+   "kind": "job",
+   "expect": "keep",
+   "title": "React Developer / Senior React Developer",
+   "company": "UST",
+   "location": "Bangalore, India",
+   "jd": "-->\n Apply for UST - React JS Lead I - Software Engineering - RippleHire.com \n en | \n Powered by Ripplehire \n CHANGE LANGUAGE \n English - United States \n Careers at UST\n This job opportunity is no longer available.\n Please click here to view more openings.\n React JS Lead I - Software Engineering \n Job ID: 67987\n 5 - 7 Years\n 8 Openings\n Chennai, Hyderabad, Pune, Bangalore \n Role description\n Position React Developer / Senior React Developer Experience 3-6 Years Location Bangalore / Chennai / Pune / Hyderabad Job Summary We are seeking highly skilled React developers with strong front-end engineering capabilities. The ideal candidate should have experience building enterprise-grade web applications, creating reusable UI components, and designing scalable front-end architectures. Key Responsibilities Design and develop modern web applications using React. Build reusable UI components and libraries. Collaborate with backend, UX, and product teams. Ensure application responsiveness and performance. Participate in design and architecture discussions. Conduct code reviews and enforce coding best practices. Mandatory Skills Strong experience in ReactJS. Expert knowledge of JavaScript (ES6+). HTML5, CSS3, Responsive Design. Redux, Context API, React Query. REST API integration. Git and Agile development practices. Performance optimization techniques. Unit testing frameworks (Jest, React Testing Library). Additional Expectations by Experience 3-6 Years Strong UI development skills. Component-based architecture experience. Responsive design expertise. Good to Have TypeScript. NextJS. Banking and Finacle exposure. Micro Front-End Architecture. Exclusions Profiles focused primarily on: Business Analysis Production Support Implementation Activities Functional Roles\n Skills\n Banking Solutions, Finacle, React, Frontend Development\n View all 1350 role(s) \n About UST\n UST is a global digital transformation solutions provider. For more than 20 years, UST has worked side by side with the world’s best companies to make a real impact through transformation. Powered by technology, inspired by people and led by purpose, UST partners with their clients from design to operation. With deep domain expertise and a future-proof philosophy, UST embeds innovation and agility into their clients’ organizations. With over 30,000 employees in 30 countries, UST builds for boundless impact—touching billions of lives in the process.\n View more \n Wish to submit your profile for future opportunities? \n Click here \n-->\n Copyright © 2026 RippleHire | www.ripplehire.com | Terms of use | Privacy policy"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "KEEP guard: a plain 5+ yrs role is still rejected (two-level rule must not loosen it)",
+   "kind": "job",
+   "expect": "reject",
+   "title": "React Developer",
+   "company": "Acme",
+   "location": "Bangalore, India",
+   "jd": "React Developer. Requirements: 5+ years of experience with React and JavaScript. TypeScript, Redux."
   }
  ]
 }

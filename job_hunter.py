@@ -1611,6 +1611,12 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
     max_min = E.get("max_min_years", 3)
     real_min = [s for s in stmts if s[0] >= 1]
     req = required_experience(jd or "")
+    # one posting for two levels ("React Developer / Senior React Developer · 3-6 yrs", senior band 5-7): the junior
+    # band is your opening (user rule 4: include when 1/2/3 fits a stated range)
+    _two_level = bool(re.search(r"(?:developer|engineer)\s*/\s*(?:senior|sr\.?)\s", t + "\n" + b[:800])) and \
+        any(s[0] <= max_min for s in (req or stmts))
+    if req and _two_level:
+        req = [min(req, key=lambda s: s[0])]
     senior_flag = bool(re.search(r"\bsenior\b|\bsr\b\.?", t)) and not req and _world_senior
     if re.search(r"\bsenior\b|\bsr\b\.?", t) and not senior_flag and (not req or max(s[0] for s in req) > max_min):
         return False, ("Senior title and the JD states no years" if not req
@@ -1621,7 +1627,7 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
         lowest = min(s[0] for s in stmts)
         if lowest > max_min:
             return False, f"Min experience {lowest}+ yrs (> {max_min})", {}
-        if stmts[0][0] > max_min:
+        if stmts[0][0] > max_min and not _two_level:
             return False, f"Experience stated first is {stmts[0][0]}+ yrs (> {max_min})", {}
         if all((s[1] is not None and s[1] <= 1) or (s[0] == 0 and s[1] is None) for s in stmts):
             return False, "Entry-level (0–1 yrs)", {}
@@ -4003,7 +4009,96 @@ def _vet_post_strict(p: dict, rules: dict) -> tuple[bool, str]:
     why = post_role_problem(text) or post_link_problem(text)
     if why:
         return False, why
+    why = linked_jd_problem(text, rules)
+    if why:
+        return False, why
     return True, "ok"
+
+
+_JD_SHAPE = re.compile(r"responsibilit|requirements?\b|qualifications?|what you.ll do|what we.re looking for|about the role|"
+                       r"must have|you will|years? of experience|skills", re.I)
+
+
+def _linked_jd(u: str) -> tuple[str, str, str]:
+    """A link from a post → (status, title, full JD text). status: 'active' | 'dead' | 'unread'."""
+    h = _netloc(u)
+    if h in ("x.com", "twitter.com", "t.co", "lnkd.in", "forms.gle") or "forms" in h or promo_link(u):
+        return "unread", "", ""
+    if h == "linkedin.com" and not re.search(r"linkedin\.com/jobs/view/", u):
+        return "unread", "", ""                          # a profile / company page / another post, not a JD
+    if looks_like_listing(u) or re.search(r"/(?:careers?|jobs|openings|vacancies|join-us|work-with-us)/?$", urllib.parse.urlparse(u).path, re.I):
+        return "unread", "", ""                          # a careers page listing many roles, not this post's JD
+    m = re.match(r"https?://docs\.google\.com/document/d/([A-Za-z0-9_-]+)", u)
+    if m:
+        t = http_get_text(f"https://docs.google.com/document/d/{m.group(1)}/export?format=txt", timeout=20, quiet=True) or ""
+        return ("active" if t else "unread"), (t.strip().split("\n")[0][:120] if t else ""), t
+    jd = structured_jd(u)
+    title = ""
+    if len(jd) < 400:
+        st, _l, text, _f, _a = check_page(u)
+        if st == "dead":
+            return "dead", "", ""
+        jd = text or ""
+        if len(jd) < 400 or "linkedin.com/jobs/view/" in u:
+            md = _fetch_page(u)[0] or ""
+            if len(md) > len(jd):
+                jd = md
+    else:
+        ok_l, how = job_still_listed(u)
+        if ok_l is False:
+            return "dead", "", ""
+    m = re.search(r"^#\s+(.+)$", jd, re.M)
+    title = re.sub(r"\s+", " ", m.group(1)).strip()[:140] if m else ""
+    return "active", title, jd
+
+
+def linked_jd_problem(text: str, rules: dict) -> str:
+    """User, 2026-12-11: 'if it's about posts then you will read the complete posts, right?' — and the JD a post
+    links to. Every job link in the post is opened and its full JD gets the same rules as a job: closed, experience,
+    stack, kind of work, location, salary, agency. An unreadable link leaves the post judged on its own text.
+    Cached per link for 3 days (kv 'pjd:<url>')."""
+    low = (text or "").lower()
+    for u in post_links(text):
+        key = "pjd:" + norm_url(u)
+        try:
+            c = sqlite3.connect(str(DB_PATH), timeout=2)
+            r = c.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
+            c.close()
+        except Exception:
+            r = None
+        if r:
+            at, _, why = r[0].partition("|")
+            if days_ago(at) is not None and days_ago(at) <= 3:
+                if why:
+                    return why
+                continue
+        why = ""
+        try:
+            st, title, jd = _linked_jd(u)
+            if st == "dead":
+                why = f"the job it links to is closed ({_netloc(u)})"
+            elif st == "active" and len(jd) >= 400 and _JD_SHAPE.search(jd):
+                jd = _strip_other_jobs(jd)
+                role_line = next((ln.strip(" -•*🔹#") for ln in (text or "").split("\n") if _ROLE_WORDS.search(ln)), "")
+                ttl = title or role_line[:120] or "Software Engineer"
+                both = low + "\n" + jd.lower()
+                loc = "India" if re.search(r"\bindia\b|bengaluru|bangalore|hyderabad|pune|chennai|mumbai|gurgaon|gurugram|noida|delhi",
+                                           both) else ""
+                ok, reason, _ = analyze_jd(ttl, post_company_key(text), jd, rules, location=loc)
+                if not ok:
+                    why = f"its linked JD: {reason}"
+        except Exception:
+            why = ""
+        try:
+            c = sqlite3.connect(str(DB_PATH), timeout=2)
+            c.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?,?)", (key, now_utc()[:10] + "|" + why))
+            c.commit()
+            c.close()
+        except Exception:
+            pass
+        if why:
+            return why
+    return ""
 
 
 def _vet_post_base(p: dict, rules: dict) -> tuple[bool, str]:
