@@ -31,6 +31,8 @@ jobs:
       GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
       GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
       SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}      # "Find recruiters" (one Google search per click)
+      SERPER_API_KEY_2: ${{ secrets.SERPER_API_KEY_2 }}  # second Serper account: used once the first runs low
+      SERPER_API_KEY_3: ${{ secrets.SERPER_API_KEY_3 }}
       COLD_EMAIL_DIR: /tmp/unused
       SCAN_INTERVAL_MINUTES: '0'
       AUTO_SYNC: '0'

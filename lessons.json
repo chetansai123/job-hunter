@@ -1,0 +1,268 @@
+{
+ "_about": "Every mistake the user reports becomes a permanent test here. Each scan runs self_check() first: a case that the filters get wrong is printed as a failure in the scan log, so a later rule change can never quietly bring the mistake back. Add a case for every new complaint (expect 'reject'), plus a 'keep' case so the fix does not over-block.",
+ "cases": [
+  {
+   "reported": "2026-12-11",
+   "what": "Thinqzo: salary is monthly (Rs 15k-30k a month = 3.6 LPA)",
+   "kind": "job",
+   "expect": "reject",
+   "title": "Associate Product & MERN Stack Developer",
+   "company": "Thinqzo",
+   "location": "Chennai, TN, India",
+   "jd": "Posting Title: Associate Product & MERN Stack Developer · Job Type: Full time · Work Experience: 1-3 years · Salary: 25 - 30K\nWe build web products with React, Node.js, Express and MongoDB (MERN).\nRequirements\n1–3 years of professional experience in a development role\n1–2 years of hands-on MERN stack development experience with React and Node.js\nSalary: ₹15,000 – ₹30,000 per month (based on skills & experience)\nInterview Mode: In-Person"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Thinqzo: bare '25 - 30K' with no currency on an India job",
+   "kind": "job",
+   "expect": "reject",
+   "title": "MERN Stack Developer",
+   "company": "Example",
+   "location": "Chennai, India",
+   "jd": "Work Experience: 1-3 years · Salary: 25 - 30K\nWe build web apps with React, Node.js, Express and MongoDB. You will build React frontends and Node.js APIs.\nRequirements: 1-3 years of experience with React and Node.js."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "ZeaByte: 'Up to Rs 40,000/month' = 4.8 LPA",
+   "kind": "job",
+   "expect": "reject",
+   "title": "JavaScript Developer & AI Support (Work From Home)",
+   "company": "Zeabyte Limited",
+   "location": "Surat, Gujarat, India",
+   "jd": "You will build features in JavaScript and TypeScript, React front ends and Node.js scripts.\nRequirements: 1-2 years of experience with JavaScript and TypeScript.\nWhat we offer\n- Up to ₹40,000/month, depending on skills and experience, with a review after probation"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "guard: a yearly 18-24 LPA job with '50K users' in the text must stay",
+   "kind": "job",
+   "expect": "keep",
+   "title": "Full Stack Developer",
+   "company": "Example",
+   "location": "Bengaluru, India",
+   "jd": "We serve 50K users across India.\nYou will build React and Next.js frontends and Node.js / TypeScript APIs.\nRequirements: 2-4 years of experience with React, Node.js and TypeScript.\nCTC: 18-24 LPA"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "guard: Rs 1,50,000 per month (18 LPA) must stay",
+   "kind": "job",
+   "expect": "keep",
+   "title": "Backend Developer (Node.js)",
+   "company": "Example",
+   "location": "Pune, India",
+   "jd": "You will build Node.js and TypeScript services and React dashboards.\nRequirements: 2-3 years of experience with Node.js and TypeScript.\nSalary: ₹1,50,000 per month"
+  },
+  {
+   "reported": "2026-12-10",
+   "what": "Ericsson 'Agentic Backend Engineer - Orchestration' is not the user's domain",
+   "kind": "title",
+   "expect": "reject",
+   "title": "Agentic Backend Engineer - Orchestration"
+  },
+  {
+   "reported": "2026-12-06",
+   "what": "guard: Full Stack AI Engineer is the user's domain",
+   "kind": "title",
+   "expect": "keep",
+   "title": "Full Stack AI Engineer"
+  },
+  {
+   "reported": "2026-12-09",
+   "what": "Java full stack posts",
+   "kind": "post",
+   "expect": "reject",
+   "text": "We're hiring! Java Full Stack Developer (Spring Boot + React), 2-4 years, Bangalore. Send your CV to jobs@example.com #javafullstack"
+  },
+  {
+   "reported": "2026-12-09",
+   "what": "Android / React Native mobile posts",
+   "kind": "post",
+   "expect": "reject",
+   "text": "Hiring React Native Developer for our Android and iOS apps. 2+ years. Remote India. DM me."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "EnthuZiastic 'Python Teacher - Remote Job' is teaching, not development",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Python Teacher - Remote Job"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Thinkgrid Labs: closed job link redirects up to the company's job list",
+   "kind": "redirect",
+   "expect": "reject",
+   "url": "https://careerspage.io/thinkgrid-labs/full-stack-engineer-remote-th115",
+   "final": "https://careerspage.io/thinkgrid-labs"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "guard: a redirect to the same job with a trailing slash is not closed",
+   "kind": "redirect",
+   "expect": "keep",
+   "url": "https://jobs.example.com/acme/full-stack-dev-123",
+   "final": "https://jobs.example.com/acme/full-stack-dev-123/"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Weekday 'Media Programmer (Audio, Video, Graphics & 3D)': recruiter posting for a client, media/AI-training work",
+   "kind": "job",
+   "expect": "reject",
+   "title": "Media Programmer, Audio, Video, Graphics and 3D",
+   "company": "Weekday (YC W21)",
+   "location": "Worldwide / Remote",
+   "jd": "# Media Programmer (Audio, Video, Graphics & 3D)\n\n> Weekday AI · United States (Remote) · Contract · Posted 2026-12-11\n\n**Workplace:** remote\n\n**Department:** AI Training\n\n## Description\n\n**This role is for one of Weekday's clients.**\n\n**Role Type:** Contractor  \n**Location:** Global – Fully Remote  \n**Compensation:** $60–$120/hour equivalent, paid per accepted task  \n**Work Commitment:** 15+ hours per week  \n**Schedule:** Flexible working hours\n\n## About the Role\n\nWe are seeking skilled **Media Programmers** with strong programming capabilities and practical experience in audio, video, graphics, imaging, 3D, or animation technologies to contribute to projects focused on improving advanced AI systems.\n\nIn this role, you will combine your media-domain expertise with software development skills to create realistic technical challenges, build reproducible solutions, evaluate generated outputs, and establish objective standards for technical correctness and quality.\n\nWe are particularly interested in candidates who have personally developed media tools, plugins, scripts, or automated technical workflows. Experience limited to using creative software for editing, designing, or content production will not be sufficient. Prior professional AI-training experience is not required.\n\n## Requirements\n\n## Key Responsibilities\n\n-   Design realistic and technically challenging tasks based on audio, video, graphics, imaging, 3D, or animation workflows.\n-   Develop scripts, plugins, software tools, and automated media-processing pipelines.\n-   Build reproducible technical solutions, reference implementations, and automated evaluation checks.\n-   Evaluate AI-generated code, processed media, and other technical deliverables.\n-   Identify and troubleshoot issues related to media formats, output quality, audio-video synchronisation, rendering, and processing performance.\n-   Assess technical accuracy, workflow reliability, and reproducibility of media-processing solutions.\n-   Identify problems involving pipeline integration, compatibility, automation, and media output consistency.\n-   Develop objective evaluation criteria to assess the correctness and quality of generated technical work.\n\n## Areas of Expertise\n\nCandidates should have practical programming experience in one or more of the following areas:\n\n-   Audio Programming and Digital Signal Processing\n-   Video Processing and Automation\n-   Computer Graphics and Rendering\n-   Image Processing and Computer Vision\n-   3D Modelling and Processing\n-   Animation and Motion Graphics\n-   Media Pipeline Development\n-   Graphics Programming and Shader Development\n-   Multimedia Software and Tool Development\n\n## Required Qualifications & Experience\n\n-   Strong programming and coding skills with practical software development experience.\n-   Demonstrated experience personally building a media-related tool, plugin, script, or automated technical workflow.\n-   Practical expertise in at least one media specialisation: audio, video, graphics, imaging, 3D, or animation.\n-   Ability to develop and maintain scripts, tools, plugins, and automated processing workflows.\n-   Experience evaluating media outputs and identifying technical issues.\n-   Understanding of media formats, processing workflows, rendering, and output quality.\n-   Ability to create reproducible solutions and validate technical results through structured checks.\n-   Strong analytical, debugging, and problem-solving capabilities.\n\n**Important:** Simply using creative applications for editing, graphic design, animation, or content creation does not meet the technical requirements. Candidates must demonstrate that they have developed or automated a technical media workflow themselves.\n\n## Public Proof of Technical Expertise\n\nStrong applicants should provide verifiable evidence of their programming and media-development capabilities, such as:\n\n-   GitHub repositories containing media tools, plugins, or automation scripts.\n-   Public technical demonstrations, portfolios, or project documentation.\n-   Contributions to open-source media software.\n-   Audio, video, graphics, rendering, or 3D-processing projects.\n-   Tools, scripts, or plugins developed for platforms such as Blender, Maya, Houdini, Unreal Engine, Unity, Adobe products, or DaVinci Resolve.\n-   FFmpeg-based automation and media-processing projects.\n-   OpenCV, image-processing, or computer-vision implementations.\n-   Digital signal processing, shader programming, or rendering projects.\n\nCandidates should share relevant links demonstrating their personal contribution to the development of these tools or workflows.\n\n## Preferred Qualifications\n\n-   Experience building a substantial media tool, plugin, software application, or automated processing pipeline.\n-   Strong Python programming skills; Python proficiency is strongly preferred.\n-   Experience with media-processing libraries, frameworks, and tools.\n-   Familiarity with testing media outputs and validating technica"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Same Weekday JD under another company name: the 'role is for one of ... clients' wording alone must reject it",
+   "kind": "job",
+   "expect": "reject",
+   "title": "Media Programmer, Audio, Video, Graphics and 3D",
+   "company": "Acme",
+   "location": "Worldwide",
+   "jd": "# Media Programmer (Audio, Video, Graphics & 3D)\n\n> Weekday AI · United States (Remote) · Contract · Posted 2026-12-11\n\n**Workplace:** remote\n\n**Department:** AI Training\n\n## Description\n\n**This role is for one of Weekday's clients.**\n\n**Role Type:** Contractor  \n**Location:** Global – Fully Remote  \n**Compensation:** $60–$120/hour equivalent, paid per accepted task  \n**Work Commitment:** 15+ hours per week  \n**Schedule:** Flexible working hours\n\n## About the Role\n\nWe are seeking skilled **Media Programmers** with strong programming capabilities and practical experience in audio, video, graphics, imaging, 3D, or animation technologies to contribute to projects focused on improving advanced AI systems.\n\nIn this role, you will combine your media-domain expertise with software development skills to create realistic technical challenges, build reproducible solutions, evaluate generated outputs, and establish objective standards for technical correctness and quality.\n\nWe are particularly interested in candidates who have personally developed media tools, plugins, scripts, or automated technical workflows. Experience limited to using creative software for editing, designing, or content production will not be sufficient. Prior professional AI-training experience is not required.\n\n## Requirements\n\n## Key Responsibilities\n\n-   Design realistic and technically challenging tasks based on audio, video, graphics, imaging, 3D, or animation workflows.\n-   Develop scripts, plugins, software tools, and automated media-processing pipelines.\n-   Build reproducible technical solutions, reference implementations, and automated evaluation checks.\n-   Evaluate AI-generated code, processed media, and other technical deliverables.\n-   Identify and troubleshoot issues related to media formats, output quality, audio-video synchronisation, rendering, and processing performance.\n-   Assess technical accuracy, workflow reliability, and reproducibility of media-processing solutions.\n-   Identify problems involving pipeline integration, compatibility, automation, and media output consistency.\n-   Develop objective evaluation criteria to assess the correctness and quality of generated technical work.\n\n## Areas of Expertise\n\nCandidates should have practical programming experience in one or more of the following areas:\n\n-   Audio Programming and Digital Signal Processing\n-   Video Processing and Automation\n-   Computer Graphics and Rendering\n-   Image Processing and Computer Vision\n-   3D Modelling and Processing\n-   Animation and Motion Graphics\n-   Media Pipeline Development\n-   Graphics Programming and Shader Development\n-   Multimedia Software and Tool Development\n\n## Required Qualifications & Experience\n\n-   Strong programming and coding skills with practical software development experience.\n-   Demonstrated experience personally building a media-related tool, plugin, script, or automated technical workflow.\n-   Practical expertise in at least one media specialisation: audio, video, graphics, imaging, 3D, or animation.\n-   Ability to develop and maintain scripts, tools, plugins, and automated processing workflows.\n-   Experience evaluating media outputs and identifying technical issues.\n-   Understanding of media formats, processing workflows, rendering, and output quality.\n-   Ability to create reproducible solutions and validate technical results through structured checks.\n-   Strong analytical, debugging, and problem-solving capabilities.\n\n**Important:** Simply using creative applications for editing, graphic design, animation, or content creation does not meet the technical requirements. Candidates must demonstrate that they have developed or automated a technical media workflow themselves.\n\n## Public Proof of Technical Expertise\n\nStrong applicants should provide verifiable evidence of their programming and media-development capabilities, such as:\n\n-   GitHub repositories containing media tools, plugins, or automation scripts.\n-   Public technical demonstrations, portfolios, or project documentation.\n-   Contributions to open-source media software.\n-   Audio, video, graphics, rendering, or 3D-processing projects.\n-   Tools, scripts, or plugins developed for platforms such as Blender, Maya, Houdini, Unreal Engine, Unity, Adobe products, or DaVinci Resolve.\n-   FFmpeg-based automation and media-processing projects.\n-   OpenCV, image-processing, or computer-vision implementations.\n-   Digital signal processing, shader programming, or rendering projects.\n\nCandidates should share relevant links demonstrating their personal contribution to the development of these tools or workflows.\n\n## Preferred Qualifications\n\n-   Experience building a substantial media tool, plugin, software application, or automated processing pipeline.\n-   Strong Python programming skills; Python proficiency is strongly preferred.\n-   Experience with media-processing libraries, frameworks, and tools.\n-   Familiarity with testing media outputs and validating technica"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "IBS 'Software Developer - Operations Research (AdOpt)': C + LP/MILP solver work, Python only as scripting",
+   "kind": "job",
+   "expect": "reject",
+   "title": "Software Developer – Operations Research (AdOpt)",
+   "company": "IBS",
+   "location": "India",
+   "jd": "Job Summary\nThe Software Developer participates in the design of new optimization software products and enhancements to existing products. This position reports to the Products Development Manager and works closely with the R&D team and customers to deliver mission-critical software components. The ideal candidate has the skills required to solve large-scale combinatorial optimization problems, including strong algorithmic thinking, complexity analysis, data structures, and the ability to analyze large datasets.\nThis is a hands-on position in which the Software Developer helps drive the adoption of new architectures while working side by side with fellow developers to implement new product features and maintain high-quality development practices. The candidate must meet project deadlines and ensure that software quality meets company standards. Excellent communication skills are required, as the role involves close collaboration with fellow developers, Product Managers, architects, and customers.\nAt IBS, OR developers work on large-scale, complex optimization problems that require careful attention to correctness, runtime performance, and memory usage. Creativity and modeling skills are key assets that we put to the test.\nMajor Tasks\nParticipate in the design and analysis of solver-related software components.\nProgram, debug, inspect, correct, and perform unit and integration testing.\nQuestion existing methods when needed, analyze algorithmic bottlenecks and flaws, and propose improvements.\nParticipate in writing technical documents, including functional specifications and design documents.\nEstimate time frames and resource requirements for development tasks in projects.\nProvide technical support to clients and employees.\nWork with customer-facing teams to understand customer needs and validate the feasibility of product commitments.\nPerform other related duties as assigned.\nQualifications\nBSc. (M.Sc. or Ph.D. is an asset) in Computer Science, Applied Mathematics, Operations Research, or another related field.\nAt least 3 years of experience in software development.\nExperience developing software to solve large-scale, computationally intensive problems.\nUnderstanding of mathematical optimization concepts, including Linear Programming (LP) and Mixed Integer Linear Programming (MILP).\nFamiliarity with optimization techniques and algorithms such as graph algorithms, shortest path, dynamic programming, or related methods.\nExperience with C programming or another related low-level programming language.\nExperience with the POSIX operating system and shell/Perl/Python scripting.\nAsset: familiar with version control concepts.\nTeam oriented, results oriented, with strong customer focus."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Kodland 'APAC | Python': part-time teaching Python to children",
+   "kind": "job",
+   "expect": "reject",
+   "title": "APAC | Python",
+   "company": "Kodland",
+   "location": "Worldwide",
+   "jd": "About the Company:\nKodland \nis an international online coding and digital skills school that helps children aged 5 to 17 take their first steps into the world of programming and technology.\nAbout the Role:\nAre you a passionate programmer who loves coding and computer games? Would you like to help children create their first projects and take their first steps into the programming world by teaching them Python? If so, this opportunity is perfect for you!\nResponsibilities:\nDeliver fun and interactive Python Programming lessons using provided materials.\nDevelop your own skills under the guidance of experienced Kodland teachers.\nShare feedback about lessons with the Kodland team.\nRegularly report on student progress and help improve the learning experience.\nBe a positive representative of Kodland and contribute creative ideas to support students.\nAttend all training and support sessions provided throughout the hiring process.\nJoin our team today and experience the joy of teaching with Kodland! 💙\nPlease note: This is a part-time freelance position. There is no fixed or guaranteed income.\nRequirements:\nIntermediate level Python experience.\nAvailability of at least 10 hours per week.\nYou love teaching and connecting with children and young people.\nYou speak English fluently (C1)\nWilling to work flexible hours: \nWeekdays: 4 pm - 10 pm ( Sdyney or Singapore time )\nWeekends: 10 am– 8 pm (Sdyney or Singapore time )\nYou'll have to successfully pass a digital skills test to demonstrate your coding abilities\nFully remote working arrangement.\nFlexible working hours that you can completely arrange yourself.\nTech setup: stable internet (min 20 Mbps), webcam, headset, and quiet workspace."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Kodland: job system lists only the Philippines and Malaysia",
+   "kind": "job",
+   "expect": "reject",
+   "title": "APAC | Python",
+   "company": "Kodland",
+   "location": "Remote — Philippines / Kuala Lumpur, Malaysia",
+   "jd": "Python developer. React and Node.js. 2+ years. Fully remote."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Scaler 'Python Instructor'",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Python Instructor",
+   "company": "Scaler"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "KEEP guard: edtech full-stack job that mentions students and teachers",
+   "kind": "job",
+   "expect": "keep",
+   "title": "Full Stack Developer",
+   "company": "EduCo",
+   "location": "Bengaluru, India",
+   "jd": "We build our web app in React, Node.js and TypeScript for schools. You will build lesson-planning tools used by students and teachers. Requirements: 2+ years of experience with React and Node.js. Strong JavaScript and TypeScript."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "KEEP guard: React/Node job on a video platform",
+   "kind": "job",
+   "expect": "keep",
+   "title": "Software Engineer, Video Platform",
+   "company": "StreamCo",
+   "location": "Bengaluru, India",
+   "jd": "Build our video platform's web dashboard in React, TypeScript and Node.js. Requirements: 2-4 years of experience with React and Node.js, REST APIs, PostgreSQL."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "KEEP guard: Python/FastAPI backend that also writes Python scripts",
+   "kind": "job",
+   "expect": "keep",
+   "title": "Backend Engineer (Python/FastAPI)",
+   "company": "DataCo",
+   "location": "Pune, India",
+   "jd": "Build REST APIs in Python with FastAPI and PostgreSQL. Write Python scripts for data migration. Requirements: 2-4 years of Python experience, FastAPI, SQL."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Post linking a JD for two levels: 'React Developer / Senior React Developer, 3-6 yrs' (senior band 5-7) must stay",
+   "kind": "job",
+   "expect": "keep",
+   "title": "React Developer / Senior React Developer",
+   "company": "UST",
+   "location": "Bangalore, India",
+   "jd": "-->\n Apply for UST - React JS Lead I - Software Engineering - RippleHire.com \n en | \n Powered by Ripplehire \n CHANGE LANGUAGE \n English - United States \n Careers at UST\n This job opportunity is no longer available.\n Please click here to view more openings.\n React JS Lead I - Software Engineering \n Job ID: 67987\n 5 - 7 Years\n 8 Openings\n Chennai, Hyderabad, Pune, Bangalore \n Role description\n Position React Developer / Senior React Developer Experience 3-6 Years Location Bangalore / Chennai / Pune / Hyderabad Job Summary We are seeking highly skilled React developers with strong front-end engineering capabilities. The ideal candidate should have experience building enterprise-grade web applications, creating reusable UI components, and designing scalable front-end architectures. Key Responsibilities Design and develop modern web applications using React. Build reusable UI components and libraries. Collaborate with backend, UX, and product teams. Ensure application responsiveness and performance. Participate in design and architecture discussions. Conduct code reviews and enforce coding best practices. Mandatory Skills Strong experience in ReactJS. Expert knowledge of JavaScript (ES6+). HTML5, CSS3, Responsive Design. Redux, Context API, React Query. REST API integration. Git and Agile development practices. Performance optimization techniques. Unit testing frameworks (Jest, React Testing Library). Additional Expectations by Experience 3-6 Years Strong UI development skills. Component-based architecture experience. Responsive design expertise. Good to Have TypeScript. NextJS. Banking and Finacle exposure. Micro Front-End Architecture. Exclusions Profiles focused primarily on: Business Analysis Production Support Implementation Activities Functional Roles\n Skills\n Banking Solutions, Finacle, React, Frontend Development\n View all 1350 role(s) \n About UST\n UST is a global digital transformation solutions provider. For more than 20 years, UST has worked side by side with the world’s best companies to make a real impact through transformation. Powered by technology, inspired by people and led by purpose, UST partners with their clients from design to operation. With deep domain expertise and a future-proof philosophy, UST embeds innovation and agility into their clients’ organizations. With over 30,000 employees in 30 countries, UST builds for boundless impact—touching billions of lives in the process.\n View more \n Wish to submit your profile for future opportunities? \n Click here \n-->\n Copyright © 2026 RippleHire | www.ripplehire.com | Terms of use | Privacy policy"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "KEEP guard: a plain 5+ yrs role is still rejected (two-level rule must not loosen it)",
+   "kind": "job",
+   "expect": "reject",
+   "title": "React Developer",
+   "company": "Acme",
+   "location": "Bangalore, India",
+   "jd": "React Developer. Requirements: 5+ years of experience with React and JavaScript. TypeScript, Redux."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "EnthuZiastic 'HTML Developer - Remote Job' on Himalayas: posted 2023-10-09, shown as Nov 2026. EnthuZiastic re-posts old jobs: its undated Himalayas jobs are never shown",
+   "kind": "relister",
+   "expect": "reject",
+   "company_slug": "enthuziastic"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "KEEP guard: a company whose Himalayas jobs are recent is not a re-lister",
+   "kind": "relister",
+   "expect": "keep",
+   "company_slug": "alignerr"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "HARD RULE: a Himalayas job whose page hasn't been read (date + full JD) is never shown",
+   "kind": "himalayas",
+   "expect": "reject",
+   "url": "https://himalayas.app/companies/some-new-co/jobs/react-developer-123",
+   "title": "React Developer",
+   "company": "Some New Co",
+   "location": "Worldwide"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "EnthuZiastic HTML Developer: its page says posted 2023-10-09",
+   "kind": "himalayas",
+   "expect": "reject",
+   "url": "https://himalayas.app/companies/enthuziastic/jobs/html-developer-remote-job",
+   "title": "HTML Developer - Remote Job",
+   "company": "EnthuZiastic",
+   "location": "India / Remote"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "KEEP guard: Alignerr's page was read, recent, full JD passes",
+   "kind": "himalayas",
+   "expect": "keep",
+   "url": "https://himalayas.app/companies/alignerr/jobs/frontend-typescript-engineer",
+   "title": "Frontend TypeScript Engineer",
+   "company": "Alignerr",
+   "location": "India / Remote"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Berry Virtual 'Webflow Developer': no-code site builder role (like WordPress, rule 10)",
+   "kind": "himalayas",
+   "expect": "reject",
+   "url": "https://himalayas.app/companies/berry-virtual-medvirtual-ai-virtual/jobs/webflow-developer-1378872554",
+   "title": "Webflow Developer",
+   "company": "Berry Virtual",
+   "location": "India / Remote"
+  }
+ ]
+}
