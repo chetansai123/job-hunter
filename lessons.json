@@ -209,6 +209,20 @@
    "company": "Acme",
    "location": "Bangalore, India",
    "jd": "React Developer. Requirements: 5+ years of experience with React and JavaScript. TypeScript, Redux."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "EnthuZiastic 'HTML Developer - Remote Job' on Himalayas: posted 2023-10-09, shown as Nov 2026. EnthuZiastic re-posts old jobs: its undated Himalayas jobs are never shown",
+   "kind": "relister",
+   "expect": "reject",
+   "company_slug": "enthuziastic"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "KEEP guard: a company whose Himalayas jobs are recent is not a re-lister",
+   "kind": "relister",
+   "expect": "keep",
+   "company_slug": "alignerr"
   }
  ]
 }

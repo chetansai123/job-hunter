@@ -1365,6 +1365,9 @@ def self_check(rules: dict) -> list[str]:
             elif c["kind"] == "jobtitle":
                 ok, why = passes_hard_filters(c["title"], c.get("company", ""), "", "", rules)
                 rejected = not ok
+            elif c["kind"] == "relister":
+                rejected = c["company_slug"] in _himalayas_relisters()
+                why = "Himalayas re-lister"
             elif c["kind"] == "redirect":
                 rejected = _sent_up_to_list(c["url"], c["final"])
                 why = "treated as closed"
@@ -5887,6 +5890,17 @@ def _himalayas_real_dates() -> dict:
     return _HIM_DATES
 
 
+def _himalayas_relisters() -> set[str]:
+    """Companies whose Himalayas jobs were found, on their own pages, to be more than a year older than the date
+    Himalayas' feed gave them: their unverified jobs are old re-posts (EnthuZiastic: 2023 jobs shown as Nov 2026)."""
+    out = set()
+    for u, d in _himalayas_real_dates().items():
+        m = re.search(r"/companies/([^/]+)/", u)
+        if m and (days_ago(d) or 0) > 365:
+            out.add(m.group(1))
+    return out
+
+
 def resolve_direct(company: str, title: str, rules: dict | None = None) -> tuple[str, str] | None:
     """Company's own posting on a public ATS board → (url, ATS location). The full title must match, seniority tokens must
     be identical, and an India-eligible posting is preferred when the company lists the same role in several places."""
@@ -6642,11 +6656,15 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
                 real = _himalayas_real_dates().get(job["direct_apply_url"].split("?")[0])
                 if real:                                         # the page's own datePosted, read in a real browser
                     _POSTED_CACHE[job["direct_apply_url"]] = real
-                elif job.get("posted_date") or job.get("date"):
-                    # Himalayas' API date is when it last RE-LISTED the job (EnthuZiastic's 2023 role showed as Nov 2026),
-                    # and its pages block scripts: keep the job, but say plainly the date is unconfirmed (user, 2026-12-11)
-                    _POSTED_CACHE.setdefault(job["direct_apply_url"], (job.get("posted_date") or job.get("date"))[:10])
-                    job["match_reason_extra"] += " · ⚠ posting date unverified: Himalayas re-lists old jobs, check the date on the page before applying"
+                else:
+                    # Himalayas' API date is when it last RE-LISTED the job, and its pages block scripts (EnthuZiastic's
+                    # 2023 Python Teacher and HTML Developer both showed as Nov 2026). User, 2026-12-11, twice: an old job
+                    # must never show. So a Himalayas-only job waits, unshown, until its page's real date is read
+                    # (data/himalayas_dates.json); it is re-tried every scan, never thrown away.
+                    co = re.search(r"himalayas\.app/companies/([^/]+)/", job["direct_apply_url"])
+                    if co and co.group(1) in _himalayas_relisters():
+                        return None, f"Himalayas re-lister: {co.group(1)} re-posts years-old jobs as new (date unverified)"
+                    return None, "Himalayas date unverified: held until the job page's real posting date is read"
             else:
                 return None, "board-only: no company link and no apply e-mail"
     job.update(direct_apply_url=url, link_type=link_type, board_url=board_url, apply_email=apply_email,
@@ -7773,7 +7791,7 @@ REMOTE_VERIFY_EXTRA = int(os.environ.get("REMOTE_VERIFY_EXTRA", "250"))   # remo
 SCAN_MODE = os.environ.get("SCAN_MODE", "full").lower()      # "light" = job APIs only (fast); "full" = + LinkedIn, careers pages, Apify
 REJECT_RECHECK_DAYS = 3
 _TEMP_REJECT = re.compile(r"unreadable|rate limit|could not be verified|board-only|no company link|timed? ?out|company cap|"
-                          r"company pays|company posting|not found \(board|unreachable", re.I)
+                          r"company pays|company posting|not found \(board|unreachable|held until", re.I)
 
 
 def _recheck_after(reason: str) -> float:
