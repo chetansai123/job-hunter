@@ -125,7 +125,10 @@
    "rust",
    "haskell",
    "golang",
-   "clojure"
+   "clojure",
+   "webflow",
+   "wix",
+   "squarespace"
   ],
   "_blocked_note": "Updated 2026-12-01: Java-based roles are OUT (user: not what I'm looking for); a JD must name React/Node/JS/TS/Next.js unless it is a frontend/full-stack/web title. Python + FastAPI stay yours (2026-11-25). Spring/Hibernate/J2EE, .NET, PHP, Django, Ruby, Kotlin, C++ etc. stay blocked."
  },

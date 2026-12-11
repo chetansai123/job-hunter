@@ -223,6 +223,46 @@
    "kind": "relister",
    "expect": "keep",
    "company_slug": "alignerr"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "HARD RULE: a Himalayas job whose page hasn't been read (date + full JD) is never shown",
+   "kind": "himalayas",
+   "expect": "reject",
+   "url": "https://himalayas.app/companies/some-new-co/jobs/react-developer-123",
+   "title": "React Developer",
+   "company": "Some New Co",
+   "location": "Worldwide"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "EnthuZiastic HTML Developer: its page says posted 2023-10-09",
+   "kind": "himalayas",
+   "expect": "reject",
+   "url": "https://himalayas.app/companies/enthuziastic/jobs/html-developer-remote-job",
+   "title": "HTML Developer - Remote Job",
+   "company": "EnthuZiastic",
+   "location": "India / Remote"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "KEEP guard: Alignerr's page was read, recent, full JD passes",
+   "kind": "himalayas",
+   "expect": "keep",
+   "url": "https://himalayas.app/companies/alignerr/jobs/frontend-typescript-engineer",
+   "title": "Frontend TypeScript Engineer",
+   "company": "Alignerr",
+   "location": "India / Remote"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Berry Virtual 'Webflow Developer': no-code site builder role (like WordPress, rule 10)",
+   "kind": "himalayas",
+   "expect": "reject",
+   "url": "https://himalayas.app/companies/berry-virtual-medvirtual-ai-virtual/jobs/webflow-developer-1378872554",
+   "title": "Webflow Developer",
+   "company": "Berry Virtual",
+   "location": "India / Remote"
   }
  ]
 }

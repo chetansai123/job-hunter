@@ -1365,6 +1365,9 @@ def self_check(rules: dict) -> list[str]:
             elif c["kind"] == "jobtitle":
                 ok, why = passes_hard_filters(c["title"], c.get("company", ""), "", "", rules)
                 rejected = not ok
+            elif c["kind"] == "himalayas":
+                why, _pg = himalayas_page_problem(c["url"], c.get("title", ""), c.get("company", ""), c.get("location", ""), rules)
+                rejected = bool(why)
             elif c["kind"] == "relister":
                 rejected = c["company_slug"] in _himalayas_relisters()
                 why = "Himalayas re-lister"
@@ -5890,11 +5893,47 @@ def _himalayas_real_dates() -> dict:
     return _HIM_DATES
 
 
+_HIM_PAGES: dict | None = None
+
+
+def _himalayas_pages() -> dict:
+    """data/himalayas_pages.json: Himalayas job URL → what its own page says, read in a real browser (the pages block
+    scripts): {"date", "jd" (the complete job description), "loc" (who may apply), "read"}. HARD RULE (user,
+    2026-12-11): a Himalayas job is shown only after its page has been read this way and its full JD passed every rule."""
+    global _HIM_PAGES
+    if _HIM_PAGES is None:
+        try:
+            _HIM_PAGES = json.loads(Path(__file__).with_name("data").joinpath("himalayas_pages.json").read_text())
+        except Exception:
+            _HIM_PAGES = {}
+    return _HIM_PAGES
+
+
+def himalayas_page_problem(url: str, title: str, company: str, location: str, rules: dict) -> tuple[str, dict | None]:
+    """The Himalayas hard rule → ('' and the page record) when the job may be shown, else (reason, None)."""
+    u = (url or "").split("?")[0]
+    pg = _himalayas_pages().get(u)
+    if not pg or not pg.get("date") or len(pg.get("jd") or "") < 300:
+        co = re.search(r"himalayas\.app/companies/([^/]+)/", u)
+        if co and co.group(1) in _himalayas_relisters():
+            return f"Himalayas re-lister: {co.group(1)} re-posts years-old jobs as new (page not read)", None
+        return "Himalayas job page not read yet: held until its date and full JD are read on the page", None
+    if (days_ago(pg["date"]) or 0) > _max_age(rules, location or ""):
+        return f"stale posting (Himalayas page says posted {pg['date']})", None
+    loc = pg.get("loc") or location or ""
+    ok, why, _ = analyze_jd(title, company, pg["jd"], rules, loc, "", u)
+    if not ok:
+        return f"Himalayas page JD: {why}", None
+    return "", pg
+
+
 def _himalayas_relisters() -> set[str]:
     """Companies whose Himalayas jobs were found, on their own pages, to be more than a year older than the date
     Himalayas' feed gave them: their unverified jobs are old re-posts (EnthuZiastic: 2023 jobs shown as Nov 2026)."""
     out = set()
-    for u, d in _himalayas_real_dates().items():
+    dates = dict(_himalayas_real_dates())
+    dates.update({u: p.get("date") for u, p in _himalayas_pages().items() if p.get("date")})
+    for u, d in dates.items():
         m = re.search(r"/companies/([^/]+)/", u)
         if m and (days_ago(d) or 0) > 365:
             out.add(m.group(1))
@@ -6653,18 +6692,12 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
             elif _netloc(job["direct_apply_url"]).endswith("himalayas.app") and remote_scope(job.get("location", ""), jd, rules):
                 link_type, status = "direct", "active"       # posted by the company on Himalayas: apply there
                 job["match_reason_extra"] = " · apply on Himalayas (the company posted it there directly)"
-                real = _himalayas_real_dates().get(job["direct_apply_url"].split("?")[0])
-                if real:                                         # the page's own datePosted, read in a real browser
-                    _POSTED_CACHE[job["direct_apply_url"]] = real
-                else:
-                    # Himalayas' API date is when it last RE-LISTED the job, and its pages block scripts (EnthuZiastic's
-                    # 2023 Python Teacher and HTML Developer both showed as Nov 2026). User, 2026-12-11, twice: an old job
-                    # must never show. So a Himalayas-only job waits, unshown, until its page's real date is read
-                    # (data/himalayas_dates.json); it is re-tried every scan, never thrown away.
-                    co = re.search(r"himalayas\.app/companies/([^/]+)/", job["direct_apply_url"])
-                    if co and co.group(1) in _himalayas_relisters():
-                        return None, f"Himalayas re-lister: {co.group(1)} re-posts years-old jobs as new (date unverified)"
-                    return None, "Himalayas date unverified: held until the job page's real posting date is read"
+                why_h, pg = himalayas_page_problem(job["direct_apply_url"], job["title"], job["company"], job.get("location", ""), rules)
+                if why_h:
+                    return None, why_h
+                _POSTED_CACHE[job["direct_apply_url"]] = pg["date"]   # the page's own datePosted, read in a real browser
+                if pg.get("loc"):
+                    job["location"] = pg["loc"]
             else:
                 return None, "board-only: no company link and no apply e-mail"
     job.update(direct_apply_url=url, link_type=link_type, board_url=board_url, apply_email=apply_email,
@@ -7346,18 +7379,13 @@ def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: floa
 def apply_himalayas_dates(rules: dict) -> int:
     """Stored Himalayas jobs: the real datePosted (data/himalayas_dates.json) replaces the API's re-listing date; jobs
     older than the age limit are removed (a saved one gets a note). Cheap: runs every scan."""
-    real = _himalayas_real_dates()
-    if not real:
-        return 0
     conn = get_db()
     gone = fixed = 0
     for r in conn.execute("SELECT id, company, title, direct_apply_url, location, posted_date, status FROM jobs "
                           "WHERE direct_apply_url LIKE 'https://himalayas.app/%' AND status!='applied'").fetchall():
-        d = real.get(r["direct_apply_url"].split("?")[0])
-        if not d:
-            continue
-        if (days_ago(d) or 0) > _max_age(rules, r["location"] or ""):
-            why = f"stale posting (Himalayas page says posted {d}; its feed showed {r['posted_date']})"
+        why, pg = himalayas_page_problem(r["direct_apply_url"], r["title"], r["company"], r["location"] or "", rules)
+        d = pg["date"] if pg else ""
+        if why:
             if r["status"] == "saved":
                 conn.execute("UPDATE jobs SET notes=? WHERE id=?", (f"⚠ {why}", r["id"]))
             else:
@@ -7368,10 +7396,12 @@ def apply_himalayas_dates(rules: dict) -> int:
         elif d != (r["posted_date"] or "")[:10]:
             conn.execute("UPDATE jobs SET posted_date=?, match_reason=REPLACE(match_reason, ' · ⚠ posting date unverified: Himalayas re-lists old jobs, check the date on the page before applying', '') WHERE id=?", (d, r["id"]))
             fixed += 1
+        if pg and pg.get("loc") and pg["loc"] != (r["location"] or ""):
+            conn.execute("UPDATE jobs SET location=? WHERE id=?", (pg["loc"], r["id"]))
     conn.commit()
     conn.close()
     if gone or fixed:
-        print(f"[himalayas dates] {gone} removed as old, {fixed} dates corrected from the job pages")
+        print(f"[himalayas pages] {gone} removed (old, page not read, or its full JD fails a rule), {fixed} dates corrected")
     return gone
 
 
