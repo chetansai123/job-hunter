@@ -5730,6 +5730,21 @@ def _norm_title(t: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (t or "").lower()).strip()
 
 
+_HIM_DATES: dict | None = None
+
+
+def _himalayas_real_dates() -> dict:
+    """data/himalayas_dates.json: Himalayas job URL → the datePosted its own page shows (read in a real browser, since the
+    pages block scripts). Refreshed on request; a date here overrides Himalayas' API re-listing date."""
+    global _HIM_DATES
+    if _HIM_DATES is None:
+        try:
+            _HIM_DATES = json.loads(Path(__file__).with_name("data").joinpath("himalayas_dates.json").read_text())
+        except Exception:
+            _HIM_DATES = {}
+    return _HIM_DATES
+
+
 def resolve_direct(company: str, title: str, rules: dict | None = None) -> tuple[str, str] | None:
     """Company's own posting on a public ATS board → (url, ATS location). The full title must match, seniority tokens must
     be identical, and an India-eligible posting is preferred when the company lists the same role in several places."""
@@ -6411,8 +6426,14 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
             elif _netloc(job["direct_apply_url"]).endswith("himalayas.app") and remote_scope(job.get("location", ""), jd, rules):
                 link_type, status = "direct", "active"       # posted by the company on Himalayas: apply there
                 job["match_reason_extra"] = " · apply on Himalayas (the company posted it there directly)"
-                if job.get("posted_date") or job.get("date"):    # Himalayas' own listing date is the opening date
+                real = _himalayas_real_dates().get(job["direct_apply_url"].split("?")[0])
+                if real:                                         # the page's own datePosted, read in a real browser
+                    _POSTED_CACHE[job["direct_apply_url"]] = real
+                elif job.get("posted_date") or job.get("date"):
+                    # Himalayas' API date is when it last RE-LISTED the job (EnthuZiastic's 2023 role showed as Nov 2026),
+                    # and its pages block scripts: keep the job, but say plainly the date is unconfirmed (user, 2026-12-11)
                     _POSTED_CACHE.setdefault(job["direct_apply_url"], (job.get("posted_date") or job.get("date"))[:10])
+                    job["match_reason_extra"] += " · ⚠ posting date unverified: Himalayas re-lists old jobs, check the date on the page before applying"
             else:
                 return None, "board-only: no company link and no apply e-mail"
     job.update(direct_apply_url=url, link_type=link_type, board_url=board_url, apply_email=apply_email,
@@ -7085,6 +7106,38 @@ def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: floa
     conn.close()
     print(f"[re-vet] checked {len(rows)} · removed {removed} · updated {updated} · why: {reasons}")
     return {"checked": len(rows), "removed": removed, "updated": updated, "why": reasons}
+
+
+def apply_himalayas_dates(rules: dict) -> int:
+    """Stored Himalayas jobs: the real datePosted (data/himalayas_dates.json) replaces the API's re-listing date; jobs
+    older than the age limit are removed (a saved one gets a note). Cheap: runs every scan."""
+    real = _himalayas_real_dates()
+    if not real:
+        return 0
+    conn = get_db()
+    gone = fixed = 0
+    for r in conn.execute("SELECT id, company, title, direct_apply_url, location, posted_date, status FROM jobs "
+                          "WHERE direct_apply_url LIKE 'https://himalayas.app/%' AND status!='applied'").fetchall():
+        d = real.get(r["direct_apply_url"].split("?")[0])
+        if not d:
+            continue
+        if (days_ago(d) or 0) > _max_age(rules, r["location"] or ""):
+            why = f"stale posting (Himalayas page says posted {d}; its feed showed {r['posted_date']})"
+            if r["status"] == "saved":
+                conn.execute("UPDATE jobs SET notes=? WHERE id=?", (f"⚠ {why}", r["id"]))
+            else:
+                conn.execute("DELETE FROM jobs WHERE id=?", (r["id"],))
+                conn.execute("INSERT OR REPLACE INTO rejected_urls (url, reason, at) VALUES (?,?,?)",
+                             (norm_url(r["direct_apply_url"]), why[:200], now_utc()))
+                gone += 1
+        elif d != (r["posted_date"] or "")[:10]:
+            conn.execute("UPDATE jobs SET posted_date=?, match_reason=REPLACE(match_reason, ' · ⚠ posting date unverified: Himalayas re-lists old jobs, check the date on the page before applying', '') WHERE id=?", (d, r["id"]))
+            fixed += 1
+    conn.commit()
+    conn.close()
+    if gone or fixed:
+        print(f"[himalayas dates] {gone} removed as old, {fixed} dates corrected from the job pages")
+    return gone
 
 
 def prune_unlisted_jobs(rules: dict, every_hours: float = 6) -> int:
@@ -7800,6 +7853,10 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
         conn.close()
         print(f"[prune] removed {cut} stored jobs whose minimum experience is above your limit (or wrong stack / help-desk e-mail)")
         _zoho_age_check(rules)
+        try:
+            apply_himalayas_dates(rules)            # real posting dates read from Himalayas job pages
+        except Exception as exc:
+            print(f"  [!] Himalayas date check failed: {exc}")
         try:
             prune_unlisted_jobs(rules)              # still on the company's careers listing? (every 6 h per job)
         except Exception as exc:
