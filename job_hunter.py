@@ -831,7 +831,7 @@ _NEGATIVE_TITLE = [
     "dba", "database administrator", "mainframe", "servicenow", "qa", "project engineer",
     "quality", "growth", "gtm", "interviewer", "ecosystem", "infrastructure", "technical services",
     "wordpress", "hubspot", "seo", "automotive", "vehicle", "solar", "creative", "annotation",
-    "trainer", "tutor", "content", "writer", "reviewer", "freelance",          # contract roles are fine (user, 2026-11-29)
+    "trainer", "tutor", "teacher", "instructor", "faculty", "lecturer", "educator", "content", "writer", "reviewer", "freelance",          # contract roles are fine (user, 2026-11-29)
     "systems engineer", "forward deployed", "developer relations", "devrel", "field engineer",
     "integration engineer", "deployment engineer", "solutions", "technical account", "new grad",
     "graduate engineer", "data security", "support", "implementation", "consultant", "architect",
@@ -1359,6 +1359,12 @@ def self_check(rules: dict) -> list[str]:
             elif c["kind"] == "title":
                 why = ai_engineering_reason(c["title"], "")
                 rejected = bool(why)
+            elif c["kind"] == "jobtitle":
+                ok, why = passes_hard_filters(c["title"], c.get("company", ""), "", "", rules)
+                rejected = not ok
+            elif c["kind"] == "redirect":
+                rejected = _sent_up_to_list(c["url"], c["final"])
+                why = "treated as closed"
             else:
                 why = post_role_problem(c["text"]) or post_link_problem(c["text"])
                 rejected = bool(why)
@@ -1855,6 +1861,16 @@ def pick_apply_from_links(links: list[str], own_url: str = "") -> str | None:
     return None
 
 
+def _sent_up_to_list(url: str, final: str) -> bool:
+    """The job link now lands on a parent path of itself on the same site (careerspage.io/<co>/<job> → careerspage.io/<co>):
+    the posting was taken down and the site shows the company's job list instead (user, 2026-12-11, Thinkgrid Labs)."""
+    a, b = urllib.parse.urlparse(url or ""), urllib.parse.urlparse(final or "")
+    if a.netloc.split(":")[0].removeprefix("www.") != b.netloc.split(":")[0].removeprefix("www."):
+        return False
+    rq, fn = a.path.strip("/").lower().split("/"), b.path.strip("/").lower().split("/")
+    return bool(b.path.strip("/")) and len(fn) < len(rq) and rq[:len(fn)] == fn
+
+
 def check_page(url: str, timeout: int = 20) -> tuple[str, bool, str, str, str | None]:
     """Open a job page ourselves → (status, locked, text, final_url, apply_link).
     status: 'active' | 'dead' (404/410/closed text) | 'unverified' (blocked / challenge / error)."""
@@ -1875,6 +1891,8 @@ def check_page(url: str, timeout: int = 20) -> tuple[str, bool, str, str, str | 
     req_path, fin_path = urllib.parse.urlparse(url).path.strip("/"), urllib.parse.urlparse(final).path.strip("/")
     if req_path and (fin_path == "" or (looks_like_listing(final) and not looks_like_listing(url))):
         return "dead", False, text, final, None            # redirected to the careers root / listing → posting is gone
+    if _sent_up_to_list(url, final):
+        return "dead", False, text, final, None            # sent UP to the company's job list (careerspage.io/<co>/<job> → /<co>): closed
     if any(p in low[:4000] for p in _DEAD_PHRASES):
         return "dead", False, text, final, None
     locked = any(p in low for p in _LOCK_PHRASES)
@@ -5573,7 +5591,7 @@ def _ats_postings(kind: str, slug: str) -> list[tuple[str, str, str]] | None:
 # the job stays.
 def _api_get(url: str, timeout: int = 20) -> tuple[int, object]:
     """(HTTP status, parsed JSON or None). Status 0 = network error / timeout: never read as 'closed'."""
-    req = urllib.request.Request(url, headers={**_HEADERS, "Accept": "application/json"})
+    req = urllib.request.Request(url.split("#")[0], headers={**_HEADERS, "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             body = r.read()
@@ -5582,9 +5600,37 @@ def _api_get(url: str, timeout: int = 20) -> tuple[int, object]:
             except ValueError:
                 return r.status, None
     except urllib.error.HTTPError as e:
+        if e.code == 429 and timeout > 0 and not url.endswith("#retried2"):
+            time.sleep(4 if "#retried" not in url else 10)  # Workday rate-limits bursts: wait and retry twice
+            return _api_get(url + ("#retried2" if "#retried" in url else "#retried"), timeout)
         return e.code, None
     except Exception:
         return 0, None
+
+
+def _himalayas_listed(url: str) -> bool | None:
+    """Himalayas answers 403 to scripts on job pages; its public search API lists only live jobs. Search the company's
+    jobs by the posting's own title words and look for this exact posting."""
+    m = re.search(r"himalayas\.app/companies/([^/]+)/jobs/([^/?#]+)", url or "")
+    if not m:
+        return None
+    co, slug = m.group(1), m.group(2)
+    words = re.sub(r"-\d{6,}$", "", slug).replace("-", " ")
+    seen_any = False
+    for page in range(1, 11):
+        st, d = _api_get(f"https://himalayas.app/jobs/api/search?q={urllib.parse.quote(words)}&company={co}&page={page}")
+        if st != 200 or not isinstance(d, dict):
+            return None
+        jobs = d.get("jobs") or []
+        if (d.get("totalCount") or 0) > 200:
+            return None                                       # too broad to be sure
+        for j in jobs:
+            seen_any = True
+            if (j.get("guid") or "").split("?")[0].rstrip("/").endswith(f"/jobs/{slug}"):
+                return True
+        if len(jobs) < 20:
+            break
+    return False if seen_any or (d.get("totalCount") == 0) else None
 
 
 def _in_listing(rows, key: str, tail: bool = False) -> bool | None:
@@ -5664,6 +5710,10 @@ def job_still_listed(url: str) -> tuple[bool | None, str]:
             r = _in_listing(_ats_postings("breezy", m.group(1)), m.group(2))
             if r is not None:
                 return r, "Breezy: " + ("on the careers page" if r else "not on the careers page any more")
+        elif "himalayas.app/companies/" in u:
+            r = _himalayas_listed(u)
+            if r is not None:
+                return r, "Himalayas: " + ("job live" if r else "job no longer listed")
         elif (m := re.search(r"apply\.workable\.com/([^/]+)/j/([A-Z0-9]+)", u, re.I)):
             r = _in_listing(_ats_postings("workable", m.group(1)), m.group(2))
             if r is not None:
@@ -7051,7 +7101,14 @@ def prune_unlisted_jobs(rules: dict, every_hours: float = 6) -> int:
         return 0
 
     def work(r):
-        return r, *job_still_listed(r["direct_apply_url"])
+        listed, how = job_still_listed(r["direct_apply_url"])
+        if listed is None:                          # no job-system lookup: open the page itself (closed notice, 404,
+            st = check_page(r["direct_apply_url"])[0]   # or sent back to the company's job list = closed)
+            if st == "dead":
+                return r, False, "the job page says closed, is gone, or sends you back to the company's job list"
+            if st == "active":
+                return r, True, "page open"
+        return r, listed, how
 
     with ThreadPoolExecutor(8) as ex:
         results = list(ex.map(work, due))
