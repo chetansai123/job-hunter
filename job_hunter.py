@@ -342,6 +342,7 @@ def init_db() -> None:
         "ALTER TABLE jobs      ADD COLUMN notes TEXT DEFAULT ''",
         "ALTER TABLE jobs      ADD COLUMN remote_scope TEXT DEFAULT ''",
         "ALTER TABLE jobs      ADD COLUMN pay_usd TEXT DEFAULT ''",
+        "ALTER TABLE jobs      ADD COLUMN prev_urls TEXT DEFAULT ''",
         "ALTER TABLE posts     ADD COLUMN location TEXT DEFAULT ''",
         "ALTER TABLE jobs      ADD COLUMN contacts TEXT DEFAULT '[]'",
         "ALTER TABLE jobs      ADD COLUMN link_type TEXT DEFAULT 'direct'",
@@ -7300,6 +7301,10 @@ def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: floa
             continue
         new_url = job["direct_apply_url"]
         h = make_hash(norm_url(new_url))
+        prev = [u for u in json.loads(r["prev_urls"] or "[]") if u] if "prev_urls" in r.keys() else []
+        if new_url != r["direct_apply_url"] and r["direct_apply_url"] not in prev:
+            prev.append(r["direct_apply_url"])           # your Applied / Deleted mark was made on this link: keep it attached
+            conn.execute("UPDATE jobs SET prev_urls=? WHERE id=?", (json.dumps(prev[-10:]), r["id"]))
         try:
             conn.execute("""UPDATE jobs SET direct_apply_url=?, job_hash=?, link_type=?, board_url=?, apply_email=?,
                             link_status=?, locked=?, experience_req=?, match_score=?, match_reason=?, location=?,
@@ -7524,8 +7529,15 @@ _STATIC_SHIM = r"""<style>#scanAllBtn,#syncBtn,button[onclick="toggleScan()"]{di
     const u=String(url);
     if(!u.startsWith('/api/')) return origFetch(url,opts);
     await ready; const m=marks();
-    if(u==='/api/jobs'){ const del=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]'));
-      return json(DATA.jobs.map(j=>({...j,status:del.has(j.direct_apply_url)?'deleted':(m['j'+j.job_hash]||'new')}))); }
+    if(u==='/api/jobs'){ const del=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]')), ts=JSON.parse(LS.getItem('jh_mark_ts')||'{}');
+      // a mark saved under ANY link this job has had (or its posting id) counts; the newest one wins
+      const st=j=>{ let best=null,bt=-1;
+        for(const k of ['j'+j.job_hash,'u'+j.direct_apply_url,'k'+(j.job_key||''),...(j.alias_keys||[])]){ let s;
+          if(k[0]==='u'){ const x=k.slice(1); if(del.has(x)) s='deleted'; else if(ts[k]) s='new'; else continue; }
+          else { s=m[k]; if(!s) continue; }
+          const t=ts[k]||1; if(t>bt){ bt=t; best=s; } }
+        return best||j.synced_status||'new'; };
+      return json(DATA.jobs.map(j=>({...j,status:st(j)}))); }
     if(u==='/api/posts') return json(DATA.posts.map(p=>({...p,status:m['p'+p.post_hash]||'new'})));
     if(u==='/api/startups') return json((DATA.startups||[]).map(s=>({...s,status:m['s'+s.key]||'new'})));
     if(u==='/api/meta') return json(DATA.meta.discovery||{});
@@ -7534,7 +7546,9 @@ _STATIC_SHIM = r"""<style>#scanAllBtn,#syncBtn,button[onclick="toggleScan()"]{di
       const done=()=>{ LS.setItem('jh_mark_ts',JSON.stringify(ts)); if(window.__jhSyncSoon) window.__jhSyncSoon(); return json({ok:true}); };
       if(b.type==='startup'){ m['s'+b.id]=b.status; ts['s'+b.id]=now; LS.setItem('jh_marks',JSON.stringify(m)); return done(); }
       const row=(b.type==='post'?DATA.posts:DATA.jobs).find(r=>r.id===b.id);
-      if(row){ const k=(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash); m[k]=b.status; ts[k]=now; LS.setItem('jh_marks',JSON.stringify(m));
+      if(row){ const k=(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash); m[k]=b.status; ts[k]=now;
+        if(b.type!=='post' && row.job_key){ m['k'+row.job_key]=b.status; ts['k'+row.job_key]=now; }
+        LS.setItem('jh_marks',JSON.stringify(m));
         if(b.type!=='post'){ const d=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]'));
           if(b.status==='deleted') d.add(row.direct_apply_url); else d.delete(row.direct_apply_url);
           ts['u'+row.direct_apply_url]=now; LS.setItem('jh_deleted_urls',JSON.stringify([...d])); } } return done(); }
@@ -7563,8 +7577,15 @@ _STATIC_SHIM_OPEN = r"""<style>#scanAllBtn,#syncBtn,button[onclick="toggleScan()
     const u=String(url);
     if(!u.startsWith('/api/')) return origFetch(url,opts);
     await ready; const m=marks();
-    if(u==='/api/jobs'){ const del=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]'));
-      return json(DATA.jobs.map(j=>({...j,status:del.has(j.direct_apply_url)?'deleted':(m['j'+j.job_hash]||'new')}))); }
+    if(u==='/api/jobs'){ const del=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]')), ts=JSON.parse(LS.getItem('jh_mark_ts')||'{}');
+      // a mark saved under ANY link this job has had (or its posting id) counts; the newest one wins
+      const st=j=>{ let best=null,bt=-1;
+        for(const k of ['j'+j.job_hash,'u'+j.direct_apply_url,'k'+(j.job_key||''),...(j.alias_keys||[])]){ let s;
+          if(k[0]==='u'){ const x=k.slice(1); if(del.has(x)) s='deleted'; else if(ts[k]) s='new'; else continue; }
+          else { s=m[k]; if(!s) continue; }
+          const t=ts[k]||1; if(t>bt){ bt=t; best=s; } }
+        return best||j.synced_status||'new'; };
+      return json(DATA.jobs.map(j=>({...j,status:st(j)}))); }
     if(u==='/api/posts') return json(DATA.posts.map(p=>({...p,status:m['p'+p.post_hash]||'new'})));
     if(u==='/api/startups') return json((DATA.startups||[]).map(s=>({...s,status:m['s'+s.key]||'new'})));
     if(u==='/api/meta') return json(DATA.meta.discovery||{});
@@ -7573,7 +7594,9 @@ _STATIC_SHIM_OPEN = r"""<style>#scanAllBtn,#syncBtn,button[onclick="toggleScan()
       const done=()=>{ LS.setItem('jh_mark_ts',JSON.stringify(ts)); if(window.__jhSyncSoon) window.__jhSyncSoon(); return json({ok:true}); };
       if(b.type==='startup'){ m['s'+b.id]=b.status; ts['s'+b.id]=now; LS.setItem('jh_marks',JSON.stringify(m)); return done(); }
       const row=(b.type==='post'?DATA.posts:DATA.jobs).find(r=>r.id===b.id);
-      if(row){ const k=(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash); m[k]=b.status; ts[k]=now; LS.setItem('jh_marks',JSON.stringify(m));
+      if(row){ const k=(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash); m[k]=b.status; ts[k]=now;
+        if(b.type!=='post' && row.job_key){ m['k'+row.job_key]=b.status; ts['k'+row.job_key]=now; }
+        LS.setItem('jh_marks',JSON.stringify(m));
         if(b.type!=='post'){ const d=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]'));
           if(b.status==='deleted') d.add(row.direct_apply_url); else d.delete(row.direct_apply_url);
           ts['u'+row.direct_apply_url]=now; LS.setItem('jh_deleted_urls',JSON.stringify([...d])); } } return done(); }
@@ -7617,6 +7640,95 @@ def startups_for_dashboard(conn, with_status: bool = False) -> list:
     return out
 
 
+_POSTING_ID = [
+    (r"smartrecruiters\.com/([^/]+)/(\d{6,})", "sr"),
+    (r"greenhouse\.io/([^/?&]+)/jobs/(\d+)", "gh"),
+    (r"[?&]gh_jid=(\d+)", "gh"),
+    (r"lever\.co/([^/]+)/([0-9a-f-]{36})", "lv"),
+    (r"ashbyhq\.com/([^/]+)/([0-9a-f-]{36})", "ab"),
+    (r"([a-z0-9-]+)\.wd\d+\.myworkdayjobs\.com/.*_(R?[A-Z]*-?\d[\w-]*?)(?:/apply)?/?(?:[?#]|$)", "wd"),
+    (r"([a-z0-9-]+\.(?:fa\.)?[a-z0-9.-]*oraclecloud\.com)/.*?/job/([A-Za-z0-9_-]+)", "or"),
+    (r"apply\.workable\.com/([^/]+)/j/([A-Za-z0-9]+)", "wk"),
+    (r"([a-z0-9-]+)\.recruitee\.com/o/([^/?#]+)", "rc"),
+    (r"himalayas\.app/companies/([^/]+)/jobs/([^/?#]+)", "hm"),
+    (r"([a-z0-9-]+)\.keka\.com/careers/jobdetails/(\d+)", "kk"),
+    (r"linkedin\.com/jobs/view/(?:[^/?#]*?-)?(\d{8,})", "li"),
+    (r"([a-z0-9-]+)\.eightfold\.ai/careers/job/(\d+)", "ef"),
+]
+
+
+def posting_key(url: str) -> str:
+    """One posting = one key, whatever form its link takes (user, 2026-12-11: marked jobs came back. NielsenIQ's
+    job sat at /NielsenIQ/744000162730608-software-engineer AND /nielseniq/744000162730608; a mark on one form missed
+    the other). The job system's own posting id, lower-cased; any other link → its normalised URL."""
+    u = url or ""
+    for pat, tag in _POSTING_ID:
+        m = re.search(pat, u, re.I)
+        if m:
+            return tag + ":" + ":".join(g.lower() for g in m.groups())
+    return norm_url(u).lower().rstrip("/")
+
+
+def _alias_keys(j: dict) -> list[str]:
+    """Every key a mark on this job could have been saved under: each link it has ever had (current, earlier, the
+    board link, the other links of a merged card), as the browser's link key, id key and posting key."""
+    urls = [j.get("direct_apply_url") or "", j.get("board_url") or ""] + [a.get("url") or "" for a in j.get("also") or []]
+    try:
+        urls += json.loads(j.get("prev_urls") or "[]")
+    except Exception:
+        pass
+    keys: list[str] = []
+    for u in urls:
+        if not u:
+            continue
+        for k in ("u" + u, "j" + make_hash(norm_url(u)), "k" + posting_key(u)):
+            if k not in keys:
+                keys.append(k)
+    return keys
+
+
+def synced_marks() -> dict:
+    """Your Applied / Saved / Deleted marks from every device (sync/state.json on the compose branch, encrypted with
+    COMPOSE_KEY). {} when the key / token isn't available."""
+    import base64
+    key, repo, tok = _inbox_env()
+    if not (key and repo and tok):
+        return {}
+    try:
+        req = urllib.request.Request(f"https://api.github.com/repos/{repo}/contents/{SYNC_PATH}?ref=compose",
+                                     headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github.raw+json",
+                                              "X-GitHub-Api-Version": "2022-11-28"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read().decode()
+        return dict(_sync_open(_decrypt_payload(json.loads(raw), key)).get("m") or {})
+    except Exception as exc:
+        print(f"[marks] synced marks unreadable: {type(exc).__name__}")
+        return {}
+
+
+def apply_marks(jobs: list[dict], marks: dict) -> int:
+    """Attach the newest mark found under any of a job's keys (`synced_status`), so a job you marked stays marked on
+    every device and after its link changes. Returns how many jobs carry a mark."""
+    n = 0
+    for j in jobs:
+        j["job_key"] = posting_key(j.get("direct_apply_url") or "")
+        j["alias_keys"] = _alias_keys(j)
+        best, bt = None, -1
+        for k in j["alias_keys"]:
+            v = marks.get(k)
+            if not v:
+                continue
+            s, t = v[0], v[1] if len(v) > 1 else 1
+            if k[0] == "u":
+                s = "deleted" if s == "deleted" else "new"
+            if t > bt:
+                best, bt = s, t
+        if best:
+            j["synced_status"] = best
+            n += best != "new"
+    return n
+
+
 def export_static(outdir: str) -> bool:
     """Write index.html + data.enc.json (+ vercel.json / robots.txt) to `outdir`."""
     password = os.environ.get("DASH_PASSWORD", "")      # empty → open (unencrypted) dashboard
@@ -7633,6 +7745,9 @@ def export_static(outdir: str) -> bool:
             "discovery": discovery_meta()}
     out = Path(outdir)
     out.mkdir(parents=True, exist_ok=True)
+    marked = apply_marks(jobs, synced_marks())
+    if marked:
+        print(f"[marks] {marked} jobs carry your synced Applied / Saved / Deleted mark")
     payload = {"jobs": jobs, "posts": posts, "startups": startups, "meta": meta}
     html = DASHBOARD_HTML.replace("<script>\n", (_STATIC_SHIM if password else _STATIC_SHIM_OPEN) + "<script>\n", 1)
     (out / "index.html").write_text(html, encoding="utf-8")
