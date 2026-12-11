@@ -101,6 +101,94 @@
    "expect": "keep",
    "url": "https://jobs.example.com/acme/full-stack-dev-123",
    "final": "https://jobs.example.com/acme/full-stack-dev-123/"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Weekday 'Media Programmer (Audio, Video, Graphics & 3D)': recruiter posting for a client, media/AI-training work",
+   "kind": "job",
+   "expect": "reject",
+   "title": "Media Programmer, Audio, Video, Graphics and 3D",
+   "company": "Weekday (YC W21)",
+   "location": "Worldwide / Remote",
+   "jd": "# Media Programmer (Audio, Video, Graphics & 3D)\n\n> Weekday AI · United States (Remote) · Contract · Posted 2026-12-11\n\n**Workplace:** remote\n\n**Department:** AI Training\n\n## Description\n\n**This role is for one of Weekday's clients.**\n\n**Role Type:** Contractor  \n**Location:** Global – Fully Remote  \n**Compensation:** $60–$120/hour equivalent, paid per accepted task  \n**Work Commitment:** 15+ hours per week  \n**Schedule:** Flexible working hours\n\n## About the Role\n\nWe are seeking skilled **Media Programmers** with strong programming capabilities and practical experience in audio, video, graphics, imaging, 3D, or animation technologies to contribute to projects focused on improving advanced AI systems.\n\nIn this role, you will combine your media-domain expertise with software development skills to create realistic technical challenges, build reproducible solutions, evaluate generated outputs, and establish objective standards for technical correctness and quality.\n\nWe are particularly interested in candidates who have personally developed media tools, plugins, scripts, or automated technical workflows. Experience limited to using creative software for editing, designing, or content production will not be sufficient. Prior professional AI-training experience is not required.\n\n## Requirements\n\n## Key Responsibilities\n\n-   Design realistic and technically challenging tasks based on audio, video, graphics, imaging, 3D, or animation workflows.\n-   Develop scripts, plugins, software tools, and automated media-processing pipelines.\n-   Build reproducible technical solutions, reference implementations, and automated evaluation checks.\n-   Evaluate AI-generated code, processed media, and other technical deliverables.\n-   Identify and troubleshoot issues related to media formats, output quality, audio-video synchronisation, rendering, and processing performance.\n-   Assess technical accuracy, workflow reliability, and reproducibility of media-processing solutions.\n-   Identify problems involving pipeline integration, compatibility, automation, and media output consistency.\n-   Develop objective evaluation criteria to assess the correctness and quality of generated technical work.\n\n## Areas of Expertise\n\nCandidates should have practical programming experience in one or more of the following areas:\n\n-   Audio Programming and Digital Signal Processing\n-   Video Processing and Automation\n-   Computer Graphics and Rendering\n-   Image Processing and Computer Vision\n-   3D Modelling and Processing\n-   Animation and Motion Graphics\n-   Media Pipeline Development\n-   Graphics Programming and Shader Development\n-   Multimedia Software and Tool Development\n\n## Required Qualifications & Experience\n\n-   Strong programming and coding skills with practical software development experience.\n-   Demonstrated experience personally building a media-related tool, plugin, script, or automated technical workflow.\n-   Practical expertise in at least one media specialisation: audio, video, graphics, imaging, 3D, or animation.\n-   Ability to develop and maintain scripts, tools, plugins, and automated processing workflows.\n-   Experience evaluating media outputs and identifying technical issues.\n-   Understanding of media formats, processing workflows, rendering, and output quality.\n-   Ability to create reproducible solutions and validate technical results through structured checks.\n-   Strong analytical, debugging, and problem-solving capabilities.\n\n**Important:** Simply using creative applications for editing, graphic design, animation, or content creation does not meet the technical requirements. Candidates must demonstrate that they have developed or automated a technical media workflow themselves.\n\n## Public Proof of Technical Expertise\n\nStrong applicants should provide verifiable evidence of their programming and media-development capabilities, such as:\n\n-   GitHub repositories containing media tools, plugins, or automation scripts.\n-   Public technical demonstrations, portfolios, or project documentation.\n-   Contributions to open-source media software.\n-   Audio, video, graphics, rendering, or 3D-processing projects.\n-   Tools, scripts, or plugins developed for platforms such as Blender, Maya, Houdini, Unreal Engine, Unity, Adobe products, or DaVinci Resolve.\n-   FFmpeg-based automation and media-processing projects.\n-   OpenCV, image-processing, or computer-vision implementations.\n-   Digital signal processing, shader programming, or rendering projects.\n\nCandidates should share relevant links demonstrating their personal contribution to the development of these tools or workflows.\n\n## Preferred Qualifications\n\n-   Experience building a substantial media tool, plugin, software application, or automated processing pipeline.\n-   Strong Python programming skills; Python proficiency is strongly preferred.\n-   Experience with media-processing libraries, frameworks, and tools.\n-   Familiarity with testing media outputs and validating technica"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Same Weekday JD under another company name: the 'role is for one of ... clients' wording alone must reject it",
+   "kind": "job",
+   "expect": "reject",
+   "title": "Media Programmer, Audio, Video, Graphics and 3D",
+   "company": "Acme",
+   "location": "Worldwide",
+   "jd": "# Media Programmer (Audio, Video, Graphics & 3D)\n\n> Weekday AI · United States (Remote) · Contract · Posted 2026-12-11\n\n**Workplace:** remote\n\n**Department:** AI Training\n\n## Description\n\n**This role is for one of Weekday's clients.**\n\n**Role Type:** Contractor  \n**Location:** Global – Fully Remote  \n**Compensation:** $60–$120/hour equivalent, paid per accepted task  \n**Work Commitment:** 15+ hours per week  \n**Schedule:** Flexible working hours\n\n## About the Role\n\nWe are seeking skilled **Media Programmers** with strong programming capabilities and practical experience in audio, video, graphics, imaging, 3D, or animation technologies to contribute to projects focused on improving advanced AI systems.\n\nIn this role, you will combine your media-domain expertise with software development skills to create realistic technical challenges, build reproducible solutions, evaluate generated outputs, and establish objective standards for technical correctness and quality.\n\nWe are particularly interested in candidates who have personally developed media tools, plugins, scripts, or automated technical workflows. Experience limited to using creative software for editing, designing, or content production will not be sufficient. Prior professional AI-training experience is not required.\n\n## Requirements\n\n## Key Responsibilities\n\n-   Design realistic and technically challenging tasks based on audio, video, graphics, imaging, 3D, or animation workflows.\n-   Develop scripts, plugins, software tools, and automated media-processing pipelines.\n-   Build reproducible technical solutions, reference implementations, and automated evaluation checks.\n-   Evaluate AI-generated code, processed media, and other technical deliverables.\n-   Identify and troubleshoot issues related to media formats, output quality, audio-video synchronisation, rendering, and processing performance.\n-   Assess technical accuracy, workflow reliability, and reproducibility of media-processing solutions.\n-   Identify problems involving pipeline integration, compatibility, automation, and media output consistency.\n-   Develop objective evaluation criteria to assess the correctness and quality of generated technical work.\n\n## Areas of Expertise\n\nCandidates should have practical programming experience in one or more of the following areas:\n\n-   Audio Programming and Digital Signal Processing\n-   Video Processing and Automation\n-   Computer Graphics and Rendering\n-   Image Processing and Computer Vision\n-   3D Modelling and Processing\n-   Animation and Motion Graphics\n-   Media Pipeline Development\n-   Graphics Programming and Shader Development\n-   Multimedia Software and Tool Development\n\n## Required Qualifications & Experience\n\n-   Strong programming and coding skills with practical software development experience.\n-   Demonstrated experience personally building a media-related tool, plugin, script, or automated technical workflow.\n-   Practical expertise in at least one media specialisation: audio, video, graphics, imaging, 3D, or animation.\n-   Ability to develop and maintain scripts, tools, plugins, and automated processing workflows.\n-   Experience evaluating media outputs and identifying technical issues.\n-   Understanding of media formats, processing workflows, rendering, and output quality.\n-   Ability to create reproducible solutions and validate technical results through structured checks.\n-   Strong analytical, debugging, and problem-solving capabilities.\n\n**Important:** Simply using creative applications for editing, graphic design, animation, or content creation does not meet the technical requirements. Candidates must demonstrate that they have developed or automated a technical media workflow themselves.\n\n## Public Proof of Technical Expertise\n\nStrong applicants should provide verifiable evidence of their programming and media-development capabilities, such as:\n\n-   GitHub repositories containing media tools, plugins, or automation scripts.\n-   Public technical demonstrations, portfolios, or project documentation.\n-   Contributions to open-source media software.\n-   Audio, video, graphics, rendering, or 3D-processing projects.\n-   Tools, scripts, or plugins developed for platforms such as Blender, Maya, Houdini, Unreal Engine, Unity, Adobe products, or DaVinci Resolve.\n-   FFmpeg-based automation and media-processing projects.\n-   OpenCV, image-processing, or computer-vision implementations.\n-   Digital signal processing, shader programming, or rendering projects.\n\nCandidates should share relevant links demonstrating their personal contribution to the development of these tools or workflows.\n\n## Preferred Qualifications\n\n-   Experience building a substantial media tool, plugin, software application, or automated processing pipeline.\n-   Strong Python programming skills; Python proficiency is strongly preferred.\n-   Experience with media-processing libraries, frameworks, and tools.\n-   Familiarity with testing media outputs and validating technica"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "IBS 'Software Developer - Operations Research (AdOpt)': C + LP/MILP solver work, Python only as scripting",
+   "kind": "job",
+   "expect": "reject",
+   "title": "Software Developer – Operations Research (AdOpt)",
+   "company": "IBS",
+   "location": "India",
+   "jd": "Job Summary\nThe Software Developer participates in the design of new optimization software products and enhancements to existing products. This position reports to the Products Development Manager and works closely with the R&D team and customers to deliver mission-critical software components. The ideal candidate has the skills required to solve large-scale combinatorial optimization problems, including strong algorithmic thinking, complexity analysis, data structures, and the ability to analyze large datasets.\nThis is a hands-on position in which the Software Developer helps drive the adoption of new architectures while working side by side with fellow developers to implement new product features and maintain high-quality development practices. The candidate must meet project deadlines and ensure that software quality meets company standards. Excellent communication skills are required, as the role involves close collaboration with fellow developers, Product Managers, architects, and customers.\nAt IBS, OR developers work on large-scale, complex optimization problems that require careful attention to correctness, runtime performance, and memory usage. Creativity and modeling skills are key assets that we put to the test.\nMajor Tasks\nParticipate in the design and analysis of solver-related software components.\nProgram, debug, inspect, correct, and perform unit and integration testing.\nQuestion existing methods when needed, analyze algorithmic bottlenecks and flaws, and propose improvements.\nParticipate in writing technical documents, including functional specifications and design documents.\nEstimate time frames and resource requirements for development tasks in projects.\nProvide technical support to clients and employees.\nWork with customer-facing teams to understand customer needs and validate the feasibility of product commitments.\nPerform other related duties as assigned.\nQualifications\nBSc. (M.Sc. or Ph.D. is an asset) in Computer Science, Applied Mathematics, Operations Research, or another related field.\nAt least 3 years of experience in software development.\nExperience developing software to solve large-scale, computationally intensive problems.\nUnderstanding of mathematical optimization concepts, including Linear Programming (LP) and Mixed Integer Linear Programming (MILP).\nFamiliarity with optimization techniques and algorithms such as graph algorithms, shortest path, dynamic programming, or related methods.\nExperience with C programming or another related low-level programming language.\nExperience with the POSIX operating system and shell/Perl/Python scripting.\nAsset: familiar with version control concepts.\nTeam oriented, results oriented, with strong customer focus."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Kodland 'APAC | Python': part-time teaching Python to children",
+   "kind": "job",
+   "expect": "reject",
+   "title": "APAC | Python",
+   "company": "Kodland",
+   "location": "Worldwide",
+   "jd": "About the Company:\nKodland \nis an international online coding and digital skills school that helps children aged 5 to 17 take their first steps into the world of programming and technology.\nAbout the Role:\nAre you a passionate programmer who loves coding and computer games? Would you like to help children create their first projects and take their first steps into the programming world by teaching them Python? If so, this opportunity is perfect for you!\nResponsibilities:\nDeliver fun and interactive Python Programming lessons using provided materials.\nDevelop your own skills under the guidance of experienced Kodland teachers.\nShare feedback about lessons with the Kodland team.\nRegularly report on student progress and help improve the learning experience.\nBe a positive representative of Kodland and contribute creative ideas to support students.\nAttend all training and support sessions provided throughout the hiring process.\nJoin our team today and experience the joy of teaching with Kodland! 💙\nPlease note: This is a part-time freelance position. There is no fixed or guaranteed income.\nRequirements:\nIntermediate level Python experience.\nAvailability of at least 10 hours per week.\nYou love teaching and connecting with children and young people.\nYou speak English fluently (C1)\nWilling to work flexible hours: \nWeekdays: 4 pm - 10 pm ( Sdyney or Singapore time )\nWeekends: 10 am– 8 pm (Sdyney or Singapore time )\nYou'll have to successfully pass a digital skills test to demonstrate your coding abilities\nFully remote working arrangement.\nFlexible working hours that you can completely arrange yourself.\nTech setup: stable internet (min 20 Mbps), webcam, headset, and quiet workspace."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Kodland: job system lists only the Philippines and Malaysia",
+   "kind": "job",
+   "expect": "reject",
+   "title": "APAC | Python",
+   "company": "Kodland",
+   "location": "Remote — Philippines / Kuala Lumpur, Malaysia",
+   "jd": "Python developer. React and Node.js. 2+ years. Fully remote."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "Scaler 'Python Instructor'",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Python Instructor",
+   "company": "Scaler"
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "KEEP guard: edtech full-stack job that mentions students and teachers",
+   "kind": "job",
+   "expect": "keep",
+   "title": "Full Stack Developer",
+   "company": "EduCo",
+   "location": "Bengaluru, India",
+   "jd": "We build our web app in React, Node.js and TypeScript for schools. You will build lesson-planning tools used by students and teachers. Requirements: 2+ years of experience with React and Node.js. Strong JavaScript and TypeScript."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "KEEP guard: React/Node job on a video platform",
+   "kind": "job",
+   "expect": "keep",
+   "title": "Software Engineer, Video Platform",
+   "company": "StreamCo",
+   "location": "Bengaluru, India",
+   "jd": "Build our video platform's web dashboard in React, TypeScript and Node.js. Requirements: 2-4 years of experience with React and Node.js, REST APIs, PostgreSQL."
+  },
+  {
+   "reported": "2026-12-11",
+   "what": "KEEP guard: Python/FastAPI backend that also writes Python scripts",
+   "kind": "job",
+   "expect": "keep",
+   "title": "Backend Engineer (Python/FastAPI)",
+   "company": "DataCo",
+   "location": "Pune, India",
+   "jd": "Build REST APIs in Python with FastAPI and PostgreSQL. Write Python scripts for data migration. Requirements: 2-4 years of Python experience, FastAPI, SQL."
   }
  ]
 }

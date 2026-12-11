@@ -896,6 +896,7 @@ _AMBIG_TOKENS = {"hybrid", "first", "distributed", "async", "remotely", "100%", 
 _WORLD_OK = re.compile(
     r"\bworld[- ]?wide\b|anywhere in the world|(?:work|hire|hiring|apply|join us)\s+(?:\w+\s+){0,3}from\s+anywhere\b(?!\s+in\s+(?!the world))|"
     r"globally[- ]distributed|distributed (?:team )?(?:across|around) the (?:world|globe)|(?:across|around) the globe|"
+    r"(?:from|in) every corner of the (?:world|globe)|"
     r"any (?:country|time ?zone|timezone)|all time ?zones|location[- ]independent|regardless of (?:your )?location|"
     r"wherever you (?:are|live)|\bindia\b|\bapac\b|asia[- ]pacific|\bist\b|indian standard time|"
     r"(?:global|international)(?:ly)?\s+(?:remote|hiring|candidates|applicants)|remote[- ](?:global|worldwide)", re.I)
@@ -938,7 +939,8 @@ def location_ok(loc: str, rules: dict, jd: str | None = None) -> tuple[bool, str
         if jd is None:
             return True, "ok"                    # decided once the full JD has been read
         head = jd.lower()[:6000]
-        if any(_has(p, head) for p in L.get("india_places", [])) or _WORLD_OK.search(head) or _JD_WORLD.search(jd[:15000]):
+        if any(_has(p, head) for p in L.get("india_places", [])) or _WORLD_OK.search(head) or _JD_WORLD.search(jd[:15000]) \
+                or re.search(r"(?:from|in) every corner of the (?:world|globe)|anywhere in the world", jd[:80000], re.I):
             return True, "ok"
         if "remote" in words:
             return False, f"'{loc}' but the JD never says worldwide or India (country-restricted remote)"
@@ -1461,6 +1463,47 @@ def bad_apply_target(u: str, own: str = "") -> bool:
 
 
 
+_TEACH = re.compile(r"\bteach(?:ing|er|ers|es)?\b|\blessons?\b|\bstudents?\b|\bchildren\b|\bkids\b|\btutor(?:ing|s)?\b|"
+                    r"\binstructor\b|\bcurriculum\b|\bclassroom\b|\blearners?\b", re.I)
+_MEDIA = re.compile(r"audio programming|signal processing|\bdsp\b|\bshaders?\b|\brendering\b|3d model|\b3d\b|computer graphics|"
+                    r"graphics programming|video processing|\banimation\b|motion graphics|image processing|computer vision|"
+                    r"media[- ]processing|media pipeline|game engine|unreal engine|\bunity3d\b|\bopengl\b|\bvulkan\b|directx", re.I)
+_OPS_RESEARCH = re.compile(r"operations research|linear programming|\bmilp\b|mixed integer|combinatorial optimi[sz]ation|"
+                           r"mathematical optimi[sz]ation|\bsolvers?\b|\bcplex\b|\bgurobi\b", re.I)
+_LOW_LEVEL = re.compile(r"\bc\s*/\s*c\+\+|\bc\+\+|\bc programming|\bin c\b|\brust\b|embedded (?:c|systems?|software)|"
+                        r"firmware|\bposix\b|low[- ]level programming|kernel", re.I)
+
+
+def domain_mismatch_reason(title: str, jd: str, rules: dict) -> str | None:
+    """The JD's actual WORK, not its keywords (user, 2026-12-11: a Kodland kids' Python-teaching gig, a Weekday 'Media
+    Programmer (Audio, Video, Graphics & 3D)' and an IBS C / operations-research solver job all passed because the word
+    'python' appeared somewhere). Your work is building web products in JS / TS / React / Node / Next / Python / FastAPI."""
+    t, b = (title or "").lower(), (jd or "").lower()
+    js_terms = [c for c in rules.get("stack", {}).get("core", []) if c not in ("python", "java", "fastapi")]
+    js_occ = _occurrences(js_terms, t + "\n" + b)
+    web_title = re.search(r"front[\s-]?end|full[\s-]?stack|\bweb\b|\bui\b|react|node|next|mern|typescript|javascript", t)
+    teach = {m.group(0).lower().rstrip("s") for m in _TEACH.finditer(b)}
+    if re.search(r"teacher|instructor|tutor|faculty|lecturer|educator|trainer\b(?! project)", t) or \
+            (len(teach) >= 3 and re.search(r"\bteach(?:ing)?\b", b) and not web_title):
+        return "Teaching role, not development"
+    media = {m.group(0).lower() for m in _MEDIA.finditer(t + "\n" + b)}
+    if re.search(r"\bmedia programmer|audio|video|graphics|\b3d\b|game|shader|animation|\bdsp\b|rendering", t) and not web_title and js_occ < 3:
+        return f"Media / graphics programming role ({t.strip()[:60]})"
+    if len(media) >= 4 and js_occ < 3:
+        return f"Media / graphics programming role ({', '.join(sorted(media)[:3])})"
+    ops = {m.group(0).lower() for m in _OPS_RESEARCH.finditer(t + "\n" + b)}
+    if len(ops) >= 2 and js_occ < 3:
+        return f"Operations-research / optimisation solver role ({', '.join(sorted(ops)[:3])})"
+    # Python named only as a scripting side-skill ("shell/Perl/Python scripting") while the job is C / C++ / low-level
+    py_all = len(re.findall(r"\bpython\b", b))
+    py_script = len(re.findall(r"python[^.\n]{0,25}script|script[^.\n]{0,30}python", b))
+    if not web_title and js_occ == 0 and py_all and py_all <= py_script and "fastapi" not in b:
+        return "Python only as a scripting side-skill; the job is another stack" + (" (C / C++ / low-level)" if _LOW_LEVEL.search(b) else "")
+    if not web_title and js_occ == 0 and len(set(m.group(0).lower() for m in _LOW_LEVEL.finditer(b))) >= 2 and py_all <= 1:
+        return "Built on C / C++ / low-level programming, not your stack"
+    return None
+
+
 def analyze_jd(title: str, company: str, jd: str, rules: dict,
                location: str = "", salary: str = "", url: str = "") -> tuple[bool, str, dict]:
     """Decide on the FULL job description. Returns (ok, reason, info)."""
@@ -1559,6 +1602,9 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
     ai = ai_engineering_reason(t, b)
     if ai:
         return False, ai, {}
+    dm = domain_mismatch_reason(title, jd, rules)
+    if dm:
+        return False, dm, {}
 
     # ── experience: the JD's MINIMUM must be <= 3 ──
     stmts = parse_experience(jd or "")
@@ -6270,6 +6316,58 @@ def _strip_other_jobs(text: str) -> str:
     return text[:m.start()] if m and m.start() > 400 else (text or "")
 
 
+def structured_jd(url: str) -> str:
+    """Full JD text from the job system's own data feed (user, 2026-12-11: 'read the complete JD'). Recruitee and
+    Workable pages are script code with the JD buried 30 000+ characters in, past where a page read stops."""
+    u = url or ""
+    try:
+        m = re.match(r"https?://([a-z0-9-]+)\.recruitee\.com/o/([^/?#]+)", u)
+        if m:
+            st, d = _api_get(f"https://{m.group(1)}.recruitee.com/api/offers/{m.group(2)}", 20)
+            o = (d or {}).get("offer") if isinstance(d, dict) else None
+            if o:
+                return _html_to_text(htmllib.unescape((o.get("description") or "") + "\n" + (o.get("requirements") or "")))
+        m = re.match(r"https?://apply\.workable\.com/([^/]+)/j/([A-Za-z0-9]+)", u)
+        if m:
+            t = http_get_text(f"https://apply.workable.com/{m.group(1)}/jobs/view/{m.group(2)}.md", timeout=20, quiet=True)
+            return t or ""
+        m = re.match(r"https?://(?:job-boards|boards)(?:\.eu)?\.greenhouse\.io/([^/]+)/jobs/(\d+)", u)
+        if m:
+            st, d = _api_get(f"https://boards-api.greenhouse.io/v1/boards/{m.group(1)}/jobs/{m.group(2)}", 20)
+            if isinstance(d, dict) and d.get("content"):
+                return _html_to_text(htmllib.unescape(d["content"]))
+        m = re.match(r"https?://jobs\.lever\.co/([^/]+)/([0-9a-f-]{36})", u)
+        if m:
+            st, d = _api_get(f"https://api.lever.co/v0/postings/{m.group(1)}/{m.group(2)}", 20)
+            if isinstance(d, dict):
+                parts = [d.get("descriptionPlain") or ""] + [l.get("text", "") + "\n" + _html_to_text(l.get("content", ""))
+                                                             for l in d.get("lists") or []] + [d.get("additionalPlain") or ""]
+                return "\n".join(parts)
+    except Exception:
+        return ""
+    return ""
+
+
+def ats_locations(url: str) -> str:
+    """Countries the job system itself lists for a posting (user, 2026-12-11: Kodland's 'Remote job' only accepts the
+    Philippines or Malaysia in its application form). Recruitee for now; '' when unknown."""
+    m = re.match(r"https?://([a-z0-9-]+)\.recruitee\.com/o/([^/?#]+)", url or "")
+    if not m:
+        return ""
+    st, d = _api_get(f"https://{m.group(1)}.recruitee.com/api/offers/{m.group(2)}", 20)
+    o = (d or {}).get("offer") if isinstance(d, dict) else None
+    if not o:
+        return ""
+    places = []
+    for l in o.get("locations") or []:
+        p = ", ".join(x for x in [l.get("city") if l.get("city") not in (None, "-", "") else "", l.get("country") or ""] if x)
+        if p and p not in places:
+            places.append(p)
+    if not places:
+        return ""
+    return ("Remote — " if o.get("remote") else "") + " / ".join(places)
+
+
 def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     """Open the job, make sure it is still active, read the FULL JD, find the best apply link,
     then apply every rule. Returns (job, 'ok') or (None, reason)."""
@@ -6321,6 +6419,10 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
                 _POSTED_CACHE[url] = zj["date"]              # the job system's own "date opened" beats any board's crawl date
             if zj["location"]:
                 job["location"] = zj["location"]
+    if len(jd) < 300:
+        sj = structured_jd(url)                              # the job system's own JD text, not the page's script code
+        if len(sj) >= 300:
+            jd = sj
     if len(jd) < 300 or job.get("need_fetch"):
         md, links = _fetch_page(url)
         if len(jd) < 300:
@@ -6348,11 +6450,19 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
         if direct and _url_level_conflict(job.get("title", ""), direct):
             direct = None                                     # link points at a different (senior / intern) role
         if direct and not bad_apply_target(direct):
-            st2, *_ = check_page(direct)
+            st2, _l2, text2, _f2, _a2 = check_page(direct)
             if st2 == "dead":
                 return None, "posting closed (company page)"
             if st2 == "active":                      # an unreachable / unverifiable hint is NOT trusted
                 board_url, url, link_type, locked, status = job["direct_apply_url"], direct, "direct", False, "active"
+                # judge the COMPANY's own posting, not the board's copy (user, 2026-12-11: "read the complete JD from
+                # the lowest level"): the structured job text when its job system offers one, else the rendered page
+                own = _posting_text(direct) or ""
+                if len(own) < 300:
+                    own = (_fetch_page(direct)[0] or "") if len(text2 or "") < 600 else text2
+                own = _strip_other_jobs(own)
+                if len(own) >= 300:
+                    jd = own + "\n\n" + jd if len(jd) > len(own) * 3 else own
             else:
                 link_type = "board"
         else:
@@ -6383,6 +6493,13 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     if not job.get("location") and not src.startswith("ats:") and \
             not re.search(r"\bindia\b|\bworldwide\b|anywhere in the world|work from anywhere|global(?:ly)? remote|\bapac\b|\basia\b", jd[:8000].lower()):
         return None, "no location stated and JD never mentions India / worldwide"
+
+    ats_where = ats_locations(url)                           # the job system's own location list beats "Remote job"
+    # …unless the posting itself says worldwide / anywhere / India (Tether lists an office city on "100% Remote,
+    # Worldwide" roles): then the job system's city is where the team sits, not where you must live
+    if ats_where and not re.search(r"world[- ]?wide|anywhere|\bglobal(?:ly)?\b|\bindia\b", (job.get("title") or "") + " " +
+                                   (job.get("location") or ""), re.I) and not _WORLD_OK.search(jd) and not _JD_WORLD.search(jd[:15000]):
+        job["location"] = ats_where
 
     # ── 4. every rule, on the full JD ──────────────────────────────────────
     ok, reason, info = analyze_jd(job["title"], job["company"], jd, rules,
@@ -7821,9 +7938,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        if _kv_get("jobs_rejudged") != "v-2026-12-11-monthly-salary":
+        if _kv_get("jobs_rejudged") != "v-2026-12-11-work-type":
             revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
-            _kv_set("jobs_rejudged", "v-2026-12-11-monthly-salary")
+            _kv_set("jobs_rejudged", "v-2026-12-11-work-type")
         else:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()
