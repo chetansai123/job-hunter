@@ -681,5 +681,77 @@
   "pay": "",
   "posted_date": "2026-12-02",
   "found_by": "HiringCafe harvest 2026-12-05 (company posting, JD verified)"
+ },
+ {
+  "company": "Entrata",
+  "title": "Software Engineer - (PHP, Node.js & React)",
+  "apply_url": "https://jobs.lever.co/entrata/7e3697a5-4ed7-4f19-a73c-ee3637adee91",
+  "location_text": "Pune, India",
+  "posted_date": "2026-11-30",
+  "source_note": "Hiring Tempo (via Aaron Mullenix post, 2026-12-12)"
+ },
+ {
+  "company": "Ivanti",
+  "title": "Software Engineer - Frontend",
+  "apply_url": "https://job-boards.greenhouse.io/a3c41b8b71eff8c4/jobs/8230083003",
+  "location_text": "India",
+  "posted_date": "2026-12-09",
+  "source_note": "Hiring Tempo (via Aaron Mullenix post, 2026-12-12)"
+ },
+ {
+  "company": "Atlan",
+  "title": "AI Native Builder - Frontend",
+  "apply_url": "https://jobs.ashbyhq.com/atlan/dbb8cec5-f9b8-46af-bbbe-9638c5646638",
+  "location_text": "India",
+  "posted_date": "2026-11-26",
+  "source_note": "Hiring Tempo (via Aaron Mullenix post, 2026-12-12)"
+ },
+ {
+  "company": "Abnormal Security",
+  "title": "Software Engineer 1",
+  "apply_url": "https://jobs.ashbyhq.com/Abnormal.ai/85e6838f-44a9-4cce-b55f-9728eab51469",
+  "location_text": "Bengaluru, India - Hybrid",
+  "posted_date": "2026-12-09",
+  "source_note": "Hiring Tempo (via Aaron Mullenix post, 2026-12-12)"
+ },
+ {
+  "company": "Roche",
+  "title": "Software Development Automation Engineer - RDT Discovery & Preclinical",
+  "apply_url": "https://careers.roche.com/global/en/job/202612-130927",
+  "location_text": "Hyderabad, Telangāna, India",
+  "posted_date": "2026-12-02",
+  "source_note": "Hiring Tempo (via Aaron Mullenix post, 2026-12-12)"
+ },
+ {
+  "company": "Smartsheet",
+  "title": "Software Engineer - Databricks",
+  "apply_url": "https://job-boards.greenhouse.io/smartsheet/jobs/8418847",
+  "location_text": "Bangalore, INDIA",
+  "posted_date": "2026-11-26",
+  "source_note": "Hiring Tempo (via Aaron Mullenix post, 2026-12-12)"
+ },
+ {
+  "company": "Bolna AI",
+  "title": "Product Engineer, Backend",
+  "apply_url": "https://jobs.ashbyhq.com/bolna/f7cc2d1d-5fae-494e-9c5f-06404f82f43b",
+  "location_text": "Bengaluru",
+  "posted_date": "",
+  "source_note": "Hiring Tempo (via Aaron Mullenix post, 2026-12-12)"
+ },
+ {
+  "company": "Cisco",
+  "title": "Software Engineer (Backend/ Python/ Docker/ Kubernetes/ 3-6 Years)",
+  "apply_url": "https://careers.cisco.com/global/en/job/2031321",
+  "location_text": "Bangalore, India",
+  "posted_date": "",
+  "source_note": "Hiring Tempo (via Aaron Mullenix post, 2026-12-12)"
+ },
+ {
+  "company": "ServiceNow",
+  "title": "Software Engineer",
+  "apply_url": "https://careers.servicenow.com/jobs/jbr0002754/software-engineer/",
+  "location_text": "Hyderabad, India",
+  "posted_date": "",
+  "source_note": "Hiring Tempo (via Aaron Mullenix post, 2026-12-12)"
  }
 ]
