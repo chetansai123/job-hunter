@@ -343,6 +343,7 @@ def init_db() -> None:
         "ALTER TABLE jobs      ADD COLUMN remote_scope TEXT DEFAULT ''",
         "ALTER TABLE jobs      ADD COLUMN pay_usd TEXT DEFAULT ''",
         "ALTER TABLE jobs      ADD COLUMN prev_urls TEXT DEFAULT ''",
+        "ALTER TABLE jobs      ADD COLUMN jd_sig TEXT DEFAULT ''",
         "ALTER TABLE posts     ADD COLUMN location TEXT DEFAULT ''",
         "ALTER TABLE jobs      ADD COLUMN contacts TEXT DEFAULT '[]'",
         "ALTER TABLE jobs      ADD COLUMN link_type TEXT DEFAULT 'direct'",
@@ -629,11 +630,33 @@ def http_get_text(url: str, timeout: int = 20, quiet: bool = False, limit: int =
     req = urllib.request.Request(url, headers=hdr)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read(limit).decode("utf-8", errors="replace")
+            return _decoded(r.read(limit), r.headers.get("Content-Encoding", ""))
     except Exception as e:
         if not quiet:
             print(f"  [GET-text ✗] {url[:80]} → {e}")
         return ""
+
+
+def _decoded(raw: bytes, enc: str = "") -> str:
+    """Body bytes → text, unpacking a compressed reply (user, 2026-12-12: amazon.jobs answers gzip even when not asked;
+    the packed bytes were read as 30 000 characters of 'JD'). Unknown packing → '' rather than garbage."""
+    import gzip, zlib
+    enc = (enc or "").lower()
+    try:
+        if raw[:2] == b"\x1f\x8b" or "gzip" in enc:
+            raw = gzip.decompress(raw)
+        elif "deflate" in enc:
+            raw = zlib.decompress(raw, -zlib.MAX_WBITS) if raw[:1] != b"x" else zlib.decompress(raw)
+        elif "br" in enc:
+            try:
+                import brotli
+                raw = brotli.decompress(raw)
+            except ImportError:
+                return ""
+    except Exception:
+        pass
+    txt = raw.decode("utf-8", errors="replace")
+    return "" if txt[:2000].count("\ufffd") > 50 else txt
 
 
 def http_post(url: str, payload: dict, timeout: int = 45, extra_headers: dict | None = None) -> dict:
@@ -1374,6 +1397,14 @@ def self_check(rules: dict) -> list[str]:
             elif c["kind"] == "redirect":
                 rejected = _sent_up_to_list(c["url"], c["final"])
                 why = "treated as closed"
+            elif c["kind"] == "samerole":                    # a mark on one copy of a role must (or must not) cover the other
+                ka, kb = [set(role_keys({"company": x["company"], "title": x["title"], "direct_apply_url": x["url"],
+                                         "jd_sig": jd_signature(x["jd"])})) for x in (c["a"], c["b"])]
+                rejected, why = bool(ka & kb), "treated as the same role"      # 'reject' here = linked as one role
+                c = dict(c, expect="reject" if c["expect"] == "same" else "keep")
+            elif c["kind"] == "samecompany":
+                rejected, why = company_identity(*c["a"]) == company_identity(*c["b"]), "same company"
+                c = dict(c, expect="reject" if c["expect"] == "same" else "keep")
             else:
                 why = post_role_problem(c["text"]) or post_link_problem(c["text"])
                 rejected = bool(why)
@@ -1511,9 +1542,49 @@ def domain_mismatch_reason(title: str, jd: str, rules: dict) -> str | None:
     return None
 
 
+_CODE_LINE = re.compile(r'[{}\[\]]\s*"|"\s*:\s*["{\[\d tfn]|;\s*\w+\s*[:=]|\bfunction\s*\(|=>|\bvar\s+\w+\s*=|</?\w+[^>]*>|'
+                        r'#[0-9a-f]{6}\b|\b(?:px|rem|em)\b\s*[;,"]|window\.|document\.')
+
+
+def jd_prose(text: str) -> str:
+    """The readable job text of a page: lines of words, without the page's code, styling and settings (user,
+    2026-12-12: Microsoft's SwiftKey 'Software Engineer II' was judged on 30 000 characters of theme JSON that
+    never contained the JD — 'javascript' in that code counted as the stack and 'no years found' as a pass)."""
+    keep = []
+    for ln in re.split(r"\n+", text or ""):
+        s = ln.strip()
+        if not s:
+            continue
+        if len(s) > 60:
+            code = len(_CODE_LINE.findall(s))
+            sym = sum(s.count(c) for c in '{}[]"=;<>\\')
+            letters = sum(ch.isalpha() or ch == " " for ch in s)
+            if code >= 3 or sym > len(s) * 0.08 or letters < len(s) * 0.6:
+                continue
+        keep.append(s)
+    return "\n".join(keep)
+
+
+def jd_text_problem(jd: str) -> str:
+    """'' when the text is a real job description; otherwise why it isn't. A job is judged only on its actual JD:
+    when the page yields only code / settings / navigation, the job is held (not shown) and read again next scan —
+    never passed because nothing bad was found in text that wasn't the JD."""
+    prose = jd_prose(jd)
+    raw = len(jd or "")
+    if len(prose) < 120 or (raw > 2000 and len(prose) < 800 and len(prose) < raw * 0.1):
+        return "full JD unreadable: no job description on the page, only page code / settings (held, re-read next scan)"
+    if not _JD_SHAPE.search(prose):
+        return "full JD unreadable: the page text has no duties / requirements / experience section (held, re-read next scan)"
+    return ""
+
+
 def analyze_jd(title: str, company: str, jd: str, rules: dict,
                location: str = "", salary: str = "", url: str = "") -> tuple[bool, str, dict]:
     """Decide on the FULL job description. Returns (ok, reason, info)."""
+    _bad = jd_text_problem(jd)
+    if _bad:
+        return False, _bad, {}
+    jd = jd_prose(jd)                                    # judge the words of the JD, never the page's code
     t, b = (title or "").lower(), (jd or "").lower()
     full = t + "\n" + b
     S = rules.get("stack", {})
@@ -1730,8 +1801,8 @@ def insert_job(conn: sqlite3.Connection, job: dict) -> bool:
             role_category,location,remote_eligible_india,experience_req,
             salary,posted_date,match_score,match_reason,
             founder_name,founder_linkedin,founder_email,hiring_post_url,
-            status,notes,contacts,link_type,board_url,link_status,locked,apply_email,checked_at,created_at,remote_scope,pay_usd
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            status,notes,contacts,link_type,board_url,link_status,locked,apply_email,checked_at,created_at,remote_scope,pay_usd,jd_sig
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (h, job["company"], job["title"], job["direct_apply_url"],
          job.get("discovery_source", ""),
          job.get("role_category", "Full Stack"),
@@ -1749,7 +1820,7 @@ def insert_job(conn: sqlite3.Connection, job: dict) -> bool:
          "new", job.get("notes", ""), job.get("contacts", "[]"),
          job.get("link_type", "direct"), job.get("board_url", ""), job.get("link_status", "active"),
          int(job.get("locked", 0)), job.get("apply_email", ""), now_utc(), now_utc(), job.get("remote_scope", ""),
-         job.get("pay_usd", "")))
+         job.get("pay_usd", ""), job.get("jd_sig", "")))
     conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (nu, now_utc()))
     conn.commit()
     return True
@@ -4092,7 +4163,7 @@ def linked_jd_problem(text: str, rules: dict) -> str:
                 loc = "India" if re.search(r"\bindia\b|bengaluru|bangalore|hyderabad|pune|chennai|mumbai|gurgaon|gurugram|noida|delhi",
                                            both) else ""
                 ok, reason, _ = analyze_jd(ttl, post_company_key(text), jd, rules, location=loc)
-                if not ok:
+                if not ok and not reason.startswith("full JD unreadable"):
                     why = f"its linked JD: {reason}"
         except Exception:
             why = ""
@@ -5064,6 +5135,8 @@ def _jd_hints(url: str) -> dict:
     """API endpoints that return the full JD for a Workday / Greenhouse posting link (their pages need a browser)."""
     if (m := _WD_API.match(url or "")):
         return {"jd_wd": f"https://{m.group(1)}.{m.group(2)}.myworkdayjobs.com/wday/cxs/{m.group(1)}/{m.group(3)}{m.group(4)}"}
+    if (m := re.match(r"https?://(wd\d+)\.myworkdaysite\.com/(?:[a-z]{2}-[A-Z]{2}/)?recruiting/([a-z0-9-]+)/([^/]+)(/job/[^?#]+)", url or "", re.I)):
+        return {"jd_wd": f"https://{m.group(1)}.myworkdaysite.com/wday/cxs/{m.group(2)}/{m.group(3)}{m.group(4)}"}
     if (m := _GH_URL.match(url or "")):
         return {"jd_api": f"https://boards-api{m.group(1) or ''}.greenhouse.io/v1/boards/{m.group(2)}/jobs/{m.group(3)}"}
     return {}
@@ -6485,6 +6558,12 @@ def structured_jd(url: str) -> str:
             st, d = _api_get(f"https://boards-api.greenhouse.io/v1/boards/{m.group(1)}/jobs/{m.group(2)}", 20)
             if isinstance(d, dict) and d.get("content"):
                 return _html_to_text(htmllib.unescape(d["content"]))
+        m = re.match(r"https?://(([a-z0-9-]+)\.eightfold\.ai|[a-z0-9.-]+\.[a-z]{2,})/careers/job/(\d{9,})", u)
+        if m:                                # Eightfold (Microsoft, HSBC, Ericsson …): the page is theme JSON, the JD is in its API
+            dom = f"{m.group(2)}.com" if m.group(2) else ".".join(m.group(1).split(".")[-2:])
+            st, d = _api_get(f"https://{m.group(1)}/api/apply/v2/jobs/{m.group(3)}?domain={dom}", 20)
+            if isinstance(d, dict) and d.get("job_description"):
+                return _html_to_text(htmllib.unescape(d["job_description"]))
         m = re.match(r"https?://jobs\.lever\.co/([^/]+)/([0-9a-f-]{36})", u)
         if m:
             st, d = _api_get(f"https://api.lever.co/v0/postings/{m.group(1)}/{m.group(2)}", 20)
@@ -6492,6 +6571,14 @@ def structured_jd(url: str) -> str:
                 parts = [d.get("descriptionPlain") or ""] + [l.get("text", "") + "\n" + _html_to_text(l.get("content", ""))
                                                              for l in d.get("lists") or []] + [d.get("additionalPlain") or ""]
                 return "\n".join(parts)
+        if re.search(r"/(?:[a-z]{2}/[a-z]{2}|global/[a-z]{2})/job/[^/?#]+", u):
+            # Phenom career sites (Cisco, Zimmer Biomet, Blue Yonder, Danaher …): the page is script; the job sits in phApp.ddo
+            h = http_get_text(u, timeout=25, quiet=True) or ""
+            m = re.search(r"phApp\.ddo\s*=\s*(\{.*?\});\s*phApp", h, re.S)
+            if m:
+                job = ((json.loads(m.group(1)).get("jobDetail") or {}).get("data") or {}).get("job") or {}
+                if job.get("description"):
+                    return _html_to_text(htmllib.unescape(job["description"]))
     except Exception:
         return ""
     return ""
@@ -6532,6 +6619,8 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     # ── 1. full JD ─────────────────────────────────────────────────────────
     jd = job.get("jd_text") or ""
     md, links = "", []
+    for k, v in _jd_hints(url).items():                     # any Workday / Greenhouse link: read the job system's JD feed
+        job.setdefault(k, v) if job.get(k) else job.__setitem__(k, v)
     if len(jd) < 300 and job.get("jd_wd"):
         d = {}
         for attempt in range(4):                                   # polite: one request per second per tenant, back off on 429
@@ -6705,6 +6794,7 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     if not job.get("salary") and info["salary"]:
         job["salary"] = info["salary"]
     job["match_score"] = _score(job["title"], jd, rules, info)
+    job["jd_sig"] = jd_signature(jd)
     stack = ("JS stack: " + ", ".join(info["core"][:4])) if info["tier"] != "other" else \
             ("other stack: " + (", ".join(info["wrong"][:3]) or "not JS"))
     job["match_reason"] = (f"JD read ({len(jd):,} chars) · {stack} · exp: {info['exp']}"
@@ -6946,7 +7036,7 @@ def collapse_duplicates(jobs: list[dict]) -> list[dict]:
     out: list[dict] = []
     for j in order:
         j = {**j, "company": display_name(j.get("company") or "")}
-        k = (_company_key(j.get("company") or ""), tkey(j.get("title") or ""))
+        k = (company_identity(j.get("company") or "", j.get("direct_apply_url") or ""), role_title_key(j.get("title") or ""))
         if not k[0] or not k[1]:
             out.append(j); continue
         if k not in groups:
@@ -7136,10 +7226,10 @@ MAX_ROLES_PER_COMPANY = int(os.environ.get("MAX_ROLES_PER_COMPANY", "2"))
 
 def enforce_company_cap(conn: sqlite3.Connection, cap: int = MAX_ROLES_PER_COMPANY) -> int:
     """At most `cap` roles per company (best match score first; saved/applied rows are never removed)."""
-    rows = conn.execute("SELECT id, company, status, match_score FROM jobs").fetchall()
+    rows = conn.execute("SELECT id, company, status, match_score, direct_apply_url FROM jobs").fetchall()
     groups: dict[str, list] = {}
     for r in rows:
-        groups.setdefault(_company_key(r["company"]), []).append(r)
+        groups.setdefault(company_identity(r["company"], r["direct_apply_url"] or ""), []).append(r)
     removed = 0
     for rs in groups.values():
         if len(rs) <= cap:
@@ -7337,8 +7427,9 @@ def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: floa
     stamp = now_utc()
     for r, job, reason in results:
         if job is None:
-            if "unreadable" in reason or "unverified" in reason:
-                conn.execute("UPDATE jobs SET checked_at=? WHERE id=?", (stamp, r["id"]))
+            if ("unreadable" in reason or "unverified" in reason) and "no job description" not in reason \
+                    and "no duties" not in reason:
+                conn.execute("UPDATE jobs SET checked_at=? WHERE id=?", (stamp, r["id"]))   # network hiccup: keep, retry
                 continue
             reasons[re.sub(r"\d+", "N", reason)[:50]] = reasons.get(re.sub(r"\d+", "N", reason)[:50], 0) + 1
             if r["status"] == "saved":
@@ -7359,11 +7450,11 @@ def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: floa
         try:
             conn.execute("""UPDATE jobs SET direct_apply_url=?, job_hash=?, link_type=?, board_url=?, apply_email=?,
                             link_status=?, locked=?, experience_req=?, match_score=?, match_reason=?, location=?,
-                            salary=?, checked_at=?, remote_scope=?, pay_usd=? WHERE id=?""",
+                            salary=?, checked_at=?, remote_scope=?, pay_usd=?, jd_sig=? WHERE id=?""",
                          (new_url, h, job["link_type"], job.get("board_url", ""), job.get("apply_email", ""),
                           job["link_status"], job["locked"], job["experience_req"], job["match_score"],
                           job["match_reason"], job.get("location") or r["location"], job.get("salary", ""), stamp,
-                          job.get("remote_scope", ""), job.get("pay_usd", ""), r["id"]))
+                          job.get("remote_scope", ""), job.get("pay_usd", ""), job.get("jd_sig", ""), r["id"]))
             conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (norm_url(new_url), stamp))
             updated += 1
         except sqlite3.IntegrityError:                    # same posting already stored under its direct URL
@@ -7596,6 +7687,7 @@ _STATIC_SHIM = r"""<style>#scanAllBtn,#syncBtn,button[onclick="toggleScan()"]{di
       const row=(b.type==='post'?DATA.posts:DATA.jobs).find(r=>r.id===b.id);
       if(row){ const k=(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash); m[k]=b.status; ts[k]=now;
         if(b.type!=='post' && row.job_key){ m['k'+row.job_key]=b.status; ts['k'+row.job_key]=now; }
+        if(b.type!=='post') for(const rk of (row.role_keys||[])){ m[rk]=b.status; ts[rk]=now; }
         LS.setItem('jh_marks',JSON.stringify(m));
         if(b.type!=='post'){ const d=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]'));
           if(b.status==='deleted') d.add(row.direct_apply_url); else d.delete(row.direct_apply_url);
@@ -7644,6 +7736,7 @@ _STATIC_SHIM_OPEN = r"""<style>#scanAllBtn,#syncBtn,button[onclick="toggleScan()
       const row=(b.type==='post'?DATA.posts:DATA.jobs).find(r=>r.id===b.id);
       if(row){ const k=(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash); m[k]=b.status; ts[k]=now;
         if(b.type!=='post' && row.job_key){ m['k'+row.job_key]=b.status; ts['k'+row.job_key]=now; }
+        if(b.type!=='post') for(const rk of (row.role_keys||[])){ m[rk]=b.status; ts[rk]=now; }
         LS.setItem('jh_marks',JSON.stringify(m));
         if(b.type!=='post'){ const d=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]'));
           if(b.status==='deleted') d.add(row.direct_apply_url); else d.delete(row.direct_apply_url);
@@ -7702,6 +7795,7 @@ _POSTING_ID = [
     (r"([a-z0-9-]+)\.keka\.com/careers/jobdetails/(\d+)", "kk"),
     (r"linkedin\.com/jobs/view/(?:[^/?#]*?-)?(\d{8,})", "li"),
     (r"([a-z0-9-]+)\.eightfold\.ai/careers/job/(\d+)", "ef"),
+    (r"apply\.careers\.(microsoft)\.com/careers/job/(\d+)", "ef"),
 ]
 
 
@@ -7715,6 +7809,57 @@ def posting_key(url: str) -> str:
         if m:
             return tag + ":" + ":".join(g.lower() for g in m.groups())
     return norm_url(u).lower().rstrip("/")
+
+
+_TENANT_TAGS = {"sr", "gh", "lv", "ab", "wd", "wk", "rc", "hm", "kk", "ef"}
+
+
+def company_identity(company: str, url: str = "") -> str:
+    """Who is hiring, independent of how a board spelled the name (user, 2026-12-12: 'Tether' and 'Tether Operations
+    Limited' were two companies to us, so the same role showed twice and the cap of 2 roles per company never applied;
+    'Swiftkey' was Microsoft's own careers site). The job system's tenant when the link has one, else the name without
+    corporate suffixes and bracketed team names."""
+    pk = posting_key(url or "")
+    tag, _, rest = pk.partition(":")
+    if tag in _TENANT_TAGS and ":" in rest:
+        return _company_key(rest.split(":")[0].replace("-", " "))
+    name = re.sub(r"\([^)]*\)", " ", company or "")
+    name = re.sub(r"\b(?:operations|holdings?|international|enterprises?|ventures)\b", " ", name, flags=re.I)
+    return _company_key(name)
+
+
+def role_title_key(title: str) -> str:
+    """The role's name without where / how it is worked: 'Fullstack Engineer - AgenticOps (100% Remote)' and
+    'Fullstack Engineer - AgenticOps' are one role."""
+    t = re.sub(r"[(\[][^)\]]*[)\]]", " ", (title or "").lower())
+    t = re.sub(r"\b(?:100\s*%|fully|full[- ]time|remote|worldwide|anywhere|global|hybrid|on[- ]?site|wfh|work from home|"
+               r"india|apac|emea|contract)\b", " ", t)
+    return re.sub(r"[^a-z0-9]+", " ", t).strip()
+
+
+def jd_signature(jd: str, bands: int = 10, rows: int = 5) -> str:
+    """A fingerprint of the JD's wording (min-hash bands over 5-word runs), stored per job. Two postings share a band
+    when their JDs are near-identical (a re-post, a copy under another link), and almost never otherwise."""
+    words = re.findall(r"[a-z0-9+#]+", jd_prose(jd or "").lower())
+    sh = {" ".join(words[i:i + 5]) for i in range(max(0, len(words) - 4))}
+    if len(sh) < 20:
+        return ""
+    import hashlib
+    hs = [[int.from_bytes(hashlib.blake2b(x.encode(), digest_size=8, salt=str(s).encode()).digest(), "big") for x in sh]
+          for s in range(bands * rows)]
+    mins = [min(h) for h in hs]
+    return ",".join(hashlib.md5(",".join(map(str, mins[b * rows:(b + 1) * rows])).encode()).hexdigest()[:10] for b in range(bands))
+
+
+def role_keys(j: dict) -> list[str]:
+    """Mark keys for the ROLE (user, 2026-12-12: 'Tether… I deleted it before too. Still it came' — the same job came
+    back under a new link). Same hiring company + same role name + near-identical JD = the same role, so a Delete or
+    Applied mark on any copy covers every copy, now and in later scans."""
+    sig = j.get("jd_sig") or ""
+    co, tk = company_identity(j.get("company") or "", j.get("direct_apply_url") or ""), role_title_key(j.get("title") or "")
+    if not (sig and co and tk):
+        return []
+    return ["r" + make_hash(f"{co}|{tk}|{i}:{b}") for i, b in enumerate(sig.split(","))]
 
 
 def _alias_keys(j: dict) -> list[str]:
@@ -7732,6 +7877,9 @@ def _alias_keys(j: dict) -> list[str]:
         for k in ("u" + u, "j" + make_hash(norm_url(u)), "k" + posting_key(u)):
             if k not in keys:
                 keys.append(k)
+    for k in list(j.get("role_keys") or role_keys(j)) + [k for a in j.get("also") or [] for k in a.get("role_keys") or []]:
+        if k not in keys:
+            keys.append(k)
     return keys
 
 
@@ -7758,8 +7906,16 @@ def apply_marks(jobs: list[dict], marks: dict) -> int:
     """Attach the newest mark found under any of a job's keys (`synced_status`), so a job you marked stays marked on
     every device and after its link changes. Returns how many jobs carry a mark."""
     n = 0
+    marks = dict(marks or {})
+    try:                                  # role marks remembered from earlier scans (the marked copy may be gone now)
+        for k, v in json.loads(_kv_get("role_marks") or "{}").items():
+            if k not in marks or (marks[k][1] if len(marks[k]) > 1 else 1) < v[1]:
+                marks[k] = v
+    except Exception:
+        pass
     for j in jobs:
         j["job_key"] = posting_key(j.get("direct_apply_url") or "")
+        j["role_keys"] = role_keys(j)
         j["alias_keys"] = _alias_keys(j)
         best, bt = None, -1
         for k in j["alias_keys"]:
@@ -7773,7 +7929,30 @@ def apply_marks(jobs: list[dict], marks: dict) -> int:
                 best, bt = s, t
         if best:
             j["synced_status"] = best
+            j["_mark_ts"] = bt
             n += best != "new"
+    # a mark on any copy of a role covers every copy: remember it per role, and apply it to the copies in this list
+    remembered = {}
+    try:
+        remembered = json.loads(_kv_get("role_marks") or "{}")
+    except Exception:
+        pass
+    for j in jobs:
+        if j.get("synced_status") in ("deleted", "applied"):
+            for k in j["role_keys"]:
+                if k not in remembered or remembered[k][1] < j["_mark_ts"]:
+                    remembered[k] = [j["synced_status"], j["_mark_ts"]]
+    for j in jobs:
+        hit = max((remembered[k] for k in j["role_keys"] if k in remembered), key=lambda v: v[1], default=None)
+        if hit and hit[1] > j.get("_mark_ts", -1):
+            n += not j.get("synced_status") or j["synced_status"] == "new"
+            j["synced_status"], j["_mark_ts"] = hit[0], hit[1]
+    for j in jobs:
+        j.pop("_mark_ts", None)
+    try:
+        _kv_set("role_marks", json.dumps(remembered))
+    except Exception:
+        pass
     return n
 
 
@@ -8196,9 +8375,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        if _kv_get("jobs_rejudged") != "v-2026-12-11-work-type":
+        if _kv_get("jobs_rejudged") != "v-2026-12-12-real-jd":
             revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
-            _kv_set("jobs_rejudged", "v-2026-12-11-work-type")
+            _kv_set("jobs_rejudged", "v-2026-12-12-real-jd")
         else:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()
