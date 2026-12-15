@@ -533,6 +533,38 @@
    "expect": "keep",
    "title": "Full Stack Engineer",
    "company": "Acme"
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "telecom / embedded roles are not the target: Software Developer- 5G RAN L2- Tieto Tech Consulting ( m/f/d)",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Software Developer- 5G RAN L2- Tieto Tech Consulting ( m/f/d)",
+   "company": "Acme"
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "telecom / embedded roles are not the target: Embedded Software Engineer",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Embedded Software Engineer",
+   "company": "Acme"
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "telecom / embedded roles are not the target: Firmware Developer",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Firmware Developer",
+   "company": "Acme"
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "guard: 'Frontend Engineer' / 'Backend Engineer' still pass (ran/chip words not matched inside other words)",
+   "kind": "jobtitle",
+   "expect": "keep",
+   "title": "Frontend Engineer, Brand Platform",
+   "company": "Acme"
   }
  ]
 }

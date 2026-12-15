@@ -1200,6 +1200,8 @@ def passes_hard_filters(title: str, company: str, url: str, body: str, rules: di
         k = kw.strip().lower().rstrip(".")
         if re.search(r"(?<![a-z0-9])" + re.escape(k) + r"(?![a-z0-9])", t):
             return False, f"Reject title kw: {kw.strip()}"
+    if re.search(r"(?<![a-z0-9])(?:5g|6g|ran|l[123]|embedded|firmware|baseband|modem|vlsi|asic|rtl|chip|silicon|validation)(?![a-z0-9])", t):
+        return False, "Telecom / embedded / hardware role (not your target)"     # user, 2026-12-15: "5G RAN L2 … is not even my job"
     if re.search(r"(?<![a-z0-9])automation(?![a-z0-9])", t):      # user, 2026-12-15: no automation-engineer roles of any kind
         return False, "Automation role (not your target)"
     ty = re.search(r"\b(\d{1,2})\s*\+?\s*(?:-|–|to)?\s*(?:\d{1,2}\s*)?(?:years?|yrs?)\b", t)   # "5+Years" / "4-6 yrs" in the title
