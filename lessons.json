@@ -501,6 +501,38 @@
    "expect": "keep",
    "url": "https://ncr.wd1.myworkdayjobs.com/en-US/ext_us/job/Software-Engineer-II_R0158049",
    "list_answer": {}
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "no automation-engineer roles: Software Development Automation Engineer - RDT Discovery & Preclinical",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Software Development Automation Engineer - RDT Discovery & Preclinical",
+   "company": "Acme"
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "no automation-engineer roles: Full Stack Product & Automation Engineer",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Full Stack Product & Automation Engineer",
+   "company": "Acme"
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "no automation-engineer roles: Software Engineer – Networking Platform Validation & Automation",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Software Engineer – Networking Platform Validation & Automation",
+   "company": "Acme"
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "guard: a normal full-stack title still passes",
+   "kind": "jobtitle",
+   "expect": "keep",
+   "title": "Full Stack Engineer",
+   "company": "Acme"
   }
  ]
 }

@@ -1200,6 +1200,8 @@ def passes_hard_filters(title: str, company: str, url: str, body: str, rules: di
         k = kw.strip().lower().rstrip(".")
         if re.search(r"(?<![a-z0-9])" + re.escape(k) + r"(?![a-z0-9])", t):
             return False, f"Reject title kw: {kw.strip()}"
+    if re.search(r"(?<![a-z0-9])automation(?![a-z0-9])", t):      # user, 2026-12-15: no automation-engineer roles of any kind
+        return False, "Automation role (not your target)"
     ty = re.search(r"\b(\d{1,2})\s*\+?\s*(?:-|–|to)?\s*(?:\d{1,2}\s*)?(?:years?|yrs?)\b", t)   # "5+Years" / "4-6 yrs" in the title
     if ty and int(ty.group(1)) > rules.get("experience", {}).get("max_min_years", 3):
         return False, f"Title asks for {ty.group(1)}+ years"
