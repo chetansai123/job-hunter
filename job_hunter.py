@@ -1368,6 +1368,37 @@ _RUPEE_AMT = re.compile(r"(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?)\s*(k\b)?", re.I
 _K_AMT = re.compile(r"(?<![\d.,])(\d{1,3}(?:\.\d+)?)\s*(?:k\b|(?=\s*(?:-|–|to)\s*\d{1,3}(?:\.\d+)?\s*k\b))", re.I)
 
 
+def _deletememory_blocks(c: dict) -> bool:
+    """Real run of remember_deleted_roles + insert_job on a throw-away database: store copy A, apply the marks in the
+    case, then try to add copy B (another link, same role). True when B is refused."""
+    import shutil, tempfile
+    global DB_PATH, _DELETED_KEYS
+    saved = (DB_PATH, _DELETED_KEYS)
+    tmp = tempfile.mkdtemp()
+    try:
+        DB_PATH = Path(tmp) / "t.db"
+        init_db()
+        conn = get_db()
+
+        def job(x):
+            return {"company": x["company"], "title": x["title"], "direct_apply_url": x["url"], "jd_sig": jd_signature(x["jd"]),
+                    "location": "Remote", "discovery_source": "selfcheck"}
+        _DELETED_KEYS = set()
+        insert_job(conn, job(c["a"]))
+        marks = {}
+        for step in c["marks"]:                                 # [key-kind, status, time] — the key is built from copy A
+            ja = dict(job(c["a"]))
+            ja["role_keys"] = role_keys(ja)
+            keys = {"link": ["u" + c["a"]["url"]], "role": ja["role_keys"]}[step[0]]
+            for k in keys:
+                marks[k] = [step[1], step[2]]
+        remember_deleted_roles(conn, marks)
+        return not insert_job(conn, job(c["b"]))
+    finally:
+        DB_PATH, _DELETED_KEYS = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def self_check(rules: dict) -> list[str]:
     """Run every case in lessons.json (each one a mistake the user reported, or a guard against over-blocking) through
     the real filters. Returns the failures; the scan prints them so a regression is visible on the very next run."""
@@ -1402,6 +1433,8 @@ def self_check(rules: dict) -> list[str]:
                                          "jd_sig": jd_signature(x["jd"])})) for x in (c["a"], c["b"])]
                 rejected, why = bool(ka & kb), "treated as the same role"      # 'reject' here = linked as one role
                 c = dict(c, expect="reject" if c["expect"] == "same" else "keep")
+            elif c["kind"] == "deletememory":                # a Delete on one copy must keep every other copy of the role out
+                rejected, why = _deletememory_blocks(c), "role already deleted"
             elif c["kind"] == "samecompany":
                 rejected, why = company_identity(*c["a"]) == company_identity(*c["b"]), "same company"
                 c = dict(c, expect="reject" if c["expect"] == "same" else "keep")
@@ -1788,6 +1821,11 @@ def insert_job(conn: sqlite3.Connection, job: dict) -> bool:
     if conn.execute("SELECT 1 FROM seen_jobs WHERE url=?", (nu,)).fetchone():
         return False
     if conn.execute("SELECT id FROM jobs WHERE job_hash=?", (h,)).fetchone():
+        return False
+    if _DELETED_KEYS and any(k in _DELETED_KEYS for k in _alias_keys(job)):
+        # You deleted this role (or this very link). Remember the link too, so it is never judged again.
+        conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (nu, now_utc()))
+        conn.commit()
         return False
     rid = _req_id(job["direct_apply_url"])
     if rid:
@@ -7956,6 +7994,79 @@ def apply_marks(jobs: list[dict], marks: dict) -> int:
     return n
 
 
+_DELETED_KEYS: set = set()     # every mark key (link / posting id / role) you deleted — loaded at the start of each scan
+_ROLE_KEY = re.compile(r"^r[0-9a-f]{24}$")
+
+
+def remember_deleted_roles(conn: sqlite3.Connection, marks: dict | None = None) -> dict:
+    """Make your Delete / Applied marks part of the DATABASE, not just of the page (user, 2026-12-15: the two Tether roles
+    'keep coming back after I delete them').
+
+    Root cause, found in the live data: Tether keeps ~20 copies of one role open at the same time (11 Frontend Desktop
+    Engineer, one per country; 9 Fullstack Engineer - AgenticOps) — each with its own link and an identical JD. A Delete
+    covered only the one copy on screen, so the scan showed the next copy. The role-level memory that was meant to stop
+    this was written when the dashboard was BUILT — after the database had already been published — so it was lost
+    every run. This runs at the start of the scan instead (before the database is published):
+      · a mark on any copy of a role is remembered for the whole role (kv `role_marks`, published with the database);
+      · stored copies of a deleted role are removed, and no scan can add another copy (insert_job checks the keys);
+      · an older mark that only knows its link is widened to its role while the row still exists;
+      · a newer Restore (any non-deleted mark) lifts the memory again.
+    Returns {'roles': n, 'removed': n, 'keys': n}."""
+    global _DELETED_KEYS
+    merged: dict = {}
+    try:
+        merged.update(json.loads(_kv_get("role_marks") or "{}"))
+    except Exception:
+        pass
+    for k, v in dict(marks if marks is not None else synced_marks()).items():
+        t = v[1] if len(v) > 1 else 1
+        if k not in merged or merged[k][1] < t:
+            merged[k] = [v[0], t]
+    rows = [dict(r) for r in conn.execute("SELECT * FROM jobs")]
+    hit: list = []                                         # (row, newest mark) for rows a mark reaches by any key
+    for j in rows:
+        j["role_keys"] = role_keys(j)
+        best, bt = None, -1
+        for k in _alias_keys(j):
+            v = merged.get(k)
+            if not v:
+                continue
+            s, t = v[0], v[1] if len(v) > 1 else 1
+            if k[0] == "u":
+                s = "deleted" if s == "deleted" else "new"
+            if t > bt:
+                best, bt = s, t
+        if best:
+            hit.append((j, best, bt))
+    for j, best, bt in hit:                                # widen link-only marks to the whole role (or lift them on Restore)
+        for rk in j["role_keys"]:
+            if best in ("deleted", "applied"):
+                if rk not in merged or merged[rk][1] < bt:
+                    merged[rk] = [best, bt]
+            elif rk in merged and merged[rk][1] < bt:
+                merged[rk] = ["new", bt]
+    removed = 0
+    for j, best, bt in hit:
+        if best == "deleted" and j.get("status") not in ("saved", "applied"):
+            conn.execute("DELETE FROM jobs WHERE id=?", (j["id"],))
+            conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (norm_url(j["direct_apply_url"]), now_utc()))
+            removed += 1
+    # a copy that no mark names yet but whose role a mark covers (the role key matched, the link did not)
+    for j in rows:
+        if any(h[0]["id"] == j["id"] for h in hit):
+            continue
+        v = max((merged[k] for k in j["role_keys"] if k in merged), key=lambda x: x[1], default=None)
+        if v and v[0] == "deleted" and j.get("status") not in ("saved", "applied"):
+            conn.execute("DELETE FROM jobs WHERE id=?", (j["id"],))
+            conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (norm_url(j["direct_apply_url"]), now_utc()))
+            removed += 1
+    conn.commit()
+    roles = {k: v for k, v in merged.items() if _ROLE_KEY.match(k) and v[0] in ("deleted", "applied")}
+    _kv_set("role_marks", json.dumps(roles))
+    _DELETED_KEYS = {k for k, v in merged.items() if v[0] == "deleted" and (k[0] in "ujkr")}
+    return {"roles": len({k for k, v in roles.items() if v[0] == "deleted"}), "removed": removed, "keys": len(_DELETED_KEYS)}
+
+
 def export_static(outdir: str) -> bool:
     """Write index.html + data.enc.json (+ vercel.json / robots.txt) to `outdir`."""
     password = os.environ.get("DASH_PASSWORD", "")      # empty → open (unencrypted) dashboard
@@ -8079,6 +8190,11 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     _SCRAPE_BUDGET["left"] = int(os.environ.get("SCRAPE_BUDGET", "80"))
     rules = load_rules()
     conn = get_db()
+    try:                                                   # your Deletes become part of the database BEFORE it is published
+        mem = remember_deleted_roles(conn)
+        print(f"[marks] deleted-role memory: {mem['keys']} keys · {mem['removed']} stored copies removed")
+    except Exception as exc:
+        print(f"[marks] deleted-role memory failed: {type(exc).__name__}: {exc}")
     if _kv_get("pay_fix") != "v1":                     # undo pay judgements made on too-generic company names
         for tok in ("imc", "safe", "plane", "agency", "diagrid", "truveta", "xometry", "broccoli", "tether", "tru"):
             conn.execute("DELETE FROM kv WHERE k=?", ("sal:" + tok,))

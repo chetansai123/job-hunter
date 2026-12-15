@@ -323,6 +323,116 @@
     "Microsoft",
     "https://microsoft.eightfold.ai/careers/job/1970393557109482"
    ]
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "Tether keeps ~20 live copies of one role, each with its own link: a Delete that only knew the one link (marks made before role keys existed) must still keep every other copy out",
+   "kind": "deletememory",
+   "expect": "reject",
+   "a": {
+    "company": "Tether Operations Limited",
+    "title": "Frontend Desktop Engineer",
+    "url": "https://tether.recruitee.com/o/frontend-desktop-engineer-armenia",
+    "jd": "Tether is hiring a Frontend Desktop Engineer. You will build the desktop app with React, TypeScript and Electron. Responsibilities: ship features end to end, own the UI architecture, write clean tested code, work with product teams across time zones, improve reliability and tooling every week. Requirements: strong JavaScript and TypeScript, React, Redux, Node.js services, REST APIs, Git, CI pipelines, clear written communication in a fully remote team."
+   },
+   "b": {
+    "company": "Tether Operations Limited",
+    "title": "Frontend Desktop Engineer",
+    "url": "https://tether.recruitee.com/o/frontend-desktop-engineer-netherlands",
+    "jd": "Tether is hiring a Frontend Desktop Engineer. You will build the desktop app with React, TypeScript and Electron. Responsibilities: ship features end to end, own the UI architecture, write clean tested code, work with product teams across time zones, improve reliability and tooling every week. Requirements: strong JavaScript and TypeScript, React, Redux, Node.js services, REST APIs, Git, CI pipelines, clear written communication in a fully remote team."
+   },
+   "marks": [
+    [
+     "link",
+     "deleted",
+     5
+    ]
+   ]
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "a Delete that carries the role keys keeps the other copies of the role out",
+   "kind": "deletememory",
+   "expect": "reject",
+   "a": {
+    "company": "Tether Operations Limited",
+    "title": "Frontend Desktop Engineer",
+    "url": "https://tether.recruitee.com/o/frontend-desktop-engineer-armenia",
+    "jd": "Tether is hiring a Frontend Desktop Engineer. You will build the desktop app with React, TypeScript and Electron. Responsibilities: ship features end to end, own the UI architecture, write clean tested code, work with product teams across time zones, improve reliability and tooling every week. Requirements: strong JavaScript and TypeScript, React, Redux, Node.js services, REST APIs, Git, CI pipelines, clear written communication in a fully remote team."
+   },
+   "b": {
+    "company": "Tether Operations Limited",
+    "title": "Frontend Desktop Engineer",
+    "url": "https://tether.recruitee.com/o/frontend-desktop-engineer-netherlands",
+    "jd": "Tether is hiring a Frontend Desktop Engineer. You will build the desktop app with React, TypeScript and Electron. Responsibilities: ship features end to end, own the UI architecture, write clean tested code, work with product teams across time zones, improve reliability and tooling every week. Requirements: strong JavaScript and TypeScript, React, Redux, Node.js services, REST APIs, Git, CI pipelines, clear written communication in a fully remote team."
+   },
+   "marks": [
+    [
+     "role",
+     "deleted",
+     5
+    ]
+   ]
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "guard: Restore (a newer non-deleted mark) lifts the block so the role can come back",
+   "kind": "deletememory",
+   "expect": "keep",
+   "a": {
+    "company": "Tether Operations Limited",
+    "title": "Frontend Desktop Engineer",
+    "url": "https://tether.recruitee.com/o/frontend-desktop-engineer-armenia",
+    "jd": "Tether is hiring a Frontend Desktop Engineer. You will build the desktop app with React, TypeScript and Electron. Responsibilities: ship features end to end, own the UI architecture, write clean tested code, work with product teams across time zones, improve reliability and tooling every week. Requirements: strong JavaScript and TypeScript, React, Redux, Node.js services, REST APIs, Git, CI pipelines, clear written communication in a fully remote team."
+   },
+   "b": {
+    "company": "Tether Operations Limited",
+    "title": "Frontend Desktop Engineer",
+    "url": "https://tether.recruitee.com/o/frontend-desktop-engineer-netherlands",
+    "jd": "Tether is hiring a Frontend Desktop Engineer. You will build the desktop app with React, TypeScript and Electron. Responsibilities: ship features end to end, own the UI architecture, write clean tested code, work with product teams across time zones, improve reliability and tooling every week. Requirements: strong JavaScript and TypeScript, React, Redux, Node.js services, REST APIs, Git, CI pipelines, clear written communication in a fully remote team."
+   },
+   "marks": [
+    [
+     "link",
+     "deleted",
+     5
+    ],
+    [
+     "link",
+     "new",
+     9
+    ],
+    [
+     "role",
+     "new",
+     9
+    ]
+   ]
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "guard: deleting one Tether role must not hide a different Tether role",
+   "kind": "deletememory",
+   "expect": "keep",
+   "a": {
+    "company": "Tether Operations Limited",
+    "title": "Frontend Desktop Engineer",
+    "url": "https://tether.recruitee.com/o/frontend-desktop-engineer-armenia",
+    "jd": "Tether is hiring a Frontend Desktop Engineer. You will build the desktop app with React, TypeScript and Electron. Responsibilities: ship features end to end, own the UI architecture, write clean tested code, work with product teams across time zones, improve reliability and tooling every week. Requirements: strong JavaScript and TypeScript, React, Redux, Node.js services, REST APIs, Git, CI pipelines, clear written communication in a fully remote team."
+   },
+   "b": {
+    "company": "Tether Operations Limited",
+    "title": "Backend Platform Engineer",
+    "url": "https://tether.recruitee.com/o/backend-platform-engineer",
+    "jd": "Different role: build Go microservices for the wallet backend, Kubernetes, Postgres, gRPC, on-call rotation, five years of experience with distributed systems and consensus protocols, cryptography basics, observability stack."
+   },
+   "marks": [
+    [
+     "link",
+     "deleted",
+     5
+    ]
+   ]
   }
  ]
 }
