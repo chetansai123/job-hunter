@@ -433,6 +433,74 @@
      5
     ]
    ]
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "Tether: company boilerplate ('used worldwide', 'remote, globally distributed team') must not lift the job system's country pin — a role pinned to Amsterdam is not a worldwide role",
+   "kind": "pin",
+   "expect": "reject",
+   "title": "Frontend Desktop Engineer",
+   "location": "Remote job",
+   "jd": "Join Tether and Shape the Future of Digital Finance. The world's most trusted stablecoin, USDT, relied upon by hundreds of millions worldwide. Our team is a global talent powerhouse, working remotely from every corner of the world. Requirements: strong JavaScript. Comfort working in a remote, globally distributed team; good communication skills."
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "guard: a title that says Worldwide does lift the pin",
+   "kind": "pin",
+   "expect": "keep",
+   "title": "Senior Node.js Software Engineer - Holepunch (100% Remote, Worldwide)",
+   "location": "Remote job",
+   "jd": "Join Tether and Shape the Future of Digital Finance. The world's most trusted stablecoin, USDT, relied upon by hundreds of millions worldwide. Our team is a global talent powerhouse, working remotely from every corner of the world. Requirements: strong JavaScript. Comfort working in a remote, globally distributed team; good communication skills."
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "guard: a hiring statement in the JD ('candidates from anywhere') lifts the pin",
+   "kind": "pin",
+   "expect": "keep",
+   "title": "Backend Engineer",
+   "location": "Remote",
+   "jd": "We hire candidates from anywhere in the world and work async."
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "City of Gold Coast Developer: the feed said Remote · Worldwide, the page's own JobPosting data says Gold Coast, Queensland, Australia",
+   "kind": "pageplace",
+   "expect": "reject",
+   "html": "<html><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"JobPosting\",\"title\":\"Developer\",\"jobLocation\":{\"@type\":\"Place\",\"address\":{\"@type\":\"PostalAddress\",\"addressLocality\":\"Gold Coast\",\"addressRegion\":\"Queensland\",\"addressCountry\":\"Australia\"}}}</script></html>"
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "NCR Voyix Software Engineer II was closed but kept: Workday answers 403 for it; the site's job list no longer has the requisition",
+   "kind": "wdclosed",
+   "expect": "reject",
+   "url": "https://ncr.wd1.myworkdayjobs.com/en-US/ext_us/job/Software-Engineer-II_R0158049",
+   "list_answer": {
+    "jobPostings": [],
+    "total": 0
+   }
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "guard: a Workday job that the site's job list still carries is not closed",
+   "kind": "wdclosed",
+   "expect": "keep",
+   "url": "https://ncr.wd1.myworkdayjobs.com/en-US/ext_us/job/Software-Engineer-II_R0158049",
+   "list_answer": {
+    "jobPostings": [
+     {
+      "externalPath": "/job/CHENNAI-IND/Software-Engineer-II_R0158049"
+     }
+    ],
+    "total": 1
+   }
+  },
+  {
+   "reported": "2026-12-15",
+   "what": "guard: a blocked / rate-limited Workday list answer is not 'closed'",
+   "kind": "wdclosed",
+   "expect": "keep",
+   "url": "https://ncr.wd1.myworkdayjobs.com/en-US/ext_us/job/Software-Engineer-II_R0158049",
+   "list_answer": {}
   }
  ]
 }

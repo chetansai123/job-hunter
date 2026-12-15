@@ -109,7 +109,7 @@ BOOT_SCAN_BELOW = int(os.environ.get("BOOT_SCAN_BELOW", "20"))              # sc
 # Known aggregator domains — apply URLs landing here are REJECTED (no value to user)
 AGGREGATOR_HOSTS: frozenset[str] = frozenset({
     "remoteok.com", "remotive.com", "arbeitnow.com", "himalayas.app", "web3.career", "cryptocurrencyjobs.co", "cryptojobslist.com",
-    "jobicy.com", "workingnomads.com", "weworkremotely.com",
+    "jobicy.com", "workingnomads.com", "weworkremotely.com", "4dayweek.io",
     "wellfound.com", "angel.co", "linkedin.com", "indeed.com",
     "glassdoor.com", "monster.com", "naukri.com", "simplyhired.com",
     "ziprecruiter.com", "dice.com", "themuse.com", "otta.com",
@@ -319,6 +319,18 @@ def init_db() -> None:
             company    TEXT PRIMARY KEY,
             data       TEXT NOT NULL,
             real       INTEGER DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS monid_contacts (
+            company    TEXT PRIMARY KEY,
+            data       TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS monid_emails (
+            url        TEXT PRIMARY KEY,
+            data       TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
 
@@ -1433,6 +1445,22 @@ def self_check(rules: dict) -> list[str]:
                                          "jd_sig": jd_signature(x["jd"])})) for x in (c["a"], c["b"])]
                 rejected, why = bool(ka & kb), "treated as the same role"      # 'reject' here = linked as one role
                 c = dict(c, expect="reject" if c["expect"] == "same" else "keep")
+            elif c["kind"] == "pin":                         # a job-system country pin stays unless the POSTING says anywhere
+                rejected, why = not pin_lifted(c["title"], c.get("location", ""), c["jd"]), "pinned to the job system's country"
+            elif c["kind"] == "pageplace":                   # the page's own structured location decides, not the feed's label
+                pp = page_place(c["html"])
+                where = " / ".join(pp["places"]) if pp["places"] and not pp["remote"] else ""
+                rejected, why = bool(where) and not location_ok(where, rules)[0], f"page location {where}"
+            elif c["kind"] == "wdclosed":                    # Workday answers 403 (not 404) for a closed posting on some links
+                global _api_get, http_post
+                saved_fns = (_api_get, http_post)
+                try:
+                    _api_get = lambda url, timeout=20: (403, None)
+                    http_post = lambda url, payload, timeout=45, extra_headers=None: c["list_answer"]
+                    listed, why = job_still_listed(c["url"])
+                finally:
+                    _api_get, http_post = saved_fns
+                rejected = listed is False
             elif c["kind"] == "deletememory":                # a Delete on one copy must keep every other copy of the role out
                 rejected, why = _deletememory_blocks(c), "role already deleted"
             elif c["kind"] == "samecompany":
@@ -5937,6 +5965,16 @@ def job_still_listed(url: str) -> tuple[bool | None, str]:
                 if info.get("canApply") is False:
                     return False, "Workday: applications closed"
                 return True, "Workday: job open"
+            if st == 403 and (rm := re.search(r"_([A-Za-z]{0,3}\d{4,})(?:-\d+)?$", m.group(4))):
+                # user, 2026-12-15 (NCR Voyix Software Engineer II, closed but still listed): a closed posting answers
+                # "403 permission denied" on some link shapes (no 404), so it was never seen as closed. Ask the site's
+                # own job list for the requisition number: not listed there = closed.
+                lst = http_post(f"https://{m.group(1)}.{m.group(2)}.myworkdayjobs.com/wday/cxs/{m.group(1)}/{m.group(3)}/jobs",
+                                {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": rm.group(1)}, timeout=20,
+                                extra_headers=_WD_HEADERS)
+                if isinstance(lst, dict) and lst.get("jobPostings") is not None and "total" in lst:
+                    hit = any(rm.group(1).lower() in (x.get("externalPath") or "").lower() for x in lst["jobPostings"])
+                    return hit, "Workday: " + ("on the job list" if hit else "not on the job list any more")
         elif (m := re.search(r"https?://([a-z0-9-]+\.eightfold\.ai)/careers/job/([A-Za-z0-9_-]+)", u, re.I)):
             st, d = _api_get(f"https://{m.group(1)}/api/apply/v2/jobs/{m.group(2)}")
             if st in (404, 410):
@@ -6642,6 +6680,67 @@ def ats_locations(url: str) -> str:
     return ("Remote — " if o.get("remote") else "") + " / ".join(places)
 
 
+# A posting's OWN statement that anyone may apply from anywhere. Company boilerplate does not count (user, 2026-12-15, Tether:
+# "relied upon by hundreds of millions worldwide" and "a remote, globally distributed team" describe the company, not the
+# job — the job system's country pin was lifted by them, so a role pinned to Portugal / Netherlands showed as worldwide).
+_PIN_LIFT = re.compile(
+    r"anywhere in the world|work(?:ing)? from anywhere|remote\s*[-–—:(]\s*(?:world[- ]?wide|global(?:ly)?|anywhere)|"
+    r"(?:world[- ]?wide|global(?:ly)?)\s+remote|regardless of (?:your )?location|location[- ]independent|wherever you (?:are|live)|"
+    r"(?:hire|hiring|open to|candidates?|applicants?)[^.\n]{0,30}(?:from )?(?:anywhere|any country|all countries|worldwide|globally)|"
+    r"(?:from|in) any (?:country|time ?zone|timezone)|all time ?zones|\bindia\b", re.I)
+_TITLE_WORLD = re.compile(r"world[- ]?wide|anywhere|\bglobal(?:ly)?\b|\bindia\b", re.I)
+
+
+def pin_lifted(title: str, location: str, jd: str) -> bool:
+    """True when the posting itself (title, location field, or a hiring statement in the JD) says candidates from anywhere
+    / India may apply, so a hub city or country the job system lists is only where the team sits."""
+    return bool(_TITLE_WORLD.search(f"{title or ''} {location or ''}") or _PIN_LIFT.search((jd or "")[:15000]))
+
+
+_LDJSON = re.compile(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', re.I | re.S)
+
+
+def page_place(html: str) -> dict:
+    """Where the posting page itself says the job is (schema.org JobPosting): {'places': ['City, Region, Country'], 'remote':
+    bool, 'only': ['Country', …]}. Empty when the page has no structured location."""
+    out = {"places": [], "remote": False, "only": []}
+    for blk in _LDJSON.findall(html or ""):
+        try:
+            data = json.loads(blk.strip())
+        except Exception:
+            continue
+        stack = data if isinstance(data, list) else [data]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, list):
+                stack.extend(n)
+                continue
+            if not isinstance(n, dict):
+                continue
+            if "@graph" in n:
+                stack.extend(n["@graph"] if isinstance(n["@graph"], list) else [n["@graph"]])
+            t = n.get("@type")
+            if not (t == "JobPosting" or (isinstance(t, list) and "JobPosting" in t)):
+                continue
+            if str(n.get("jobLocationType", "")).upper() == "TELECOMMUTE":
+                out["remote"] = True
+            locs = n.get("jobLocation")
+            for l in locs if isinstance(locs, list) else [locs]:
+                a = (l or {}).get("address") if isinstance(l, dict) else None
+                if isinstance(a, dict):
+                    c = a.get("addressCountry")
+                    c = c.get("name") if isinstance(c, dict) else c
+                    pl = ", ".join(str(x) for x in (a.get("addressLocality"), a.get("addressRegion"), c) if x)
+                    if pl and pl not in out["places"]:
+                        out["places"].append(pl)
+            req = n.get("applicantLocationRequirements")
+            for r_ in req if isinstance(req, list) else [req]:
+                nm = r_.get("name") if isinstance(r_, dict) else None
+                if nm and nm not in out["only"]:
+                    out["only"].append(str(nm))
+    return out
+
+
 def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     """Open the job, make sure it is still active, read the FULL JD, find the best apply link,
     then apply every rule. Returns (job, 'ok') or (None, reason)."""
@@ -6773,9 +6872,22 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     ats_where = ats_locations(url)                           # the job system's own location list beats "Remote job"
     # …unless the posting itself says worldwide / anywhere / India (Tether lists an office city on "100% Remote,
     # Worldwide" roles): then the job system's city is where the team sits, not where you must live
-    if ats_where and not re.search(r"world[- ]?wide|anywhere|\bglobal(?:ly)?\b|\bindia\b", (job.get("title") or "") + " " +
-                                   (job.get("location") or ""), re.I) and not _WORLD_OK.search(jd) and not _JD_WORLD.search(jd[:15000]):
+    if ats_where and not pin_lifted(job.get("title") or "", job.get("location") or "", jd):
         job["location"] = ats_where
+    elif not ats_where and not src.startswith("ats:") and not is_ats(url) and not _netloc(url).endswith("himalayas.app"):
+        # the page's own structured location beats the board / feed label (user, 2026-12-15: City of Gold Coast,
+        # "Remote · Worldwide" on the feed, "Gold Coast, Queensland, Australia" on the page)
+        try:
+            pp = page_place(http_get_text(url, timeout=20) or "")
+        except Exception:
+            pp = {"places": [], "remote": False, "only": []}
+        where = ""
+        if pp["places"] and not pp["remote"]:
+            where = " / ".join(pp["places"])
+        elif pp["remote"] and pp["only"] and not any(re.search(r"india|world|anywhere|global", x, re.I) for x in pp["only"]):
+            where = "Remote — only " + ", ".join(pp["only"])
+        if where and not pin_lifted(job.get("title") or "", "", jd):
+            job["location"] = where
 
     # ── 4. every rule, on the full JD ──────────────────────────────────────
     ok, reason, info = analyze_jd(job["title"], job["company"], jd, rules,
@@ -7244,6 +7356,131 @@ def find_recruiters(p: dict) -> dict:
     return {"ok": True, "people": people[:8], "city": city, "india": india, "query": q, "credits_left": credits}
 
 
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  MONID  (on-demand founder / recruiter lookup + work email — only when a button is pressed)
+#  Free tier: 30 calls a day per endpoint. A company costs 2-3 calls, an email 1, and results are
+#  cached, so nothing is ever looked up twice. Key lives in the git-ignored .env as MONID_API_KEY.
+# ═══════════════════════════════════════════════════════════════════════════
+MONID_API_KEY = os.environ.get("MONID_API_KEY", "")
+MONID_CACHE_DAYS = 30
+
+
+def _monid_run(endpoint: str, body: dict, timeout: int = 120) -> tuple[int, object, str]:
+    """POST /v1/run on the free `sft` provider → (http status of the provider, output, error message)."""
+    req = urllib.request.Request("https://api.monid.ai/v1/run", method="POST",
+                                 data=json.dumps({"provider": "sft", "endpoint": endpoint, "input": {"body": body}}).encode(),
+                                 headers={"Authorization": f"Bearer {MONID_API_KEY}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode()).get("message", "")
+        except Exception:
+            msg = ""
+        return e.code, None, msg or f"Monid answered {e.code}"
+    except Exception as e:
+        return 0, None, f"Monid unreachable: {str(e)[:100]}"
+    pr = d.get("providerResponse") or {}
+    code = pr.get("httpStatus") or (200 if d.get("status") == "COMPLETED" else 0)
+    err = ((pr.get("error") or {}).get("error") or {}).get("message", "") if code >= 400 else ""
+    if d.get("status") == "BLOCKED":
+        return 0, None, d.get("reason") or "blocked by a Monid control"
+    return code, d.get("output"), err
+
+
+def _monid_people(company: str, title: str, location: str = "", limit: int = 4) -> tuple[list[dict], str]:
+    body = {"company": company[:120], "title": title, "limit": limit}
+    if location:
+        body["location"] = location
+    code, out, err = _monid_run("/free/linkedin/search", body, timeout=60)
+    if code == 404:
+        return [], ""
+    if code != 200:
+        return [], err or f"error {code}"
+    return [x for x in (out or {}).get("people", []) if x.get("linkedinUrl")], ""
+
+
+def find_contacts_monid(p: dict) -> dict:
+    """Founders + recruiters of one company (2-4 free Monid calls), cached 30 days per company."""
+    company = (p.get("company") or "").strip()
+    if not company:
+        return {"ok": False, "error": "no company name"}
+    if not MONID_API_KEY:
+        return {"ok": False, "error": "MONID_API_KEY is not set (add it to .env)"}
+    name_q = re.sub(r",?\s*\b(inc|llc|ltd|limited|pvt|private|corp|corporation|co)\b\.?", "", company, flags=re.I).strip(" ,.")
+    key = _company_key(company)
+    conn = get_db()
+    row = conn.execute("SELECT data, updated_at FROM monid_contacts WHERE company=?", (key,)).fetchone()
+    if row and not p.get("refresh") and (days_ago(row["updated_at"]) or 0) < MONID_CACHE_DAYS:
+        d = json.loads(row["data"]); d["cached"] = True
+        return d
+    india = bool(_job_city(p.get("location", ""), load_rules())[0])
+    people, errs, seen = [], [], set()
+
+    _is_founder = re.compile(r"\b(co-?founder|founder|ceo|cto|chief|owner|managing director|president)\b", re.I)
+    _not_founder = re.compile(r"office|engineer|developer|intern|assistant|associate|analyst|manager|executive", re.I)
+
+    def add(role: str, found: list[dict]):
+        for x in found:
+            tl = x.get("title") or x.get("headline", "")
+            if role == "Founder" and (not _is_founder.search(tl) or _not_founder.search(tl)):
+                continue
+            u = x["linkedinUrl"].split("?")[0]
+            if u in seen:
+                continue
+            seen.add(u)
+            people.append({"role": role, "name": x.get("name", ""), "title": x.get("title") or x.get("headline", ""),
+                           "url": u, "location": x.get("location", "")})
+
+    for role, titles in (("Founder", ["Founder", "CEO"]), ("Recruiter", ["Recruiter", "Talent Acquisition", "HR"])):
+        got = False
+        for t in titles:
+            found, err = _monid_people(name_q, t, limit=3)
+            if err:
+                errs.append(err)
+                break
+            if found:
+                add(role, found[:3])
+                got = True
+                break
+        if not got and role == "Recruiter" and not errs:
+            pass
+    res = {"ok": bool(people) or not errs, "people": people, "india": india, "error": "; ".join(dict.fromkeys(errs))}
+    if people or not errs:
+        conn.execute("INSERT OR REPLACE INTO monid_contacts (company, data, updated_at) VALUES (?,?,?)",
+                     (key, json.dumps(res), now_utc()))
+        conn.commit()
+    return res
+
+
+def find_email_monid(p: dict) -> dict:
+    """One free Monid call: the work email behind a LinkedIn profile URL (cached forever, misses too)."""
+    url = (p.get("url") or "").split("?")[0].strip()
+    if "linkedin.com/in/" not in url:
+        return {"ok": False, "error": "need a LinkedIn profile URL"}
+    if not MONID_API_KEY:
+        return {"ok": False, "error": "MONID_API_KEY is not set (add it to .env)"}
+    conn = get_db()
+    row = conn.execute("SELECT data FROM monid_emails WHERE url=?", (url,)).fetchone()
+    if row:
+        d = json.loads(row["data"]); d["cached"] = True
+        return d
+    code, out, err = _monid_run("/free/people/enrich", {"url": url}, timeout=150)
+    if code == 404:
+        res = {"ok": True, "email": "", "note": "no work email found"}
+    elif code == 200 and isinstance(out, dict):
+        em = out.get("email") or (out.get("emails") or [""])[0] if isinstance(out.get("emails"), list) else out.get("email")
+        em = em if isinstance(em, str) else ""
+        res = {"ok": True, "email": em or "", "verified": bool(out.get("verified")),
+               "note": "" if em else "no work email found"}
+    else:
+        return {"ok": False, "error": err or f"error {code}"}
+    conn.execute("INSERT OR REPLACE INTO monid_emails (url, data, updated_at) VALUES (?,?,?)", (url, json.dumps(res), now_utc()))
+    conn.commit()
+    return res
+
 # ═══════════════════════════════════════════════════════════════════════════
 #  RE-VETTING STORED RESULTS  (still live? still passes every rule? direct link found?)
 # ═══════════════════════════════════════════════════════════════════════════
@@ -7534,7 +7771,7 @@ def apply_himalayas_dates(rules: dict) -> int:
     return gone
 
 
-_LISTED_LOGIC = "2026-12-11-page-check-himalayas"   # bump whenever job_still_listed / the page check changes
+_LISTED_LOGIC = "2026-12-15-workday-403"   # bump whenever job_still_listed / the page check changes
 
 
 def prune_unlisted_jobs(rules: dict, every_hours: float = 6) -> int:
@@ -8491,9 +8728,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        if _kv_get("jobs_rejudged") != "v-2026-12-12-real-jd":
+        if _kv_get("jobs_rejudged") != "v-2026-12-15-location-pin":
             revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
-            _kv_set("jobs_rejudged", "v-2026-12-12-real-jd")
+            _kv_set("jobs_rejudged", "v-2026-12-15-location-pin")
         else:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()
@@ -10840,8 +11077,9 @@ function jobPeople(j){
   return `<div class="contacts"><span class="clabel" title="${ids.length?'Filtered to the company\'s LinkedIn page'+(j.li_size?' ('+esc(j.li_size)+')':''):'Company page not matched yet: searching by name'}">👥 LinkedIn${ids.length?'':' (by name)'}:</span>`+
     chips.map(([l,u])=>`<a class="chip" href="${esc(u)}" target="_blank" rel="noopener">${esc(l)} ↗</a>`).join('')+
     prof.map(c=>`<a class="chip" href="${esc(c.url)}" target="_blank" rel="noopener" title="${esc(c.note)}">${c.role==='Company page'?'Company page':esc(c.role)+': '+esc(c.name||'profile')} ↗</a>`).join('')+
-    `<button class="chip-btn" onclick="findRecruiters(${j.id})" title="One Google search (1 Serper credit) for this company's recruiters">🔎 Find recruiters</button></div>`+
-    `<div class="recs" id="rec${j.id}">${savedRecruiters(j)}</div>`;
+    `<button class="chip-btn" onclick="findRecruiters(${j.id})" title="One Google search (1 Serper credit) for this company's recruiters">🔎 Find recruiters</button>`+
+    `<button class="chip-btn" onclick="findMonid(${j.id})" title="Monid (free tier, 30 a day): founders + recruiters with LinkedIn, then work email on request. Press only for jobs you care about.">🎯 Founder + recruiter (Monid)</button></div>`+
+    `<div class="recs" id="rec${j.id}">${savedRecruiters(j)}</div><div class="recs" id="mon${j.id}">${savedMonid(j)}</div>`;
 }
 const REC_TTL=30*864e5;
 const recKey=j=>(j.company||'').toLowerCase().replace(/[^a-z0-9]/g,'')+'|'+(j.location||'').toLowerCase().slice(0,40);
@@ -10863,6 +11101,38 @@ async function findRecruiters(id){
     cache[ck]={t:Date.now(),d}; localStorage.setItem('jh_recruiters',JSON.stringify(cache)); window.__jhSyncSoon();
     showRecruiters(box,d,j,false);
   }catch(e){ box.innerHTML=`<div class="notes">⚠️ ${esc(String(e.message||e))}</div>`; }
+}
+
+const monKey=j=>'m|'+(j.company||'').toLowerCase().replace(/[^a-z0-9]/g,'');
+function savedMonid(j){ try{ const c=JSON.parse(localStorage.getItem('jh_monid')||'{}')[monKey(j)];
+  return c && Date.now()-c.t<REC_TTL ? monidHtml(c.d,j) : ''; }catch(e){ return ''; } }
+async function findMonid(id){
+  const j=allJobs.find(x=>x.id===id); if(!j) return; const box=document.getElementById('mon'+id);
+  if(IS_STATIC){ box.innerHTML='<div class="notes">Monid works on the local dashboard only (the key stays on your Mac). Run ./start.command.</div>'; return; }
+  box.innerHTML='<div class="notes">🎯 Asking Monid… (up to ~20 s)</div>';
+  try{
+    const d=await (await fetch('/api/monid-contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({company:j.company,location:j.location||''})})).json();
+    if(!d.ok){ box.innerHTML=`<div class="notes">⚠️ ${esc(d.error||'failed')}</div>`; return; }
+    let cache={}; try{ cache=JSON.parse(localStorage.getItem('jh_monid')||'{}'); }catch(e){}
+    cache[monKey(j)]={t:Date.now(),d}; localStorage.setItem('jh_monid',JSON.stringify(cache)); window.__jhSyncSoon&&window.__jhSyncSoon();
+    box.innerHTML=monidHtml(d,j);
+  }catch(e){ box.innerHTML=`<div class="notes">⚠️ ${esc(String(e.message||e))}</div>`; }
+}
+function monidHtml(d,j){
+  const head=`<div class="notes">🎯 Contacts at ${esc(j.company)} (Monid)${d.cached?' · saved result':''}${d.error?' · ⚠️ '+esc(d.error):''}</div>`;
+  if(!(d.people||[]).length) return head+'<div class="notes">Monid found nobody for this company (common for very small startups). Use the LinkedIn links above.</div>';
+  return head+d.people.map((p,i)=>`<div class="rec-row"><b>${esc(p.role)}</b> <a href="${esc(p.url)}" target="_blank" rel="noopener"><b>${esc(p.name)}</b></a>
+    <span>${esc(p.title)}${p.location?' · '+esc(p.location):''}</span>
+    <button class="chip-btn" data-url="${esc(p.url)}" data-job="${j.id}" data-name="${esc(firstName(p.name))}" onclick="monidEmail(this)">📧 Find email</button>
+    <button class="chip-btn" data-job="${j.id}" data-name="${esc(firstName(p.name))}" onclick="writeTo(this)">✉ Write</button><span class="memail"></span></div>`).join('');
+}
+async function monidEmail(btn){
+  const out=btn.parentElement.querySelector('.memail'); out.textContent=' looking… (up to ~1 min)'; btn.disabled=true;
+  try{
+    const d=await (await fetch('/api/monid-email',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:btn.dataset.url})})).json();
+    if(!d.ok){ out.textContent=' ⚠️ '+(d.error||'failed'); btn.disabled=false; return; }
+    out.innerHTML=d.email?` <a href="mailto:${esc(d.email)}"><b>${esc(d.email)}</b></a> ${d.verified?'✓ verified':'(unverified)'}`:' no work email found';
+  }catch(e){ out.textContent=' ⚠️ '+e.message; btn.disabled=false; }
 }
 function showRecruiters(box,d,j,cached){ box.innerHTML=recruitersHtml(d,j,cached); }
 function recruitersHtml(d,j,cached){
@@ -11732,6 +12002,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         if self.path == "/api/recruiters":
             self._json(find_recruiters(payload))
+            return
+
+        if self.path == "/api/monid-contacts":
+            self._json(find_contacts_monid(payload))
+            return
+
+        if self.path == "/api/monid-email":
+            self._json(find_email_monid(payload))
             return
 
         if self.path == "/api/compose/send":
