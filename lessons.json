@@ -618,6 +618,70 @@
     "jobPostings": [],
     "total": 0
    }
+  },
+  {
+   "reported": "2026-12-16",
+   "what": "not a software / full-stack / front-end / back-end title: Algorithm Developer",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Algorithm Developer",
+   "company": "Acme"
+  },
+  {
+   "reported": "2026-12-16",
+   "what": "not a software / full-stack / front-end / back-end title: Shopify Developer",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Shopify Developer",
+   "company": "Acme"
+  },
+  {
+   "reported": "2026-12-16",
+   "what": "guard: target title still passes: Software Engr II",
+   "kind": "jobtitle",
+   "expect": "keep",
+   "title": "Software Engr II",
+   "company": "Acme"
+  },
+  {
+   "reported": "2026-12-16",
+   "what": "guard: target title still passes: Python Developer",
+   "kind": "jobtitle",
+   "expect": "keep",
+   "title": "Python Developer",
+   "company": "Acme"
+  },
+  {
+   "reported": "2026-12-16",
+   "what": "guard: target title still passes: Backend Engineer",
+   "kind": "jobtitle",
+   "expect": "keep",
+   "title": "Backend Engineer",
+   "company": "Acme"
+  },
+  {
+   "reported": "2026-12-16",
+   "what": "guard: target title still passes: React Developer",
+   "kind": "jobtitle",
+   "expect": "keep",
+   "title": "React Developer",
+   "company": "Acme"
+  },
+  {
+   "reported": "2026-12-16",
+   "what": "guard: target title still passes: SDE-2",
+   "kind": "jobtitle",
+   "expect": "keep",
+   "title": "SDE-2",
+   "company": "Acme"
+  },
+  {
+   "reported": "2026-12-16",
+   "what": "guard: target title still passes: Developer",
+   "kind": "jobtitle",
+   "expect": "keep",
+   "title": "Developer",
+   "company": "Acme"
   }
  ]
 }

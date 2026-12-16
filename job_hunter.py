@@ -1183,6 +1183,15 @@ def remote_scope(loc: str, jd: str, rules: dict) -> str:
     return best
 
 
+# user, 2026-12-16: "I am looking for software engineer roles like full stack, front-end, back-end, and titles where my tech
+# stack matches". So the title must SAY it is one — blocking bad words one at a time kept letting new kinds through
+# (Algorithm Developer, ServiceNow Developer, RPA Developer, Shopify Developer…).
+_TARGET_TITLE = re.compile(
+    r"software|(?<![a-z])(?:sde|swe|sdet|mern|mean|ui|web)(?![a-z])|full[\s-]*stack|front[\s-]*end|back[\s-]*end|react|node|"
+    r"javascript|typescript|next\.?js|python|fast\s?api|programmer|(?:application|app|api|product|founding)s?[\s-]+(?:developer|engineer|engr)|"
+    r"^\W*(?:(?:junior|jr\.?|associate)\s+)?(?:developer|engineer)(?:\s+(?:i{1,2}|[12]))?\W*$", re.I)
+
+
 def passes_hard_filters(title: str, company: str, url: str, body: str, rules: dict) -> tuple[bool, str]:
     t, c, u, b = (title or "").lower(), (company or "").lower(), (url or "").lower(), (body or "").lower()
 
@@ -1204,6 +1213,8 @@ def passes_hard_filters(title: str, company: str, url: str, body: str, rules: di
         return False, "Telecom / embedded / hardware role (not your target)"     # user, 2026-12-15: "5G RAN L2 … is not even my job"
     if re.search(r"(?<![a-z0-9])systems?[\s-]+(?:software|level)(?![a-z0-9])|(?<![a-z0-9])system engineer", t):
         return False, "System software role (not your target)"              # user, 2026-12-16: "I'm not a system engineer"
+    if not _TARGET_TITLE.search(t):
+        return False, "Title is not a software / full-stack / front-end / back-end role"   # user, 2026-12-16
     if re.search(r"service[\s-]?now|(?<![a-z0-9])(?:rpa|uipath|robotic process)(?![a-z0-9])|power[\s-]?(?:automate|platform)", t):
         return False, "Tool / low-code role (ServiceNow, RPA, Power Automate), not software development"   # user, 2026-12-16
     if re.search(r"(?<![a-z0-9])automation(?![a-z0-9])", t):      # user, 2026-12-15: no automation-engineer roles of any kind
@@ -8741,9 +8752,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        if _kv_get("jobs_rejudged") != "v-2026-12-16-tools":
+        if _kv_get("jobs_rejudged") != "v-2026-12-16-target-title":
             revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
-            _kv_set("jobs_rejudged", "v-2026-12-16-tools")
+            _kv_set("jobs_rejudged", "v-2026-12-16-target-title")
         else:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()
