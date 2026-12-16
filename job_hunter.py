@@ -1202,6 +1202,8 @@ def passes_hard_filters(title: str, company: str, url: str, body: str, rules: di
             return False, f"Reject title kw: {kw.strip()}"
     if re.search(r"(?<![a-z0-9])(?:5g|6g|ran|l[123]|embedded|firmware|baseband|modem|vlsi|asic|rtl|chip|silicon|validation)(?![a-z0-9])", t):
         return False, "Telecom / embedded / hardware role (not your target)"     # user, 2026-12-15: "5G RAN L2 … is not even my job"
+    if re.search(r"(?<![a-z0-9])systems?[\s-]+(?:software|level)(?![a-z0-9])|(?<![a-z0-9])system engineer", t):
+        return False, "System software role (not your target)"              # user, 2026-12-16: "I'm not a system engineer"
     if re.search(r"(?<![a-z0-9])automation(?![a-z0-9])", t):      # user, 2026-12-15: no automation-engineer roles of any kind
         return False, "Automation role (not your target)"
     ty = re.search(r"\b(\d{1,2})\s*\+?\s*(?:-|–|to)?\s*(?:\d{1,2}\s*)?(?:years?|yrs?)\b", t)   # "5+Years" / "4-6 yrs" in the title
@@ -1650,6 +1652,9 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
     if _bad:
         return False, _bad, {}
     jd = jd_prose(jd)                                    # judge the words of the JD, never the page's code
+    # user, 2026-12-16 (Seventh Triangle: listed as "Associate Software Engineer", the posting itself is a React Native role)
+    if re.search(r"react[\s-]?native\s+(?:developer|engineer)", jd, re.I) or len(re.findall(r"react[\s-]?native", jd, re.I)) >= 4:
+        return False, "React Native role (the JD says so, whatever the title)", {}
     t, b = (title or "").lower(), (jd or "").lower()
     full = t + "\n" + b
     S = rules.get("stack", {})
@@ -8732,9 +8737,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        if _kv_get("jobs_rejudged") != "v-2026-12-15-location-pin":
+        if _kv_get("jobs_rejudged") != "v-2026-12-16-rn-system":
             revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
-            _kv_set("jobs_rejudged", "v-2026-12-15-location-pin")
+            _kv_set("jobs_rejudged", "v-2026-12-16-rn-system")
         else:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()

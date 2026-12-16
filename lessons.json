@@ -565,6 +565,24 @@
    "expect": "keep",
    "title": "Frontend Engineer, Brand Platform",
    "company": "Acme"
+  },
+  {
+   "reported": "2026-12-16",
+   "what": "System Software Engineer is not the target",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "System Software Engineer",
+   "company": "HPE"
+  },
+  {
+   "reported": "2026-12-16",
+   "what": "Seventh Triangle: generic title, the JD is a React Native role",
+   "kind": "job",
+   "expect": "reject",
+   "title": "Associate Software Engineer",
+   "company": "Seventh Triangle",
+   "location": "Noida, India",
+   "jd": "About the role. We are looking for a talented React Native Developer to join our team. Responsibilities: develop cross-platform mobile applications using React Native for eCommerce clients, integrate APIs, optimise code. Requirements: 1+ years of experience with React Native, JavaScript, Redux, Git. Qualifications: B.Tech or equivalent."
   }
  ]
 }
