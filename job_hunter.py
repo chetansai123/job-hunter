@@ -1204,6 +1204,8 @@ def passes_hard_filters(title: str, company: str, url: str, body: str, rules: di
         return False, "Telecom / embedded / hardware role (not your target)"     # user, 2026-12-15: "5G RAN L2 … is not even my job"
     if re.search(r"(?<![a-z0-9])systems?[\s-]+(?:software|level)(?![a-z0-9])|(?<![a-z0-9])system engineer", t):
         return False, "System software role (not your target)"              # user, 2026-12-16: "I'm not a system engineer"
+    if re.search(r"service[\s-]?now|(?<![a-z0-9])(?:rpa|uipath|robotic process)(?![a-z0-9])|power[\s-]?(?:automate|platform)", t):
+        return False, "Tool / low-code role (ServiceNow, RPA, Power Automate), not software development"   # user, 2026-12-16
     if re.search(r"(?<![a-z0-9])automation(?![a-z0-9])", t):      # user, 2026-12-15: no automation-engineer roles of any kind
         return False, "Automation role (not your target)"
     ty = re.search(r"\b(\d{1,2})\s*\+?\s*(?:-|–|to)?\s*(?:\d{1,2}\s*)?(?:years?|yrs?)\b", t)   # "5+Years" / "4-6 yrs" in the title
@@ -5974,16 +5976,18 @@ def job_still_listed(url: str) -> tuple[bool | None, str]:
                 if info.get("canApply") is False:
                     return False, "Workday: applications closed"
                 return True, "Workday: job open"
-            if st == 403 and (rm := re.search(r"_([A-Za-z]{0,3}\d{4,})(?:-\d+)?$", m.group(4))):
-                # user, 2026-12-15 (NCR Voyix Software Engineer II, closed but still listed): a closed posting answers
-                # "403 permission denied" on some link shapes (no 404), so it was never seen as closed. Ask the site's
-                # own job list for the requisition number: not listed there = closed.
-                lst = http_post(f"https://{m.group(1)}.{m.group(2)}.myworkdayjobs.com/wday/cxs/{m.group(1)}/{m.group(3)}/jobs",
-                                {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": rm.group(1)}, timeout=20,
-                                extra_headers=_WD_HEADERS)
-                if isinstance(lst, dict) and lst.get("jobPostings") is not None and "total" in lst:
-                    hit = any(rm.group(1).lower() in (x.get("externalPath") or "").lower() for x in lst["jobPostings"])
-                    return hit, "Workday: " + ("on the job list" if hit else "not on the job list any more")
+            # 403 (closed posting on some links) / 429 (the runner is rate-limited): ask the site's own job list
+            if st not in (0, 200) and (rm := re.search(r"_([A-Za-z]{0,4}-?\d{3,})(?:-\d+)?$", m.group(4))):
+                rid = rm.group(1)                     # also "R-00288551" (RBS, 2026-12-16: expired but kept listed)
+                base = f"https://{m.group(1)}.{m.group(2)}.myworkdayjobs.com/wday/cxs/{m.group(1)}/{m.group(3)}/jobs"
+                for attempt in range(4):
+                    _host_gap(_netloc(base), 1.1)
+                    lst = http_post(base, {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": rid}, timeout=20,
+                                    extra_headers=_WD_HEADERS)
+                    if isinstance(lst, dict) and lst.get("jobPostings") is not None and "total" in lst:
+                        hit = any(rid.lower() in (x.get("externalPath") or "").lower() for x in lst["jobPostings"])
+                        return hit, "Workday: " + ("on the job list" if hit else "not on the job list any more")
+                    time.sleep(3 + attempt * 4)
         elif (m := re.search(r"https?://([a-z0-9-]+\.eightfold\.ai)/careers/job/([A-Za-z0-9_-]+)", u, re.I)):
             st, d = _api_get(f"https://{m.group(1)}/api/apply/v2/jobs/{m.group(2)}")
             if st in (404, 410):
@@ -7780,7 +7784,7 @@ def apply_himalayas_dates(rules: dict) -> int:
     return gone
 
 
-_LISTED_LOGIC = "2026-12-15-workday-403"   # bump whenever job_still_listed / the page check changes
+_LISTED_LOGIC = "2026-12-16-workday-list"   # bump whenever job_still_listed / the page check changes
 
 
 def prune_unlisted_jobs(rules: dict, every_hours: float = 6) -> int:
@@ -7815,10 +7819,10 @@ def prune_unlisted_jobs(rules: dict, every_hours: float = 6) -> int:
     conn = get_db()
     stamp, gone, open_, unknown = now_utc(), 0, 0, 0
     for r, listed, how in results:
-        conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?,?)", (f"listed:{r['id']}", stamp))
-        if listed is None:
+        if listed is None:                  # could not tell (blocked / rate-limited): ask again next scan, not in 6 hours
             unknown += 1
             continue
+        conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?,?)", (f"listed:{r['id']}", stamp))
         if listed:
             open_ += 1
             continue
@@ -8737,9 +8741,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        if _kv_get("jobs_rejudged") != "v-2026-12-16-rn-system":
+        if _kv_get("jobs_rejudged") != "v-2026-12-16-tools":
             revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
-            _kv_set("jobs_rejudged", "v-2026-12-16-rn-system")
+            _kv_set("jobs_rejudged", "v-2026-12-16-tools")
         else:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()

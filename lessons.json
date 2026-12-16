@@ -583,6 +583,41 @@
    "company": "Seventh Triangle",
    "location": "Noida, India",
    "jd": "About the role. We are looking for a talented React Native Developer to join our team. Responsibilities: develop cross-platform mobile applications using React Native for eCommerce clients, integrate APIs, optimise code. Requirements: 1+ years of experience with React Native, JavaScript, Redux, Git. Qualifications: B.Tech or equivalent."
+  },
+  {
+   "reported": "2026-12-16",
+   "what": "tool / low-code roles are not software development: Service Now Developer (SPM)",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Service Now Developer (SPM)",
+   "company": "Freseniusmedicalcare"
+  },
+  {
+   "reported": "2026-12-16",
+   "what": "tool / low-code roles are not software development: Power Automate Desktop (RPA) Developer",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Power Automate Desktop (RPA) Developer",
+   "company": "Cognethro"
+  },
+  {
+   "reported": "2026-12-16",
+   "what": "guard: a software role at ServiceNow the company still passes",
+   "kind": "jobtitle",
+   "expect": "keep",
+   "title": "Software Engineer",
+   "company": "ServiceNow"
+  },
+  {
+   "reported": "2026-12-16",
+   "what": "RBS: expired Workday job with a hyphenated requisition number (R-00288551) must be seen as closed",
+   "kind": "wdclosed",
+   "expect": "reject",
+   "url": "https://rbs.wd3.myworkdayjobs.com/RBS/job/Bengaluru/Software-Engineer--Python_R-00288551",
+   "list_answer": {
+    "jobPostings": [],
+    "total": 0
+   }
   }
  ]
 }
