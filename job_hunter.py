@@ -109,7 +109,7 @@ BOOT_SCAN_BELOW = int(os.environ.get("BOOT_SCAN_BELOW", "20"))              # sc
 # Known aggregator domains — apply URLs landing here are REJECTED (no value to user)
 AGGREGATOR_HOSTS: frozenset[str] = frozenset({
     "remoteok.com", "remotive.com", "arbeitnow.com", "himalayas.app", "web3.career", "cryptocurrencyjobs.co", "cryptojobslist.com",
-    "jobicy.com", "workingnomads.com", "weworkremotely.com",
+    "jobicy.com", "workingnomads.com", "weworkremotely.com", "4dayweek.io",
     "wellfound.com", "angel.co", "linkedin.com", "indeed.com",
     "glassdoor.com", "monster.com", "naukri.com", "simplyhired.com",
     "ziprecruiter.com", "dice.com", "themuse.com", "otta.com",
@@ -322,6 +322,18 @@ def init_db() -> None:
             updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS monid_contacts (
+            company    TEXT PRIMARY KEY,
+            data       TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS monid_emails (
+            url        TEXT PRIMARY KEY,
+            data       TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS scan_runs (
             id                 INTEGER PRIMARY KEY AUTOINCREMENT,
             started_at         TEXT NOT NULL,
@@ -343,6 +355,7 @@ def init_db() -> None:
         "ALTER TABLE jobs      ADD COLUMN remote_scope TEXT DEFAULT ''",
         "ALTER TABLE jobs      ADD COLUMN pay_usd TEXT DEFAULT ''",
         "ALTER TABLE jobs      ADD COLUMN prev_urls TEXT DEFAULT ''",
+        "ALTER TABLE jobs      ADD COLUMN jd_sig TEXT DEFAULT ''",
         "ALTER TABLE posts     ADD COLUMN location TEXT DEFAULT ''",
         "ALTER TABLE jobs      ADD COLUMN contacts TEXT DEFAULT '[]'",
         "ALTER TABLE jobs      ADD COLUMN link_type TEXT DEFAULT 'direct'",
@@ -629,11 +642,33 @@ def http_get_text(url: str, timeout: int = 20, quiet: bool = False, limit: int =
     req = urllib.request.Request(url, headers=hdr)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read(limit).decode("utf-8", errors="replace")
+            return _decoded(r.read(limit), r.headers.get("Content-Encoding", ""))
     except Exception as e:
         if not quiet:
             print(f"  [GET-text ✗] {url[:80]} → {e}")
         return ""
+
+
+def _decoded(raw: bytes, enc: str = "") -> str:
+    """Body bytes → text, unpacking a compressed reply (user, 2026-12-12: amazon.jobs answers gzip even when not asked;
+    the packed bytes were read as 30 000 characters of 'JD'). Unknown packing → '' rather than garbage."""
+    import gzip, zlib
+    enc = (enc or "").lower()
+    try:
+        if raw[:2] == b"\x1f\x8b" or "gzip" in enc:
+            raw = gzip.decompress(raw)
+        elif "deflate" in enc:
+            raw = zlib.decompress(raw, -zlib.MAX_WBITS) if raw[:1] != b"x" else zlib.decompress(raw)
+        elif "br" in enc:
+            try:
+                import brotli
+                raw = brotli.decompress(raw)
+            except ImportError:
+                return ""
+    except Exception:
+        pass
+    txt = raw.decode("utf-8", errors="replace")
+    return "" if txt[:2000].count("\ufffd") > 50 else txt
 
 
 def http_post(url: str, payload: dict, timeout: int = 45, extra_headers: dict | None = None) -> dict:
@@ -1148,6 +1183,15 @@ def remote_scope(loc: str, jd: str, rules: dict) -> str:
     return best
 
 
+# user, 2026-12-16: "I am looking for software engineer roles like full stack, front-end, back-end, and titles where my tech
+# stack matches". So the title must SAY it is one — blocking bad words one at a time kept letting new kinds through
+# (Algorithm Developer, ServiceNow Developer, RPA Developer, Shopify Developer…).
+_TARGET_TITLE = re.compile(
+    r"software|(?<![a-z])(?:sde|swe|sdet|mern|mean|ui|web)(?![a-z])|full[\s-]*stack|front[\s-]*end|back[\s-]*end|react|node|"
+    r"javascript|typescript|next\.?js|python|fast\s?api|programmer|(?:application|app|api|product|founding)s?[\s-]+(?:developer|engineer|engr)|"
+    r"^\W*(?:(?:junior|jr\.?|associate)\s+)?(?:developer|engineer)(?:\s+(?:i{1,2}|[12]))?\W*$", re.I)
+
+
 def passes_hard_filters(title: str, company: str, url: str, body: str, rules: dict) -> tuple[bool, str]:
     t, c, u, b = (title or "").lower(), (company or "").lower(), (url or "").lower(), (body or "").lower()
 
@@ -1165,6 +1209,16 @@ def passes_hard_filters(title: str, company: str, url: str, body: str, rules: di
         k = kw.strip().lower().rstrip(".")
         if re.search(r"(?<![a-z0-9])" + re.escape(k) + r"(?![a-z0-9])", t):
             return False, f"Reject title kw: {kw.strip()}"
+    if re.search(r"(?<![a-z0-9])(?:5g|6g|ran|l[123]|embedded|firmware|baseband|modem|vlsi|asic|rtl|chip|silicon|validation)(?![a-z0-9])", t):
+        return False, "Telecom / embedded / hardware role (not your target)"     # user, 2026-12-15: "5G RAN L2 … is not even my job"
+    if re.search(r"(?<![a-z0-9])systems?[\s-]+(?:software|level)(?![a-z0-9])|(?<![a-z0-9])system engineer", t):
+        return False, "System software role (not your target)"              # user, 2026-12-16: "I'm not a system engineer"
+    if not _TARGET_TITLE.search(t):
+        return False, "Title is not a software / full-stack / front-end / back-end role"   # user, 2026-12-16
+    if re.search(r"service[\s-]?now|(?<![a-z0-9])(?:rpa|uipath|robotic process)(?![a-z0-9])|power[\s-]?(?:automate|platform)", t):
+        return False, "Tool / low-code role (ServiceNow, RPA, Power Automate), not software development"   # user, 2026-12-16
+    if re.search(r"(?<![a-z0-9])automation(?![a-z0-9])", t):      # user, 2026-12-15: no automation-engineer roles of any kind
+        return False, "Automation role (not your target)"
     ty = re.search(r"\b(\d{1,2})\s*\+?\s*(?:-|–|to)?\s*(?:\d{1,2}\s*)?(?:years?|yrs?)\b", t)   # "5+Years" / "4-6 yrs" in the title
     if ty and int(ty.group(1)) > rules.get("experience", {}).get("max_min_years", 3):
         return False, f"Title asks for {ty.group(1)}+ years"
@@ -1345,6 +1399,37 @@ _RUPEE_AMT = re.compile(r"(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?)\s*(k\b)?", re.I
 _K_AMT = re.compile(r"(?<![\d.,])(\d{1,3}(?:\.\d+)?)\s*(?:k\b|(?=\s*(?:-|–|to)\s*\d{1,3}(?:\.\d+)?\s*k\b))", re.I)
 
 
+def _deletememory_blocks(c: dict) -> bool:
+    """Real run of remember_deleted_roles + insert_job on a throw-away database: store copy A, apply the marks in the
+    case, then try to add copy B (another link, same role). True when B is refused."""
+    import shutil, tempfile
+    global DB_PATH, _DELETED_KEYS
+    saved = (DB_PATH, _DELETED_KEYS)
+    tmp = tempfile.mkdtemp()
+    try:
+        DB_PATH = Path(tmp) / "t.db"
+        init_db()
+        conn = get_db()
+
+        def job(x):
+            return {"company": x["company"], "title": x["title"], "direct_apply_url": x["url"], "jd_sig": jd_signature(x["jd"]),
+                    "location": "Remote", "discovery_source": "selfcheck"}
+        _DELETED_KEYS = set()
+        insert_job(conn, job(c["a"]))
+        marks = {}
+        for step in c["marks"]:                                 # [key-kind, status, time] — the key is built from copy A
+            ja = dict(job(c["a"]))
+            ja["role_keys"] = role_keys(ja)
+            keys = {"link": ["u" + c["a"]["url"]], "role": ja["role_keys"]}[step[0]]
+            for k in keys:
+                marks[k] = [step[1], step[2]]
+        remember_deleted_roles(conn, marks)
+        return not insert_job(conn, job(c["b"]))
+    finally:
+        DB_PATH, _DELETED_KEYS = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def self_check(rules: dict) -> list[str]:
     """Run every case in lessons.json (each one a mistake the user reported, or a guard against over-blocking) through
     the real filters. Returns the failures; the scan prints them so a regression is visible on the very next run."""
@@ -1374,6 +1459,32 @@ def self_check(rules: dict) -> list[str]:
             elif c["kind"] == "redirect":
                 rejected = _sent_up_to_list(c["url"], c["final"])
                 why = "treated as closed"
+            elif c["kind"] == "samerole":                    # a mark on one copy of a role must (or must not) cover the other
+                ka, kb = [set(role_keys({"company": x["company"], "title": x["title"], "direct_apply_url": x["url"],
+                                         "jd_sig": jd_signature(x["jd"])})) for x in (c["a"], c["b"])]
+                rejected, why = bool(ka & kb), "treated as the same role"      # 'reject' here = linked as one role
+                c = dict(c, expect="reject" if c["expect"] == "same" else "keep")
+            elif c["kind"] == "pin":                         # a job-system country pin stays unless the POSTING says anywhere
+                rejected, why = not pin_lifted(c["title"], c.get("location", ""), c["jd"]), "pinned to the job system's country"
+            elif c["kind"] == "pageplace":                   # the page's own structured location decides, not the feed's label
+                pp = page_place(c["html"])
+                where = " / ".join(pp["places"]) if pp["places"] and not pp["remote"] else ""
+                rejected, why = bool(where) and not location_ok(where, rules)[0], f"page location {where}"
+            elif c["kind"] == "wdclosed":                    # Workday answers 403 (not 404) for a closed posting on some links
+                global _api_get, http_post
+                saved_fns = (_api_get, http_post)
+                try:
+                    _api_get = lambda url, timeout=20: (403, None)
+                    http_post = lambda url, payload, timeout=45, extra_headers=None: c["list_answer"]
+                    listed, why = job_still_listed(c["url"])
+                finally:
+                    _api_get, http_post = saved_fns
+                rejected = listed is False
+            elif c["kind"] == "deletememory":                # a Delete on one copy must keep every other copy of the role out
+                rejected, why = _deletememory_blocks(c), "role already deleted"
+            elif c["kind"] == "samecompany":
+                rejected, why = company_identity(*c["a"]) == company_identity(*c["b"]), "same company"
+                c = dict(c, expect="reject" if c["expect"] == "same" else "keep")
             else:
                 why = post_role_problem(c["text"]) or post_link_problem(c["text"])
                 rejected = bool(why)
@@ -1511,9 +1622,52 @@ def domain_mismatch_reason(title: str, jd: str, rules: dict) -> str | None:
     return None
 
 
+_CODE_LINE = re.compile(r'[{}\[\]]\s*"|"\s*:\s*["{\[\d tfn]|;\s*\w+\s*[:=]|\bfunction\s*\(|=>|\bvar\s+\w+\s*=|</?\w+[^>]*>|'
+                        r'#[0-9a-f]{6}\b|\b(?:px|rem|em)\b\s*[;,"]|window\.|document\.')
+
+
+def jd_prose(text: str) -> str:
+    """The readable job text of a page: lines of words, without the page's code, styling and settings (user,
+    2026-12-12: Microsoft's SwiftKey 'Software Engineer II' was judged on 30 000 characters of theme JSON that
+    never contained the JD — 'javascript' in that code counted as the stack and 'no years found' as a pass)."""
+    keep = []
+    for ln in re.split(r"\n+", text or ""):
+        s = ln.strip()
+        if not s:
+            continue
+        if len(s) > 60:
+            code = len(_CODE_LINE.findall(s))
+            sym = sum(s.count(c) for c in '{}[]"=;<>\\')
+            letters = sum(ch.isalpha() or ch == " " for ch in s)
+            if code >= 3 or sym > len(s) * 0.08 or letters < len(s) * 0.6:
+                continue
+        keep.append(s)
+    return "\n".join(keep)
+
+
+def jd_text_problem(jd: str) -> str:
+    """'' when the text is a real job description; otherwise why it isn't. A job is judged only on its actual JD:
+    when the page yields only code / settings / navigation, the job is held (not shown) and read again next scan —
+    never passed because nothing bad was found in text that wasn't the JD."""
+    prose = jd_prose(jd)
+    raw = len(jd or "")
+    if len(prose) < 120 or (raw > 2000 and len(prose) < 800 and len(prose) < raw * 0.1):
+        return "full JD unreadable: no job description on the page, only page code / settings (held, re-read next scan)"
+    if not _JD_SHAPE.search(prose):
+        return "full JD unreadable: the page text has no duties / requirements / experience section (held, re-read next scan)"
+    return ""
+
+
 def analyze_jd(title: str, company: str, jd: str, rules: dict,
                location: str = "", salary: str = "", url: str = "") -> tuple[bool, str, dict]:
     """Decide on the FULL job description. Returns (ok, reason, info)."""
+    _bad = jd_text_problem(jd)
+    if _bad:
+        return False, _bad, {}
+    jd = jd_prose(jd)                                    # judge the words of the JD, never the page's code
+    # user, 2026-12-16 (Seventh Triangle: listed as "Associate Software Engineer", the posting itself is a React Native role)
+    if re.search(r"react[\s-]?native\s+(?:developer|engineer)", jd, re.I) or len(re.findall(r"react[\s-]?native", jd, re.I)) >= 4:
+        return False, "React Native role (the JD says so, whatever the title)", {}
     t, b = (title or "").lower(), (jd or "").lower()
     full = t + "\n" + b
     S = rules.get("stack", {})
@@ -1718,6 +1872,11 @@ def insert_job(conn: sqlite3.Connection, job: dict) -> bool:
         return False
     if conn.execute("SELECT id FROM jobs WHERE job_hash=?", (h,)).fetchone():
         return False
+    if _DELETED_KEYS and any(k in _DELETED_KEYS for k in _alias_keys(job)):
+        # You deleted this role (or this very link). Remember the link too, so it is never judged again.
+        conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (nu, now_utc()))
+        conn.commit()
+        return False
     rid = _req_id(job["direct_apply_url"])
     if rid:
         ck = _company_key(job["company"])
@@ -1730,8 +1889,8 @@ def insert_job(conn: sqlite3.Connection, job: dict) -> bool:
             role_category,location,remote_eligible_india,experience_req,
             salary,posted_date,match_score,match_reason,
             founder_name,founder_linkedin,founder_email,hiring_post_url,
-            status,notes,contacts,link_type,board_url,link_status,locked,apply_email,checked_at,created_at,remote_scope,pay_usd
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            status,notes,contacts,link_type,board_url,link_status,locked,apply_email,checked_at,created_at,remote_scope,pay_usd,jd_sig
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (h, job["company"], job["title"], job["direct_apply_url"],
          job.get("discovery_source", ""),
          job.get("role_category", "Full Stack"),
@@ -1749,7 +1908,7 @@ def insert_job(conn: sqlite3.Connection, job: dict) -> bool:
          "new", job.get("notes", ""), job.get("contacts", "[]"),
          job.get("link_type", "direct"), job.get("board_url", ""), job.get("link_status", "active"),
          int(job.get("locked", 0)), job.get("apply_email", ""), now_utc(), now_utc(), job.get("remote_scope", ""),
-         job.get("pay_usd", "")))
+         job.get("pay_usd", ""), job.get("jd_sig", "")))
     conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (nu, now_utc()))
     conn.commit()
     return True
@@ -4092,7 +4251,7 @@ def linked_jd_problem(text: str, rules: dict) -> str:
                 loc = "India" if re.search(r"\bindia\b|bengaluru|bangalore|hyderabad|pune|chennai|mumbai|gurgaon|gurugram|noida|delhi",
                                            both) else ""
                 ok, reason, _ = analyze_jd(ttl, post_company_key(text), jd, rules, location=loc)
-                if not ok:
+                if not ok and not reason.startswith("full JD unreadable"):
                     why = f"its linked JD: {reason}"
         except Exception:
             why = ""
@@ -5064,6 +5223,8 @@ def _jd_hints(url: str) -> dict:
     """API endpoints that return the full JD for a Workday / Greenhouse posting link (their pages need a browser)."""
     if (m := _WD_API.match(url or "")):
         return {"jd_wd": f"https://{m.group(1)}.{m.group(2)}.myworkdayjobs.com/wday/cxs/{m.group(1)}/{m.group(3)}{m.group(4)}"}
+    if (m := re.match(r"https?://(wd\d+)\.myworkdaysite\.com/(?:[a-z]{2}-[A-Z]{2}/)?recruiting/([a-z0-9-]+)/([^/]+)(/job/[^?#]+)", url or "", re.I)):
+        return {"jd_wd": f"https://{m.group(1)}.myworkdaysite.com/wday/cxs/{m.group(2)}/{m.group(3)}{m.group(4)}"}
     if (m := _GH_URL.match(url or "")):
         return {"jd_api": f"https://boards-api{m.group(1) or ''}.greenhouse.io/v1/boards/{m.group(2)}/jobs/{m.group(3)}"}
     return {}
@@ -5826,6 +5987,18 @@ def job_still_listed(url: str) -> tuple[bool | None, str]:
                 if info.get("canApply") is False:
                     return False, "Workday: applications closed"
                 return True, "Workday: job open"
+            # 403 (closed posting on some links) / 429 (the runner is rate-limited): ask the site's own job list
+            if st not in (0, 200) and (rm := re.search(r"_([A-Za-z]{0,4}-?\d{3,})(?:-\d+)?$", m.group(4))):
+                rid = rm.group(1)                     # also "R-00288551" (RBS, 2026-12-16: expired but kept listed)
+                base = f"https://{m.group(1)}.{m.group(2)}.myworkdayjobs.com/wday/cxs/{m.group(1)}/{m.group(3)}/jobs"
+                for attempt in range(4):
+                    _host_gap(_netloc(base), 1.1)
+                    lst = http_post(base, {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": rid}, timeout=20,
+                                    extra_headers=_WD_HEADERS)
+                    if isinstance(lst, dict) and lst.get("jobPostings") is not None and "total" in lst:
+                        hit = any(rid.lower() in (x.get("externalPath") or "").lower() for x in lst["jobPostings"])
+                        return hit, "Workday: " + ("on the job list" if hit else "not on the job list any more")
+                    time.sleep(3 + attempt * 4)
         elif (m := re.search(r"https?://([a-z0-9-]+\.eightfold\.ai)/careers/job/([A-Za-z0-9_-]+)", u, re.I)):
             st, d = _api_get(f"https://{m.group(1)}/api/apply/v2/jobs/{m.group(2)}")
             if st in (404, 410):
@@ -6485,6 +6658,12 @@ def structured_jd(url: str) -> str:
             st, d = _api_get(f"https://boards-api.greenhouse.io/v1/boards/{m.group(1)}/jobs/{m.group(2)}", 20)
             if isinstance(d, dict) and d.get("content"):
                 return _html_to_text(htmllib.unescape(d["content"]))
+        m = re.match(r"https?://(([a-z0-9-]+)\.eightfold\.ai|[a-z0-9.-]+\.[a-z]{2,})/careers/job/(\d{9,})", u)
+        if m:                                # Eightfold (Microsoft, HSBC, Ericsson …): the page is theme JSON, the JD is in its API
+            dom = f"{m.group(2)}.com" if m.group(2) else ".".join(m.group(1).split(".")[-2:])
+            st, d = _api_get(f"https://{m.group(1)}/api/apply/v2/jobs/{m.group(3)}?domain={dom}", 20)
+            if isinstance(d, dict) and d.get("job_description"):
+                return _html_to_text(htmllib.unescape(d["job_description"]))
         m = re.match(r"https?://jobs\.lever\.co/([^/]+)/([0-9a-f-]{36})", u)
         if m:
             st, d = _api_get(f"https://api.lever.co/v0/postings/{m.group(1)}/{m.group(2)}", 20)
@@ -6492,6 +6671,14 @@ def structured_jd(url: str) -> str:
                 parts = [d.get("descriptionPlain") or ""] + [l.get("text", "") + "\n" + _html_to_text(l.get("content", ""))
                                                              for l in d.get("lists") or []] + [d.get("additionalPlain") or ""]
                 return "\n".join(parts)
+        if re.search(r"/(?:[a-z]{2}/[a-z]{2}|global/[a-z]{2})/job/[^/?#]+", u):
+            # Phenom career sites (Cisco, Zimmer Biomet, Blue Yonder, Danaher …): the page is script; the job sits in phApp.ddo
+            h = http_get_text(u, timeout=25, quiet=True) or ""
+            m = re.search(r"phApp\.ddo\s*=\s*(\{.*?\});\s*phApp", h, re.S)
+            if m:
+                job = ((json.loads(m.group(1)).get("jobDetail") or {}).get("data") or {}).get("job") or {}
+                if job.get("description"):
+                    return _html_to_text(htmllib.unescape(job["description"]))
     except Exception:
         return ""
     return ""
@@ -6517,6 +6704,67 @@ def ats_locations(url: str) -> str:
     return ("Remote — " if o.get("remote") else "") + " / ".join(places)
 
 
+# A posting's OWN statement that anyone may apply from anywhere. Company boilerplate does not count (user, 2026-12-15, Tether:
+# "relied upon by hundreds of millions worldwide" and "a remote, globally distributed team" describe the company, not the
+# job — the job system's country pin was lifted by them, so a role pinned to Portugal / Netherlands showed as worldwide).
+_PIN_LIFT = re.compile(
+    r"anywhere in the world|work(?:ing)? from anywhere|remote\s*[-–—:(]\s*(?:world[- ]?wide|global(?:ly)?|anywhere)|"
+    r"(?:world[- ]?wide|global(?:ly)?)\s+remote|regardless of (?:your )?location|location[- ]independent|wherever you (?:are|live)|"
+    r"(?:hire|hiring|open to|candidates?|applicants?)[^.\n]{0,30}(?:from )?(?:anywhere|any country|all countries|worldwide|globally)|"
+    r"(?:from|in) any (?:country|time ?zone|timezone)|all time ?zones|\bindia\b", re.I)
+_TITLE_WORLD = re.compile(r"world[- ]?wide|anywhere|\bglobal(?:ly)?\b|\bindia\b", re.I)
+
+
+def pin_lifted(title: str, location: str, jd: str) -> bool:
+    """True when the posting itself (title, location field, or a hiring statement in the JD) says candidates from anywhere
+    / India may apply, so a hub city or country the job system lists is only where the team sits."""
+    return bool(_TITLE_WORLD.search(f"{title or ''} {location or ''}") or _PIN_LIFT.search((jd or "")[:15000]))
+
+
+_LDJSON = re.compile(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', re.I | re.S)
+
+
+def page_place(html: str) -> dict:
+    """Where the posting page itself says the job is (schema.org JobPosting): {'places': ['City, Region, Country'], 'remote':
+    bool, 'only': ['Country', …]}. Empty when the page has no structured location."""
+    out = {"places": [], "remote": False, "only": []}
+    for blk in _LDJSON.findall(html or ""):
+        try:
+            data = json.loads(blk.strip())
+        except Exception:
+            continue
+        stack = data if isinstance(data, list) else [data]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, list):
+                stack.extend(n)
+                continue
+            if not isinstance(n, dict):
+                continue
+            if "@graph" in n:
+                stack.extend(n["@graph"] if isinstance(n["@graph"], list) else [n["@graph"]])
+            t = n.get("@type")
+            if not (t == "JobPosting" or (isinstance(t, list) and "JobPosting" in t)):
+                continue
+            if str(n.get("jobLocationType", "")).upper() == "TELECOMMUTE":
+                out["remote"] = True
+            locs = n.get("jobLocation")
+            for l in locs if isinstance(locs, list) else [locs]:
+                a = (l or {}).get("address") if isinstance(l, dict) else None
+                if isinstance(a, dict):
+                    c = a.get("addressCountry")
+                    c = c.get("name") if isinstance(c, dict) else c
+                    pl = ", ".join(str(x) for x in (a.get("addressLocality"), a.get("addressRegion"), c) if x)
+                    if pl and pl not in out["places"]:
+                        out["places"].append(pl)
+            req = n.get("applicantLocationRequirements")
+            for r_ in req if isinstance(req, list) else [req]:
+                nm = r_.get("name") if isinstance(r_, dict) else None
+                if nm and nm not in out["only"]:
+                    out["only"].append(str(nm))
+    return out
+
+
 def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     """Open the job, make sure it is still active, read the FULL JD, find the best apply link,
     then apply every rule. Returns (job, 'ok') or (None, reason)."""
@@ -6532,6 +6780,8 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     # ── 1. full JD ─────────────────────────────────────────────────────────
     jd = job.get("jd_text") or ""
     md, links = "", []
+    for k, v in _jd_hints(url).items():                     # any Workday / Greenhouse link: read the job system's JD feed
+        job.setdefault(k, v) if job.get(k) else job.__setitem__(k, v)
     if len(jd) < 300 and job.get("jd_wd"):
         d = {}
         for attempt in range(4):                                   # polite: one request per second per tenant, back off on 429
@@ -6646,9 +6896,22 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     ats_where = ats_locations(url)                           # the job system's own location list beats "Remote job"
     # …unless the posting itself says worldwide / anywhere / India (Tether lists an office city on "100% Remote,
     # Worldwide" roles): then the job system's city is where the team sits, not where you must live
-    if ats_where and not re.search(r"world[- ]?wide|anywhere|\bglobal(?:ly)?\b|\bindia\b", (job.get("title") or "") + " " +
-                                   (job.get("location") or ""), re.I) and not _WORLD_OK.search(jd) and not _JD_WORLD.search(jd[:15000]):
+    if ats_where and not pin_lifted(job.get("title") or "", job.get("location") or "", jd):
         job["location"] = ats_where
+    elif not ats_where and not src.startswith("ats:") and not is_ats(url) and not _netloc(url).endswith("himalayas.app"):
+        # the page's own structured location beats the board / feed label (user, 2026-12-15: City of Gold Coast,
+        # "Remote · Worldwide" on the feed, "Gold Coast, Queensland, Australia" on the page)
+        try:
+            pp = page_place(http_get_text(url, timeout=20) or "")
+        except Exception:
+            pp = {"places": [], "remote": False, "only": []}
+        where = ""
+        if pp["places"] and not pp["remote"]:
+            where = " / ".join(pp["places"])
+        elif pp["remote"] and pp["only"] and not any(re.search(r"india|world|anywhere|global", x, re.I) for x in pp["only"]):
+            where = "Remote — only " + ", ".join(pp["only"])
+        if where and not pin_lifted(job.get("title") or "", "", jd):
+            job["location"] = where
 
     # ── 4. every rule, on the full JD ──────────────────────────────────────
     ok, reason, info = analyze_jd(job["title"], job["company"], jd, rules,
@@ -6705,6 +6968,7 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     if not job.get("salary") and info["salary"]:
         job["salary"] = info["salary"]
     job["match_score"] = _score(job["title"], jd, rules, info)
+    job["jd_sig"] = jd_signature(jd)
     stack = ("JS stack: " + ", ".join(info["core"][:4])) if info["tier"] != "other" else \
             ("other stack: " + (", ".join(info["wrong"][:3]) or "not JS"))
     job["match_reason"] = (f"JD read ({len(jd):,} chars) · {stack} · exp: {info['exp']}"
@@ -6946,7 +7210,7 @@ def collapse_duplicates(jobs: list[dict]) -> list[dict]:
     out: list[dict] = []
     for j in order:
         j = {**j, "company": display_name(j.get("company") or "")}
-        k = (_company_key(j.get("company") or ""), tkey(j.get("title") or ""))
+        k = (company_identity(j.get("company") or "", j.get("direct_apply_url") or ""), role_title_key(j.get("title") or ""))
         if not k[0] or not k[1]:
             out.append(j); continue
         if k not in groups:
@@ -7116,6 +7380,131 @@ def find_recruiters(p: dict) -> dict:
     return {"ok": True, "people": people[:8], "city": city, "india": india, "query": q, "credits_left": credits}
 
 
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  MONID  (on-demand founder / recruiter lookup + work email — only when a button is pressed)
+#  Free tier: 30 calls a day per endpoint. A company costs 2-3 calls, an email 1, and results are
+#  cached, so nothing is ever looked up twice. Key lives in the git-ignored .env as MONID_API_KEY.
+# ═══════════════════════════════════════════════════════════════════════════
+MONID_API_KEY = os.environ.get("MONID_API_KEY", "")
+MONID_CACHE_DAYS = 30
+
+
+def _monid_run(endpoint: str, body: dict, timeout: int = 120) -> tuple[int, object, str]:
+    """POST /v1/run on the free `sft` provider → (http status of the provider, output, error message)."""
+    req = urllib.request.Request("https://api.monid.ai/v1/run", method="POST",
+                                 data=json.dumps({"provider": "sft", "endpoint": endpoint, "input": {"body": body}}).encode(),
+                                 headers={"Authorization": f"Bearer {MONID_API_KEY}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode()).get("message", "")
+        except Exception:
+            msg = ""
+        return e.code, None, msg or f"Monid answered {e.code}"
+    except Exception as e:
+        return 0, None, f"Monid unreachable: {str(e)[:100]}"
+    pr = d.get("providerResponse") or {}
+    code = pr.get("httpStatus") or (200 if d.get("status") == "COMPLETED" else 0)
+    err = ((pr.get("error") or {}).get("error") or {}).get("message", "") if code >= 400 else ""
+    if d.get("status") == "BLOCKED":
+        return 0, None, d.get("reason") or "blocked by a Monid control"
+    return code, d.get("output"), err
+
+
+def _monid_people(company: str, title: str, location: str = "", limit: int = 4) -> tuple[list[dict], str]:
+    body = {"company": company[:120], "title": title, "limit": limit}
+    if location:
+        body["location"] = location
+    code, out, err = _monid_run("/free/linkedin/search", body, timeout=60)
+    if code == 404:
+        return [], ""
+    if code != 200:
+        return [], err or f"error {code}"
+    return [x for x in (out or {}).get("people", []) if x.get("linkedinUrl")], ""
+
+
+def find_contacts_monid(p: dict) -> dict:
+    """Founders + recruiters of one company (2-4 free Monid calls), cached 30 days per company."""
+    company = (p.get("company") or "").strip()
+    if not company:
+        return {"ok": False, "error": "no company name"}
+    if not MONID_API_KEY:
+        return {"ok": False, "error": "MONID_API_KEY is not set (add it to .env)"}
+    name_q = re.sub(r",?\s*\b(inc|llc|ltd|limited|pvt|private|corp|corporation|co)\b\.?", "", company, flags=re.I).strip(" ,.")
+    key = _company_key(company)
+    conn = get_db()
+    row = conn.execute("SELECT data, updated_at FROM monid_contacts WHERE company=?", (key,)).fetchone()
+    if row and not p.get("refresh") and (days_ago(row["updated_at"]) or 0) < MONID_CACHE_DAYS:
+        d = json.loads(row["data"]); d["cached"] = True
+        return d
+    india = bool(_job_city(p.get("location", ""), load_rules())[0])
+    people, errs, seen = [], [], set()
+
+    _is_founder = re.compile(r"\b(co-?founder|founder|ceo|cto|chief|owner|managing director|president)\b", re.I)
+    _not_founder = re.compile(r"office|engineer|developer|intern|assistant|associate|analyst|manager|executive", re.I)
+
+    def add(role: str, found: list[dict]):
+        for x in found:
+            tl = x.get("title") or x.get("headline", "")
+            if role == "Founder" and (not _is_founder.search(tl) or _not_founder.search(tl)):
+                continue
+            u = x["linkedinUrl"].split("?")[0]
+            if u in seen:
+                continue
+            seen.add(u)
+            people.append({"role": role, "name": x.get("name", ""), "title": x.get("title") or x.get("headline", ""),
+                           "url": u, "location": x.get("location", "")})
+
+    for role, titles in (("Founder", ["Founder", "CEO"]), ("Recruiter", ["Recruiter", "Talent Acquisition", "HR"])):
+        got = False
+        for t in titles:
+            found, err = _monid_people(name_q, t, limit=3)
+            if err:
+                errs.append(err)
+                break
+            if found:
+                add(role, found[:3])
+                got = True
+                break
+        if not got and role == "Recruiter" and not errs:
+            pass
+    res = {"ok": bool(people) or not errs, "people": people, "india": india, "error": "; ".join(dict.fromkeys(errs))}
+    if people or not errs:
+        conn.execute("INSERT OR REPLACE INTO monid_contacts (company, data, updated_at) VALUES (?,?,?)",
+                     (key, json.dumps(res), now_utc()))
+        conn.commit()
+    return res
+
+
+def find_email_monid(p: dict) -> dict:
+    """One free Monid call: the work email behind a LinkedIn profile URL (cached forever, misses too)."""
+    url = (p.get("url") or "").split("?")[0].strip()
+    if "linkedin.com/in/" not in url:
+        return {"ok": False, "error": "need a LinkedIn profile URL"}
+    if not MONID_API_KEY:
+        return {"ok": False, "error": "MONID_API_KEY is not set (add it to .env)"}
+    conn = get_db()
+    row = conn.execute("SELECT data FROM monid_emails WHERE url=?", (url,)).fetchone()
+    if row:
+        d = json.loads(row["data"]); d["cached"] = True
+        return d
+    code, out, err = _monid_run("/free/people/enrich", {"url": url}, timeout=150)
+    if code == 404:
+        res = {"ok": True, "email": "", "note": "no work email found"}
+    elif code == 200 and isinstance(out, dict):
+        em = out.get("email") or (out.get("emails") or [""])[0] if isinstance(out.get("emails"), list) else out.get("email")
+        em = em if isinstance(em, str) else ""
+        res = {"ok": True, "email": em or "", "verified": bool(out.get("verified")),
+               "note": "" if em else "no work email found"}
+    else:
+        return {"ok": False, "error": err or f"error {code}"}
+    conn.execute("INSERT OR REPLACE INTO monid_emails (url, data, updated_at) VALUES (?,?,?)", (url, json.dumps(res), now_utc()))
+    conn.commit()
+    return res
+
 # ═══════════════════════════════════════════════════════════════════════════
 #  RE-VETTING STORED RESULTS  (still live? still passes every rule? direct link found?)
 # ═══════════════════════════════════════════════════════════════════════════
@@ -7136,10 +7525,10 @@ MAX_ROLES_PER_COMPANY = int(os.environ.get("MAX_ROLES_PER_COMPANY", "2"))
 
 def enforce_company_cap(conn: sqlite3.Connection, cap: int = MAX_ROLES_PER_COMPANY) -> int:
     """At most `cap` roles per company (best match score first; saved/applied rows are never removed)."""
-    rows = conn.execute("SELECT id, company, status, match_score FROM jobs").fetchall()
+    rows = conn.execute("SELECT id, company, status, match_score, direct_apply_url FROM jobs").fetchall()
     groups: dict[str, list] = {}
     for r in rows:
-        groups.setdefault(_company_key(r["company"]), []).append(r)
+        groups.setdefault(company_identity(r["company"], r["direct_apply_url"] or ""), []).append(r)
     removed = 0
     for rs in groups.values():
         if len(rs) <= cap:
@@ -7337,8 +7726,9 @@ def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: floa
     stamp = now_utc()
     for r, job, reason in results:
         if job is None:
-            if "unreadable" in reason or "unverified" in reason:
-                conn.execute("UPDATE jobs SET checked_at=? WHERE id=?", (stamp, r["id"]))
+            if ("unreadable" in reason or "unverified" in reason) and "no job description" not in reason \
+                    and "no duties" not in reason:
+                conn.execute("UPDATE jobs SET checked_at=? WHERE id=?", (stamp, r["id"]))   # network hiccup: keep, retry
                 continue
             reasons[re.sub(r"\d+", "N", reason)[:50]] = reasons.get(re.sub(r"\d+", "N", reason)[:50], 0) + 1
             if r["status"] == "saved":
@@ -7359,11 +7749,11 @@ def revet_existing_jobs(rules: dict, limit: int | None = None, stale_hours: floa
         try:
             conn.execute("""UPDATE jobs SET direct_apply_url=?, job_hash=?, link_type=?, board_url=?, apply_email=?,
                             link_status=?, locked=?, experience_req=?, match_score=?, match_reason=?, location=?,
-                            salary=?, checked_at=?, remote_scope=?, pay_usd=? WHERE id=?""",
+                            salary=?, checked_at=?, remote_scope=?, pay_usd=?, jd_sig=? WHERE id=?""",
                          (new_url, h, job["link_type"], job.get("board_url", ""), job.get("apply_email", ""),
                           job["link_status"], job["locked"], job["experience_req"], job["match_score"],
                           job["match_reason"], job.get("location") or r["location"], job.get("salary", ""), stamp,
-                          job.get("remote_scope", ""), job.get("pay_usd", ""), r["id"]))
+                          job.get("remote_scope", ""), job.get("pay_usd", ""), job.get("jd_sig", ""), r["id"]))
             conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (norm_url(new_url), stamp))
             updated += 1
         except sqlite3.IntegrityError:                    # same posting already stored under its direct URL
@@ -7405,7 +7795,7 @@ def apply_himalayas_dates(rules: dict) -> int:
     return gone
 
 
-_LISTED_LOGIC = "2026-12-11-page-check-himalayas"   # bump whenever job_still_listed / the page check changes
+_LISTED_LOGIC = "2026-12-16-workday-list"   # bump whenever job_still_listed / the page check changes
 
 
 def prune_unlisted_jobs(rules: dict, every_hours: float = 6) -> int:
@@ -7440,10 +7830,10 @@ def prune_unlisted_jobs(rules: dict, every_hours: float = 6) -> int:
     conn = get_db()
     stamp, gone, open_, unknown = now_utc(), 0, 0, 0
     for r, listed, how in results:
-        conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?,?)", (f"listed:{r['id']}", stamp))
-        if listed is None:
+        if listed is None:                  # could not tell (blocked / rate-limited): ask again next scan, not in 6 hours
             unknown += 1
             continue
+        conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?,?)", (f"listed:{r['id']}", stamp))
         if listed:
             open_ += 1
             continue
@@ -7596,6 +7986,7 @@ _STATIC_SHIM = r"""<style>#scanAllBtn,#syncBtn,button[onclick="toggleScan()"]{di
       const row=(b.type==='post'?DATA.posts:DATA.jobs).find(r=>r.id===b.id);
       if(row){ const k=(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash); m[k]=b.status; ts[k]=now;
         if(b.type!=='post' && row.job_key){ m['k'+row.job_key]=b.status; ts['k'+row.job_key]=now; }
+        if(b.type!=='post') for(const rk of (row.role_keys||[])){ m[rk]=b.status; ts[rk]=now; }
         LS.setItem('jh_marks',JSON.stringify(m));
         if(b.type!=='post'){ const d=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]'));
           if(b.status==='deleted') d.add(row.direct_apply_url); else d.delete(row.direct_apply_url);
@@ -7644,6 +8035,7 @@ _STATIC_SHIM_OPEN = r"""<style>#scanAllBtn,#syncBtn,button[onclick="toggleScan()
       const row=(b.type==='post'?DATA.posts:DATA.jobs).find(r=>r.id===b.id);
       if(row){ const k=(b.type==='post'?'p'+row.post_hash:'j'+row.job_hash); m[k]=b.status; ts[k]=now;
         if(b.type!=='post' && row.job_key){ m['k'+row.job_key]=b.status; ts['k'+row.job_key]=now; }
+        if(b.type!=='post') for(const rk of (row.role_keys||[])){ m[rk]=b.status; ts[rk]=now; }
         LS.setItem('jh_marks',JSON.stringify(m));
         if(b.type!=='post'){ const d=new Set(JSON.parse(LS.getItem('jh_deleted_urls')||'[]'));
           if(b.status==='deleted') d.add(row.direct_apply_url); else d.delete(row.direct_apply_url);
@@ -7702,6 +8094,7 @@ _POSTING_ID = [
     (r"([a-z0-9-]+)\.keka\.com/careers/jobdetails/(\d+)", "kk"),
     (r"linkedin\.com/jobs/view/(?:[^/?#]*?-)?(\d{8,})", "li"),
     (r"([a-z0-9-]+)\.eightfold\.ai/careers/job/(\d+)", "ef"),
+    (r"apply\.careers\.(microsoft)\.com/careers/job/(\d+)", "ef"),
 ]
 
 
@@ -7715,6 +8108,57 @@ def posting_key(url: str) -> str:
         if m:
             return tag + ":" + ":".join(g.lower() for g in m.groups())
     return norm_url(u).lower().rstrip("/")
+
+
+_TENANT_TAGS = {"sr", "gh", "lv", "ab", "wd", "wk", "rc", "hm", "kk", "ef"}
+
+
+def company_identity(company: str, url: str = "") -> str:
+    """Who is hiring, independent of how a board spelled the name (user, 2026-12-12: 'Tether' and 'Tether Operations
+    Limited' were two companies to us, so the same role showed twice and the cap of 2 roles per company never applied;
+    'Swiftkey' was Microsoft's own careers site). The job system's tenant when the link has one, else the name without
+    corporate suffixes and bracketed team names."""
+    pk = posting_key(url or "")
+    tag, _, rest = pk.partition(":")
+    if tag in _TENANT_TAGS and ":" in rest:
+        return _company_key(rest.split(":")[0].replace("-", " "))
+    name = re.sub(r"\([^)]*\)", " ", company or "")
+    name = re.sub(r"\b(?:operations|holdings?|international|enterprises?|ventures)\b", " ", name, flags=re.I)
+    return _company_key(name)
+
+
+def role_title_key(title: str) -> str:
+    """The role's name without where / how it is worked: 'Fullstack Engineer - AgenticOps (100% Remote)' and
+    'Fullstack Engineer - AgenticOps' are one role."""
+    t = re.sub(r"[(\[][^)\]]*[)\]]", " ", (title or "").lower())
+    t = re.sub(r"\b(?:100\s*%|fully|full[- ]time|remote|worldwide|anywhere|global|hybrid|on[- ]?site|wfh|work from home|"
+               r"india|apac|emea|contract)\b", " ", t)
+    return re.sub(r"[^a-z0-9]+", " ", t).strip()
+
+
+def jd_signature(jd: str, bands: int = 10, rows: int = 5) -> str:
+    """A fingerprint of the JD's wording (min-hash bands over 5-word runs), stored per job. Two postings share a band
+    when their JDs are near-identical (a re-post, a copy under another link), and almost never otherwise."""
+    words = re.findall(r"[a-z0-9+#]+", jd_prose(jd or "").lower())
+    sh = {" ".join(words[i:i + 5]) for i in range(max(0, len(words) - 4))}
+    if len(sh) < 20:
+        return ""
+    import hashlib
+    hs = [[int.from_bytes(hashlib.blake2b(x.encode(), digest_size=8, salt=str(s).encode()).digest(), "big") for x in sh]
+          for s in range(bands * rows)]
+    mins = [min(h) for h in hs]
+    return ",".join(hashlib.md5(",".join(map(str, mins[b * rows:(b + 1) * rows])).encode()).hexdigest()[:10] for b in range(bands))
+
+
+def role_keys(j: dict) -> list[str]:
+    """Mark keys for the ROLE (user, 2026-12-12: 'Tether… I deleted it before too. Still it came' — the same job came
+    back under a new link). Same hiring company + same role name + near-identical JD = the same role, so a Delete or
+    Applied mark on any copy covers every copy, now and in later scans."""
+    sig = j.get("jd_sig") or ""
+    co, tk = company_identity(j.get("company") or "", j.get("direct_apply_url") or ""), role_title_key(j.get("title") or "")
+    if not (sig and co and tk):
+        return []
+    return ["r" + make_hash(f"{co}|{tk}|{i}:{b}") for i, b in enumerate(sig.split(","))]
 
 
 def _alias_keys(j: dict) -> list[str]:
@@ -7732,6 +8176,9 @@ def _alias_keys(j: dict) -> list[str]:
         for k in ("u" + u, "j" + make_hash(norm_url(u)), "k" + posting_key(u)):
             if k not in keys:
                 keys.append(k)
+    for k in list(j.get("role_keys") or role_keys(j)) + [k for a in j.get("also") or [] for k in a.get("role_keys") or []]:
+        if k not in keys:
+            keys.append(k)
     return keys
 
 
@@ -7758,8 +8205,16 @@ def apply_marks(jobs: list[dict], marks: dict) -> int:
     """Attach the newest mark found under any of a job's keys (`synced_status`), so a job you marked stays marked on
     every device and after its link changes. Returns how many jobs carry a mark."""
     n = 0
+    marks = dict(marks or {})
+    try:                                  # role marks remembered from earlier scans (the marked copy may be gone now)
+        for k, v in json.loads(_kv_get("role_marks") or "{}").items():
+            if k not in marks or (marks[k][1] if len(marks[k]) > 1 else 1) < v[1]:
+                marks[k] = v
+    except Exception:
+        pass
     for j in jobs:
         j["job_key"] = posting_key(j.get("direct_apply_url") or "")
+        j["role_keys"] = role_keys(j)
         j["alias_keys"] = _alias_keys(j)
         best, bt = None, -1
         for k in j["alias_keys"]:
@@ -7773,8 +8228,104 @@ def apply_marks(jobs: list[dict], marks: dict) -> int:
                 best, bt = s, t
         if best:
             j["synced_status"] = best
+            j["_mark_ts"] = bt
             n += best != "new"
+    # a mark on any copy of a role covers every copy: remember it per role, and apply it to the copies in this list
+    remembered = {}
+    try:
+        remembered = json.loads(_kv_get("role_marks") or "{}")
+    except Exception:
+        pass
+    for j in jobs:
+        if j.get("synced_status") in ("deleted", "applied"):
+            for k in j["role_keys"]:
+                if k not in remembered or remembered[k][1] < j["_mark_ts"]:
+                    remembered[k] = [j["synced_status"], j["_mark_ts"]]
+    for j in jobs:
+        hit = max((remembered[k] for k in j["role_keys"] if k in remembered), key=lambda v: v[1], default=None)
+        if hit and hit[1] > j.get("_mark_ts", -1):
+            n += not j.get("synced_status") or j["synced_status"] == "new"
+            j["synced_status"], j["_mark_ts"] = hit[0], hit[1]
+    for j in jobs:
+        j.pop("_mark_ts", None)
+    try:
+        _kv_set("role_marks", json.dumps(remembered))
+    except Exception:
+        pass
     return n
+
+
+_DELETED_KEYS: set = set()     # every mark key (link / posting id / role) you deleted — loaded at the start of each scan
+_ROLE_KEY = re.compile(r"^r[0-9a-f]{24}$")
+
+
+def remember_deleted_roles(conn: sqlite3.Connection, marks: dict | None = None) -> dict:
+    """Make your Delete / Applied marks part of the DATABASE, not just of the page (user, 2026-12-15: the two Tether roles
+    'keep coming back after I delete them').
+
+    Root cause, found in the live data: Tether keeps ~20 copies of one role open at the same time (11 Frontend Desktop
+    Engineer, one per country; 9 Fullstack Engineer - AgenticOps) — each with its own link and an identical JD. A Delete
+    covered only the one copy on screen, so the scan showed the next copy. The role-level memory that was meant to stop
+    this was written when the dashboard was BUILT — after the database had already been published — so it was lost
+    every run. This runs at the start of the scan instead (before the database is published):
+      · a mark on any copy of a role is remembered for the whole role (kv `role_marks`, published with the database);
+      · stored copies of a deleted role are removed, and no scan can add another copy (insert_job checks the keys);
+      · an older mark that only knows its link is widened to its role while the row still exists;
+      · a newer Restore (any non-deleted mark) lifts the memory again.
+    Returns {'roles': n, 'removed': n, 'keys': n}."""
+    global _DELETED_KEYS
+    merged: dict = {}
+    try:
+        merged.update(json.loads(_kv_get("role_marks") or "{}"))
+    except Exception:
+        pass
+    for k, v in dict(marks if marks is not None else synced_marks()).items():
+        t = v[1] if len(v) > 1 else 1
+        if k not in merged or merged[k][1] < t:
+            merged[k] = [v[0], t]
+    rows = [dict(r) for r in conn.execute("SELECT * FROM jobs")]
+    hit: list = []                                         # (row, newest mark) for rows a mark reaches by any key
+    for j in rows:
+        j["role_keys"] = role_keys(j)
+        best, bt = None, -1
+        for k in _alias_keys(j):
+            v = merged.get(k)
+            if not v:
+                continue
+            s, t = v[0], v[1] if len(v) > 1 else 1
+            if k[0] == "u":
+                s = "deleted" if s == "deleted" else "new"
+            if t > bt:
+                best, bt = s, t
+        if best:
+            hit.append((j, best, bt))
+    for j, best, bt in hit:                                # widen link-only marks to the whole role (or lift them on Restore)
+        for rk in j["role_keys"]:
+            if best in ("deleted", "applied"):
+                if rk not in merged or merged[rk][1] < bt:
+                    merged[rk] = [best, bt]
+            elif rk in merged and merged[rk][1] < bt:
+                merged[rk] = ["new", bt]
+    removed = 0
+    for j, best, bt in hit:
+        if best == "deleted" and j.get("status") not in ("saved", "applied"):
+            conn.execute("DELETE FROM jobs WHERE id=?", (j["id"],))
+            conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (norm_url(j["direct_apply_url"]), now_utc()))
+            removed += 1
+    # a copy that no mark names yet but whose role a mark covers (the role key matched, the link did not)
+    for j in rows:
+        if any(h[0]["id"] == j["id"] for h in hit):
+            continue
+        v = max((merged[k] for k in j["role_keys"] if k in merged), key=lambda x: x[1], default=None)
+        if v and v[0] == "deleted" and j.get("status") not in ("saved", "applied"):
+            conn.execute("DELETE FROM jobs WHERE id=?", (j["id"],))
+            conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (norm_url(j["direct_apply_url"]), now_utc()))
+            removed += 1
+    conn.commit()
+    roles = {k: v for k, v in merged.items() if _ROLE_KEY.match(k) and v[0] in ("deleted", "applied")}
+    _kv_set("role_marks", json.dumps(roles))
+    _DELETED_KEYS = {k for k, v in merged.items() if v[0] == "deleted" and (k[0] in "ujkr")}
+    return {"roles": len({k for k, v in roles.items() if v[0] == "deleted"}), "removed": removed, "keys": len(_DELETED_KEYS)}
 
 
 def export_static(outdir: str) -> bool:
@@ -7900,6 +8451,11 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     _SCRAPE_BUDGET["left"] = int(os.environ.get("SCRAPE_BUDGET", "80"))
     rules = load_rules()
     conn = get_db()
+    try:                                                   # your Deletes become part of the database BEFORE it is published
+        mem = remember_deleted_roles(conn)
+        print(f"[marks] deleted-role memory: {mem['keys']} keys · {mem['removed']} stored copies removed")
+    except Exception as exc:
+        print(f"[marks] deleted-role memory failed: {type(exc).__name__}: {exc}")
     if _kv_get("pay_fix") != "v1":                     # undo pay judgements made on too-generic company names
         for tok in ("imc", "safe", "plane", "agency", "diagrid", "truveta", "xometry", "broccoli", "tether", "tru"):
             conn.execute("DELETE FROM kv WHERE k=?", ("sal:" + tok,))
@@ -8196,9 +8752,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        if _kv_get("jobs_rejudged") != "v-2026-12-11-work-type":
+        if _kv_get("jobs_rejudged") != "v-2026-12-16-target-title":
             revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
-            _kv_set("jobs_rejudged", "v-2026-12-11-work-type")
+            _kv_set("jobs_rejudged", "v-2026-12-16-target-title")
         else:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()
@@ -10258,14 +10814,14 @@ function syncLocal(){
   for(const k in marks) m[k]=[marks[k], ts[k]||1];                        // marks from before sync existed count as oldest
   for(const k in ts) if(k[0]==='u') m[k]=[del.has(k.slice(1))?'deleted':'kept', ts[k]];
   for(const u of del) if(!m['u'+u]) m['u'+u]=['deleted',1];
-  return {v:1, m, o:_lsj('jh_outreach',[]), r:_lsj('jh_recruiters',{})};
+  return {v:1, m, o:_lsj('jh_outreach',[]), r:_lsj('jh_recruiters',{}), e:_lsj('jh_cmp_drafts',{})};
 }
 function syncWriteLocal(st){
   const marks={}, ts={}, del=[];
   for(const k in st.m){ const [s,t]=st.m[k]; ts[k]=t; if(k[0]==='u'){ if(s==='deleted') del.push(k.slice(1)); } else marks[k]=s; }
   localStorage.setItem('jh_marks',JSON.stringify(marks)); localStorage.setItem('jh_mark_ts',JSON.stringify(ts));
   localStorage.setItem('jh_deleted_urls',JSON.stringify(del)); localStorage.setItem('jh_outreach',JSON.stringify(st.o));
-  localStorage.setItem('jh_recruiters',JSON.stringify(st.r));
+  localStorage.setItem('jh_recruiters',JSON.stringify(st.r)); localStorage.setItem('jh_cmp_drafts',JSON.stringify(st.e||{}));
 }
 const _oid=e=>[e.ref_type,e.ref_id,e.to_email,e.mode,e.at].join('|');
 function syncMerge(a,b){
@@ -10274,9 +10830,11 @@ function syncMerge(a,b){
   o.sort((x,y)=>String(y.at||'').localeCompare(String(x.at||'')));
   const r={}, cut=Date.now()-REC_TTL;
   for(const src of [a.r||{},b.r||{}]) for(const k in src){ const v=src[k]; if(v && (v.t||0)>cut && (!r[k] || v.t>r[k].t)) r[k]=v; }
-  return {v:1, m, o:o.slice(0,2000), r};
+  const e={}, ecut=Date.now()-DRAFT_TTL;      // email drafts: the newest edit of each card wins; a cleared one stays cleared (gone)
+  for(const src of [a.e||{},b.e||{}]) for(const k in src){ const v=src[k]; if(v && (v.t||0)>ecut && (!e[k] || v.t>e[k].t)) e[k]=v; }
+  return {v:1, m, o:o.slice(0,2000), r, e};
 }
-function syncSig(st){ return JSON.stringify([Object.keys(st.m).sort().map(k=>[k,st.m[k]]), st.o.map(_oid), Object.keys(st.r).sort().map(k=>[k,st.r[k].t])]); }
+function syncSig(st){ return JSON.stringify([Object.keys(st.m).sort().map(k=>[k,st.m[k]]), st.o.map(_oid), Object.keys(st.r).sort().map(k=>[k,st.r[k].t]), Object.keys(st.e||{}).sort().map(k=>[k,st.e[k].t])]); }
 async function _gz(s){ if(!window.CompressionStream) return null;
   return _b64(new Uint8Array(await new Response(new Blob([s]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer())); }
 async function _gunz(b){ return await new Response(new Blob([_unb64(b)]).stream().pipeThrough(new DecompressionStream('gzip'))).text(); }
@@ -10297,19 +10855,20 @@ async function syncRead(){                             // → the shared state, 
   return obj.z ? JSON.parse(await _gunz(obj.z)) : obj;
 }
 function syncDelta(remote,st){                         // what this browser has that the shared copy doesn't (yet)
-  const d={v:1,m:{},o:[],r:{}}, rm=remote.m||{}, rr=remote.r||{};
+  const d={v:1,m:{},o:[],r:{},e:{}}, rm=remote.m||{}, rr=remote.r||{}, re_=remote.e||{};
   for(const k in st.m) if(!rm[k] || st.m[k][1]>rm[k][1]) d.m[k]=st.m[k];
   const ids=new Set((remote.o||[]).map(_oid)), full=(remote.o||[]).length>=2000, oldest=full?String(remote.o[remote.o.length-1].at||''):'';
   for(const e of st.o) if(!ids.has(_oid(e)) && !(full && String(e.at||'')<=oldest)) d.o.push(e);
   for(const k in st.r) if(!rr[k] || st.r[k].t>rr[k].t) d.r[k]=st.r[k];
+  for(const k in (st.e||{})) if(!re_[k] || st.e[k].t>re_[k].t) d.e[k]=st.e[k];
   return d;
 }
-const syncCount=d=>Object.keys(d.m).length+d.o.length+Object.keys(d.r).length;
+const syncCount=d=>Object.keys(d.m).length+d.o.length+Object.keys(d.r).length+Object.keys(d.e||{}).length;
 async function syncEncode(d){ let z=null; try{ z=await _gz(JSON.stringify(d)); }catch(e){}
   return await ckEnc(z?{z}:d, localStorage.getItem('jh_compose_key')); }
 function syncSplit(d){
-  const items=[...Object.keys(d.m).map(k=>['m',k]),...d.o.map((e,i)=>['o',i]),...Object.keys(d.r).map(k=>['r',k])], h=Math.ceil(items.length/2);
-  const mk=part=>{ const x={v:1,m:{},o:[],r:{}}; for(const [t,k] of part){ if(t==='m') x.m[k]=d.m[k]; else if(t==='o') x.o.push(d.o[k]); else x.r[k]=d.r[k]; } return x; };
+  const items=[...Object.keys(d.m).map(k=>['m',k]),...d.o.map((e,i)=>['o',i]),...Object.keys(d.r).map(k=>['r',k]),...Object.keys(d.e||{}).map(k=>['e',k])], h=Math.ceil(items.length/2);
+  const mk=part=>{ const x={v:1,m:{},o:[],r:{},e:{}}; for(const [t,k] of part){ if(t==='m') x.m[k]=d.m[k]; else if(t==='o') x.o.push(d.o[k]); else if(t==='e') x.e[k]=d.e[k]; else x.r[k]=d.r[k]; } return x; };
   return [mk(items.slice(0,h)), mk(items.slice(h))];
 }
 async function syncPush(d){                            // one encrypted batch → the "Dashboard sync" workflow merges it in
@@ -10325,7 +10884,7 @@ async function syncNow(){
   if(SYNC.busy){ SYNC.again=true; return; }
   SYNC.busy=true; syncBadge();
   try{
-    const remote=(await syncRead()) || {v:1,m:{},o:[],r:{}};
+    const remote=(await syncRead()) || {v:1,m:{},o:[],r:{},e:{}};
     const local=syncLocal(), merged=syncMerge(remote,local), sig=syncSig(merged);   // no await from here to the local write,
     const changedHere=sig!==syncSig(local); if(changedHere) syncWriteLocal(merged);  // so a click can't be lost in between
     if(changedHere) await syncRedraw();
@@ -10400,6 +10959,52 @@ function guessType(role){ const r=(role||'').toLowerCase();
   return 'recruiter'; }
 function firstName(n){ n=(n||'').trim(); if(!n||/anonymous|^u\/|^@/i.test(n)) return ''; return n.split(/\s+/)[0].replace(/[^A-Za-zÀ-ɏ'-]/g,''); }
 
+const ROLE_RE=/(?:(?:senior|sr\.?|junior|jr\.?|lead|principal|staff|founding|associate|ai|full[\s-]?time)\s+)*(?:(?:full[\s-]?stack|front[\s-]?end|back[\s-]?end|mern(?:\s*stack)?|mean(?:\s*stack)?|react(?:\.?js)?(?:\s*native)?|node(?:\.?js)?|next\.?js|python|java(?:script)?|typescript|software|web|ui|ai|sde)(?:\s*[\/&+,-]\s*[a-z.]+)?\s+)+(?:developers?|engineers?|dev|sde|architect|programmer)(?:\s*[-–]?\s*\d)?|founding engineer|software engineer\s*[-–]\s*[a-z.\s,]+?(?=\s*[\n|(]|$)/i;
+const FREE=/^(gmail|yahoo|outlook|hotmail|icloud|proton|rediffmail|live|aol)$/i;
+const tc=s=>s.replace(/\b([a-z])([a-z]*)/gi,(m,a,b)=>/^(js|ui|ai|sde|mern|mean|api|aws)$/i.test(m)?m.toUpperCase():a.toUpperCase()+b.toLowerCase()).replace(/\bNode\.Js\b/,'Node.js').replace(/\bReact\.Js\b/,'React.js').replace(/\bNext\.Js\b/,'Next.js').replace(/\bJavascript\b/,'JavaScript').replace(/\bTypescript\b/,'TypeScript');
+function postFacts(p){
+  const text=(p.post_text||'').replace(/\r/g,''), head=text.slice(0,900), lines=text.split('\n').map(s=>s.trim()).filter(Boolean);
+  let role='';
+  let m=head.match(/(?:position|role|job title|designation|vacancy|opening)\s*[:\-–]\s*([^\n|(]{4,60})/i);
+  if(m && ROLE_RE.test(m[1])) role=m[1].trim();
+  if(!role){ const h=head.search(/hiring|looking for|open role|opening|we need|seeking|vacanc/i); m=(h>=0?head.slice(h):head).match(ROLE_RE) || head.match(ROLE_RE); if(m) role=m[0]; }
+  role=role.split('\n')[0].replace(/[\s.:,\-–|*]+$/,'').replace(/^[\s*]+/,'').replace(/^(?:a|an|the)\s+/i,'').trim(); role=role?tc(role):'';
+  let co=''; const bad=/^(we|our|the|a|an|this|that|team|you|your|company|hiring|urgent|opening|immediate|job|role|position)$/i;
+  m=text.match(/(?:company(?:\s*name)?|organi[sz]ation|employer|client)\s*[:\-–]\s*([^\n|,(]{2,50})/i); if(m) co=m[1].trim();
+  if(!co){ m=head.match(/hiring[ \t]+at[ \t]+([A-Z][\w&.'’-]*(?:[ \t]+[A-Z&][\w&.'’-]*){0,5})[ \t]*[|,.\n!]/i)||(lines[0]||'').match(/(?:engineers?|developers?|dev|sde)s?(?:[ \t]*\([^)]*\))?[ \t]+at[ \t]+([A-Z][\w&.'’-]*(?:[ \t]+[A-Z&][\w&.'’-]*){0,4})[ \t]*[.,|!]?$/i); if(m) co=m[1].trim(); }
+  if(!co){ m=head.match(/([A-Z][\w&.'’-]*(?:[ \t]+[A-Z&][\w&.'’-]*){0,4}?(?:[ \t]+(?:Pvt\.?|Private|Limited|Ltd\.?|Inc\.?|LLC|LLP|Technologies|Technology|Tech|Solutions|Labs|Systems|Analytics|Software|Softech|Infotech|Digital|Group|Corp\.?)){0,3})[ \t]*,?[ \t]+(?:is|are)\s+(?:currently\s+|now\s+|actively\s+)?(?:hiring|looking|seeking|expanding|recruiting)/); if(m && !bad.test(m[1].split(' ')[0])) co=m[1].trim(); }
+  if(!co && role){ const seg=lines.slice(0,3).join(' | ').split(/\s*[|•·]\s*/).map(s=>s.replace(/^[^A-Za-z0-9]+/,'').trim()).filter(Boolean);
+    const i=seg.findIndex(s=>ROLE_RE.test(s)); if(i>=0 && seg[i+1] && /^[A-Z][\w&.'’ -]{1,40}$/.test(seg[i+1]) && !/hiring|remote|india|bangalore|bengaluru|hyderabad|pune|delhi|gurgaon|noida|mumbai|chennai|experience|location|years|yrs|full|part|work|apply/i.test(seg[i+1])) co=seg[i+1]; }
+  if(!co){ m=head.match(/\bAt\s+([A-Z][\w&.'’-]*(?:[ \t]+[A-Z][\w&.'’-]*){0,3})[ \t]*[,.\n]/) || (p.poster_role||'').match(/(?:\bat\b|@)\s+([A-Za-z0-9][\w&.'’ -]{1,40})$/i); if(m) co=m[1].trim(); }
+  if(!co){ const em=(p.dedup_key||'').match(/^mail:[^@|]+@([^|]+)\|/) ; const dom=em?em[1]:(((text.match(EMAIL_RE)||[]).find(e=>!/(example|domain|email)\.com$/i.test(e))||'').split('@')[1]||'');
+    const lab=dom.split('.').filter(x=>!/^(com|in|co|org|net|io|ai|tech|app|dev)$/.test(x)).pop()||''; if(lab && !FREE.test(lab)) co=lab.charAt(0).toUpperCase()+lab.slice(1); }
+  if(!co && /company page|^@|hiring$/i.test(p.poster_role||'')) co=p.poster_name||'';
+  if(!co && p.co_key) co=p.co_key.charAt(0).toUpperCase()+p.co_key.slice(1);
+  co=co.split('\n')[0].replace(/[\s.,|–-]+$/,'').slice(0,60);
+  return {company:co, role};
+}
+
+/* a generated email is kept per card, so closing the window (back, outside click, Esc) never loses it (user, 2026-12-17) */
+const DRAFT_TTL=14*864e5;
+const draftKey=(t,i)=>t+'|'+i;
+function draftsAll(){ try{ return JSON.parse(localStorage.getItem('jh_cmp_drafts')||'{}'); }catch(e){ return {}; } }
+function draftSave(key,patch){ const all=draftsAll(); all[key]={...(all[key]||{}),...patch,t:Date.now()};
+  const keep=Object.keys(all).filter(k=>Date.now()-all[k].t<DRAFT_TTL).sort((a,b)=>all[b].t-all[a].t).slice(0,60), out={}; keep.forEach(k=>out[k]=all[k]);
+  try{ localStorage.setItem('jh_cmp_drafts',JSON.stringify(out)); }catch(e){}
+  if(window.__jhSyncSoon) window.__jhSyncSoon(); }       // so the same email is there on your phone and every other browser
+function draftGet(key){ const d=draftsAll()[key]; return d&&!d.gone&&Date.now()-d.t<DRAFT_TTL?d:null; }
+function draftClear(key){ const all=draftsAll(); all[key]={gone:true,t:Date.now()}; try{ localStorage.setItem('jh_cmp_drafts',JSON.stringify(all)); }catch(e){} if(window.__jhSyncSoon) window.__jhSyncSoon(); }
+function saveCurrentDraft(){
+  if(!CMP||!CMP.type||CMP.type==='manual'||CMP.id===undefined) return;
+  const g=x=>document.getElementById(x), body=g('cmpBody').innerHTML, has=g('cmpSubject').value.trim()||g('cmpBody').innerText.trim();
+  if(!has) return;
+  draftSave(draftKey(CMP.type,CMP.id),{company:g('cmpCompany').value,role:g('cmpRole').value,link:g('cmpLink').value,type:g('cmpType').value,
+    name:g('cmpName').value,to:g('cmpTo').value,subject:g('cmpSubject').value,body:body,flags:g('cmpFlags').innerHTML,
+    flagsOn:g('cmpFlags').className.includes('show')}); }
+let _dTimer=null; const saveDraftSoon=()=>{ clearTimeout(_dTimer); _dTimer=setTimeout(saveCurrentDraft,400); };
+document.addEventListener('input',e=>{ if(e.target&&/^cmp(Company|Role|Link|Name|To|Subject|Body)$/.test(e.target.id||'')) saveDraftSoon(); });
+document.addEventListener('change',e=>{ if(e.target&&e.target.id==='cmpType') saveDraftSoon(); });
+
 async function openCompose(type,id,keep){
   if(!CMP_CFG){ try{ CMP_CFG=IS_STATIC?{}:await (await fetch('/api/compose/config')).json(); }catch(e){ CMP_CFG={}; } }
   const local=!!CMP_CFG.local, cloud=cloudReady();
@@ -10412,7 +11017,8 @@ async function openCompose(type,id,keep){
        context:[`${j.title} at ${j.company}`, j.location&&('Location: '+j.location), j.experience_req&&('Experience: '+j.experience_req), j.salary&&('Salary: '+j.salary), j.match_reason].filter(Boolean).join('\n')};
   } else if(type==='post'){ const p=allPosts.find(x=>String(x.id)===String(id)); if(!p) return;
     const isCo=/company page|^@|hiring$/i.test(p.poster_role||'') || /^[a-z0-9.-]+$/.test(p.poster_name||'');   // a company account, not a person
-    d={company:isCo?(p.poster_name||''):'',role:'',link:p.post_url,type:guessType(p.poster_role),name:isCo?'':firstName(p.poster_name),to:firstEmail(p.post_text),
+    const pf=postFacts(p);             // the company and role the post itself names (user, 2026-12-17: they were left empty)
+    d={company:pf.company||(isCo?(p.poster_name||''):''),role:pf.role,link:p.post_url,type:guessType(p.poster_role),name:isCo?'':firstName(p.poster_name),to:firstEmail(p.post_text),
        context:`Hiring post by ${p.poster_name||'someone'}${p.poster_role?' ('+p.poster_role+')':''} on ${p.source}:\n${p.post_text}`};
   } else { const s=allStartups.find(x=>String(x.key)===String(id)); if(!s) return;
     const dev=(s.roles&&s.roles.dev)||[], f=(s.founder_links||[])[0];
@@ -10428,6 +11034,14 @@ async function openCompose(type,id,keep){
   g('cmpModel').value=localStorage.getItem('jh_cmp_model')||CMP_CFG.model||'sonnet';
   g('cmpEffort').value=localStorage.getItem('jh_cmp_effort')||CMP_CFG.effort||'medium';
   applyComposeState(local,cloud);
+  const sv=type==='manual'?null:draftGet(draftKey(type,id));
+  if(sv){                              // the email you already generated / edited for this card comes back as it was
+    g('cmpCompany').value=sv.company||d.company||''; g('cmpRole').value=sv.role||d.role||''; g('cmpLink').value=sv.link||d.link||'';
+    if(sv.type) g('cmpType').value=sv.type; g('cmpName').value=sv.name||d.name||''; g('cmpTo').value=sv.to||d.to||'';
+    g('cmpSubject').value=sv.subject||''; g('cmpBody').innerHTML=sv.body||'';
+    g('cmpFlags').innerHTML=sv.flags||''; g('cmpFlags').className=sv.flagsOn?'cmp-flags show':'cmp-flags';
+    g('cmpGen').textContent='✨ Generate again'; g('cmpGenStatus').textContent='Restored the email you already wrote for this. Edit it, or generate again.';
+  } else { g('cmpGen').textContent='✨ Generate'; g('cmpGenStatus').textContent='Uses your ColdEmail rules; researches the company first (1–2 min).'; }
   checkRepeat();
   g('cmp').classList.add('open');
   (d.to?g('cmpName'):g('cmpTo')).focus();
@@ -10445,7 +11059,7 @@ function applyComposeState(local,cloud){
   g('cmpSend').disabled=g('cmpDraft').disabled=!((local&&CMP_CFG.can_send)||cloud);
   g('cmpAttach').disabled=!(CMP_CFG.resume||cloud);
 }
-function closeCompose(){ document.getElementById('cmp').classList.remove('open'); }
+function closeCompose(){ saveCurrentDraft(); document.getElementById('cmp').classList.remove('open'); }
 document.addEventListener('keydown',e=>{ if(e.key==='Escape' && document.getElementById('cmp').classList.contains('open')) closeCompose(); });
 function checkRepeat(){
   const to=document.getElementById('cmpTo').value.trim().toLowerCase(), w=document.getElementById('cmpWarn');
@@ -10457,6 +11071,7 @@ function checkRepeat(){
 }
 async function generateEmail(){
   const g=x=>document.getElementById(x), btn=g('cmpGen'), st=g('cmpGenStatus');
+  const gkey=CMP.type&&CMP.type!=='manual'?draftKey(CMP.type,CMP.id):null, sameCard=()=>!gkey||(CMP.type&&draftKey(CMP.type,CMP.id)===gkey);
   btn.disabled=true; const t0=Date.now(); btn.textContent='✨ Writing…';
   const tick=IS_STATIC?null:setInterval(()=>{ st.textContent=`Researching the company and writing… ${Math.round((Date.now()-t0)/1000)} s`; },1000);
   if(IS_STATIC) st.textContent='Starting a GitHub Actions run…';
@@ -10467,14 +11082,19 @@ async function generateEmail(){
       ? await cloudCall('generate', body, s=>{ st.textContent=`Running on GitHub Actions… ${s} s (usually 2–3 min)`; })
       : await (await fetch('/api/compose/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
     if(!d.ok){ st.textContent='⚠️ '+(d.error||'failed'); return; }
-    g('cmpSubject').value=d.subject||''; g('cmpBody').innerHTML=d.body_html||'';
-    if(!g('cmpCompany').value && d.company) g('cmpCompany').value=d.company;
-    if(!g('cmpRole').value && d.role) g('cmpRole').value=d.role;
-    const fl=g('cmpFlags');
+    let flagsHtml='';
     if((d.flags||[]).length || (d.sources||[]).length){
-      fl.innerHTML=(d.flags.length?'<b>Before you send</b><ul>'+d.flags.map(f=>`<li>${esc(f)}</li>`).join('')+'</ul>':'')+
-        (d.sources.length?'<div style="margin-top:4px">Sources: '+d.sources.map((u,i)=>`<a href="${esc(u)}" target="_blank" rel="noopener">${i+1}</a>`).join(' · ')+'</div>':'');
-      fl.className='cmp-flags show';
+      flagsHtml=((d.flags||[]).length?'<b>Before you send</b><ul>'+d.flags.map(f=>`<li>${esc(f)}</li>`).join('')+'</ul>':'')+
+        ((d.sources||[]).length?'<div style="margin-top:4px">Sources: '+d.sources.map((u,i)=>`<a href="${esc(u)}" target="_blank" rel="noopener">${i+1}</a>`).join(' · ')+'</div>':'');
+    }
+    if(gkey) draftSave(gkey,{company:body.company||d.company||'',role:body.role||d.role||'',link:body.job_link,type:body.recipient_type,name:body.first_name,
+      to:body.to,subject:d.subject||'',body:d.body_html||'',flags:flagsHtml,flagsOn:!!flagsHtml});     // kept even if the window was closed meanwhile
+    if(sameCard()){
+      g('cmpSubject').value=d.subject||''; g('cmpBody').innerHTML=d.body_html||'';
+      if(!g('cmpCompany').value && d.company) g('cmpCompany').value=d.company;
+      if(!g('cmpRole').value && d.role) g('cmpRole').value=d.role;
+      const fl=g('cmpFlags'); fl.innerHTML=flagsHtml; fl.className=flagsHtml?'cmp-flags show':'cmp-flags';
+      saveCurrentDraft();
     }
     st.textContent=`Done in ${Math.round((Date.now()-t0)/1000)} s with ${d.model||''} ${d.effort?'('+d.effort+')':''}. Edit anything before sending.`;
   }catch(e){ st.textContent='⚠️ '+e; }
@@ -10505,6 +11125,7 @@ async function sendEmail(mode,confirmRepeat){
     if(d.repeat){ g('cmpSend').disabled=g('cmpDraft').disabled=false;
       if(confirm(d.error+'. Send again?')) return sendEmail(mode,true); st.textContent='Not sent.'; return; }
     if(!d.ok){ st.textContent='⚠️ '+(d.error||'failed'); g('cmpSend').disabled=g('cmpDraft').disabled=false; return; }
+    if(CMP.type&&CMP.type!=='manual') draftClear(draftKey(CMP.type,CMP.id));
     st.textContent = d.mode==='sent' ? `✅ Sent to ${payload.to}` : '✅ Saved in your Gmail Drafts';
     await loadOutreach();
     if(CMP.type==='post') await loadPosts(); else if(CMP.type==='startup') await loadStartups(); else renderJobs();
@@ -10545,8 +11166,9 @@ function jobPeople(j){
   return `<div class="contacts"><span class="clabel" title="${ids.length?'Filtered to the company\'s LinkedIn page'+(j.li_size?' ('+esc(j.li_size)+')':''):'Company page not matched yet: searching by name'}">👥 LinkedIn${ids.length?'':' (by name)'}:</span>`+
     chips.map(([l,u])=>`<a class="chip" href="${esc(u)}" target="_blank" rel="noopener">${esc(l)} ↗</a>`).join('')+
     prof.map(c=>`<a class="chip" href="${esc(c.url)}" target="_blank" rel="noopener" title="${esc(c.note)}">${c.role==='Company page'?'Company page':esc(c.role)+': '+esc(c.name||'profile')} ↗</a>`).join('')+
-    `<button class="chip-btn" onclick="findRecruiters(${j.id})" title="One Google search (1 Serper credit) for this company's recruiters">🔎 Find recruiters</button></div>`+
-    `<div class="recs" id="rec${j.id}">${savedRecruiters(j)}</div>`;
+    `<button class="chip-btn" onclick="findRecruiters(${j.id})" title="One Google search (1 Serper credit) for this company's recruiters">🔎 Find recruiters</button>`+
+    `<button class="chip-btn" onclick="findMonid(${j.id})" title="Monid (free tier, 30 a day): founders + recruiters with LinkedIn, then work email on request. Press only for jobs you care about.">🎯 Founder + recruiter (Monid)</button></div>`+
+    `<div class="recs" id="rec${j.id}">${savedRecruiters(j)}</div><div class="recs" id="mon${j.id}">${savedMonid(j)}</div>`;
 }
 const REC_TTL=30*864e5;
 const recKey=j=>(j.company||'').toLowerCase().replace(/[^a-z0-9]/g,'')+'|'+(j.location||'').toLowerCase().slice(0,40);
@@ -10568,6 +11190,38 @@ async function findRecruiters(id){
     cache[ck]={t:Date.now(),d}; localStorage.setItem('jh_recruiters',JSON.stringify(cache)); window.__jhSyncSoon();
     showRecruiters(box,d,j,false);
   }catch(e){ box.innerHTML=`<div class="notes">⚠️ ${esc(String(e.message||e))}</div>`; }
+}
+
+const monKey=j=>'m|'+(j.company||'').toLowerCase().replace(/[^a-z0-9]/g,'');
+function savedMonid(j){ try{ const c=JSON.parse(localStorage.getItem('jh_monid')||'{}')[monKey(j)];
+  return c && Date.now()-c.t<REC_TTL ? monidHtml(c.d,j) : ''; }catch(e){ return ''; } }
+async function findMonid(id){
+  const j=allJobs.find(x=>x.id===id); if(!j) return; const box=document.getElementById('mon'+id);
+  if(IS_STATIC){ box.innerHTML='<div class="notes">Monid works on the local dashboard only (the key stays on your Mac). Run ./start.command.</div>'; return; }
+  box.innerHTML='<div class="notes">🎯 Asking Monid… (up to ~20 s)</div>';
+  try{
+    const d=await (await fetch('/api/monid-contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({company:j.company,location:j.location||''})})).json();
+    if(!d.ok){ box.innerHTML=`<div class="notes">⚠️ ${esc(d.error||'failed')}</div>`; return; }
+    let cache={}; try{ cache=JSON.parse(localStorage.getItem('jh_monid')||'{}'); }catch(e){}
+    cache[monKey(j)]={t:Date.now(),d}; localStorage.setItem('jh_monid',JSON.stringify(cache)); window.__jhSyncSoon&&window.__jhSyncSoon();
+    box.innerHTML=monidHtml(d,j);
+  }catch(e){ box.innerHTML=`<div class="notes">⚠️ ${esc(String(e.message||e))}</div>`; }
+}
+function monidHtml(d,j){
+  const head=`<div class="notes">🎯 Contacts at ${esc(j.company)} (Monid)${d.cached?' · saved result':''}${d.error?' · ⚠️ '+esc(d.error):''}</div>`;
+  if(!(d.people||[]).length) return head+'<div class="notes">Monid found nobody for this company (common for very small startups). Use the LinkedIn links above.</div>';
+  return head+d.people.map((p,i)=>`<div class="rec-row"><b>${esc(p.role)}</b> <a href="${esc(p.url)}" target="_blank" rel="noopener"><b>${esc(p.name)}</b></a>
+    <span>${esc(p.title)}${p.location?' · '+esc(p.location):''}</span>
+    <button class="chip-btn" data-url="${esc(p.url)}" data-job="${j.id}" data-name="${esc(firstName(p.name))}" onclick="monidEmail(this)">📧 Find email</button>
+    <button class="chip-btn" data-job="${j.id}" data-name="${esc(firstName(p.name))}" onclick="writeTo(this)">✉ Write</button><span class="memail"></span></div>`).join('');
+}
+async function monidEmail(btn){
+  const out=btn.parentElement.querySelector('.memail'); out.textContent=' looking… (up to ~1 min)'; btn.disabled=true;
+  try{
+    const d=await (await fetch('/api/monid-email',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:btn.dataset.url})})).json();
+    if(!d.ok){ out.textContent=' ⚠️ '+(d.error||'failed'); btn.disabled=false; return; }
+    out.innerHTML=d.email?` <a href="mailto:${esc(d.email)}"><b>${esc(d.email)}</b></a> ${d.verified?'✓ verified':'(unverified)'}`:' no work email found';
+  }catch(e){ out.textContent=' ⚠️ '+e.message; btn.disabled=false; }
 }
 function showRecruiters(box,d,j,cached){ box.innerHTML=recruitersHtml(d,j,cached); }
 function recruitersHtml(d,j,cached){
@@ -11046,7 +11700,12 @@ def sync_merge(a: dict, b: dict) -> dict:
         for k, v in src.items():
             if v and (v.get("t") or 0) > cut and (k not in r or v["t"] > r[k]["t"]):
                 r[k] = v
-    return {"v": 1, "m": m, "o": o[:2000], "r": r}
+    e, ecut = {}, (time.time() - 14 * 86400) * 1000          # cold-email drafts: newest edit of each card wins (a cleared one stays cleared)
+    for src in (a.get("e") or {}, b.get("e") or {}):
+        for k, v in src.items():
+            if v and (v.get("t") or 0) > ecut and (k not in e or v["t"] > e[k]["t"]):
+                e[k] = v
+    return {"v": 1, "m": m, "o": o[:2000], "r": r, "e": e}
 
 
 INBOX_PATH = "inbox/posts.json"         # on the `compose` branch; hiring posts you saved (bookmarklet) or the Mac found
@@ -11208,7 +11867,7 @@ def sync_store_run() -> int:
         try:
             req = urllib.request.Request(api, data=json.dumps(body).encode(), method="PUT", headers={**H, "Content-Type": "application/json"})
             urllib.request.urlopen(req, timeout=30).close()
-            print(f"stored: {len(merged['m'])} marks, {len(merged['o'])} emails, {len(merged['r'])} recruiter results")
+            print(f"stored: {len(merged['m'])} marks, {len(merged['o'])} emails, {len(merged['r'])} recruiter results, {len(merged.get('e') or {})} email drafts")
             return 0
         except urllib.error.HTTPError as e:
             print(f"write race ({e.code}), retrying"); time.sleep(2 + attempt * 2)
@@ -11437,6 +12096,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         if self.path == "/api/recruiters":
             self._json(find_recruiters(payload))
+            return
+
+        if self.path == "/api/monid-contacts":
+            self._json(find_contacts_monid(payload))
+            return
+
+        if self.path == "/api/monid-email":
+            self._json(find_email_monid(payload))
             return
 
         if self.path == "/api/compose/send":
