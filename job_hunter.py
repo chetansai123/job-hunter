@@ -10956,6 +10956,51 @@ function guessType(role){ const r=(role||'').toLowerCase();
   return 'recruiter'; }
 function firstName(n){ n=(n||'').trim(); if(!n||/anonymous|^u\/|^@/i.test(n)) return ''; return n.split(/\s+/)[0].replace(/[^A-Za-zÀ-ɏ'-]/g,''); }
 
+const ROLE_RE=/(?:(?:senior|sr\.?|junior|jr\.?|lead|principal|staff|founding|associate|ai|full[\s-]?time)\s+)*(?:(?:full[\s-]?stack|front[\s-]?end|back[\s-]?end|mern(?:\s*stack)?|mean(?:\s*stack)?|react(?:\.?js)?(?:\s*native)?|node(?:\.?js)?|next\.?js|python|java(?:script)?|typescript|software|web|ui|ai|sde)(?:\s*[\/&+,-]\s*[a-z.]+)?\s+)+(?:developers?|engineers?|dev|sde|architect|programmer)(?:\s*[-–]?\s*\d)?|founding engineer|software engineer\s*[-–]\s*[a-z.\s,]+?(?=\s*[\n|(]|$)/i;
+const FREE=/^(gmail|yahoo|outlook|hotmail|icloud|proton|rediffmail|live|aol)$/i;
+const tc=s=>s.replace(/\b([a-z])([a-z]*)/gi,(m,a,b)=>/^(js|ui|ai|sde|mern|mean|api|aws)$/i.test(m)?m.toUpperCase():a.toUpperCase()+b.toLowerCase()).replace(/\bNode\.Js\b/,'Node.js').replace(/\bReact\.Js\b/,'React.js').replace(/\bNext\.Js\b/,'Next.js').replace(/\bJavascript\b/,'JavaScript').replace(/\bTypescript\b/,'TypeScript');
+function postFacts(p){
+  const text=(p.post_text||'').replace(/\r/g,''), head=text.slice(0,900), lines=text.split('\n').map(s=>s.trim()).filter(Boolean);
+  let role='';
+  let m=head.match(/(?:position|role|job title|designation|vacancy|opening)\s*[:\-–]\s*([^\n|(]{4,60})/i);
+  if(m && ROLE_RE.test(m[1])) role=m[1].trim();
+  if(!role){ const h=head.search(/hiring|looking for|open role|opening|we need|seeking|vacanc/i); m=(h>=0?head.slice(h):head).match(ROLE_RE) || head.match(ROLE_RE); if(m) role=m[0]; }
+  role=role.split('\n')[0].replace(/[\s.:,\-–|*]+$/,'').replace(/^[\s*]+/,'').replace(/^(?:a|an|the)\s+/i,'').trim(); role=role?tc(role):'';
+  let co=''; const bad=/^(we|our|the|a|an|this|that|team|you|your|company|hiring|urgent|opening|immediate|job|role|position)$/i;
+  m=text.match(/(?:company(?:\s*name)?|organi[sz]ation|employer|client)\s*[:\-–]\s*([^\n|,(]{2,50})/i); if(m) co=m[1].trim();
+  if(!co){ m=head.match(/hiring[ \t]+at[ \t]+([A-Z][\w&.'’-]*(?:[ \t]+[A-Z&][\w&.'’-]*){0,5})[ \t]*[|,.\n!]/i)||(lines[0]||'').match(/(?:engineers?|developers?|dev|sde)s?(?:[ \t]*\([^)]*\))?[ \t]+at[ \t]+([A-Z][\w&.'’-]*(?:[ \t]+[A-Z&][\w&.'’-]*){0,4})[ \t]*[.,|!]?$/i); if(m) co=m[1].trim(); }
+  if(!co){ m=head.match(/([A-Z][\w&.'’-]*(?:[ \t]+[A-Z&][\w&.'’-]*){0,4}?(?:[ \t]+(?:Pvt\.?|Private|Limited|Ltd\.?|Inc\.?|LLC|LLP|Technologies|Technology|Tech|Solutions|Labs|Systems|Analytics|Software|Softech|Infotech|Digital|Group|Corp\.?)){0,3})[ \t]*,?[ \t]+(?:is|are)\s+(?:currently\s+|now\s+|actively\s+)?(?:hiring|looking|seeking|expanding|recruiting)/); if(m && !bad.test(m[1].split(' ')[0])) co=m[1].trim(); }
+  if(!co && role){ const seg=lines.slice(0,3).join(' | ').split(/\s*[|•·]\s*/).map(s=>s.replace(/^[^A-Za-z0-9]+/,'').trim()).filter(Boolean);
+    const i=seg.findIndex(s=>ROLE_RE.test(s)); if(i>=0 && seg[i+1] && /^[A-Z][\w&.'’ -]{1,40}$/.test(seg[i+1]) && !/hiring|remote|india|bangalore|bengaluru|hyderabad|pune|delhi|gurgaon|noida|mumbai|chennai|experience|location|years|yrs|full|part|work|apply/i.test(seg[i+1])) co=seg[i+1]; }
+  if(!co){ m=head.match(/\bAt\s+([A-Z][\w&.'’-]*(?:[ \t]+[A-Z][\w&.'’-]*){0,3})[ \t]*[,.\n]/) || (p.poster_role||'').match(/(?:\bat\b|@)\s+([A-Za-z0-9][\w&.'’ -]{1,40})$/i); if(m) co=m[1].trim(); }
+  if(!co){ const em=(p.dedup_key||'').match(/^mail:[^@|]+@([^|]+)\|/) ; const dom=em?em[1]:(((text.match(EMAIL_RE)||[]).find(e=>!/(example|domain|email)\.com$/i.test(e))||'').split('@')[1]||'');
+    const lab=dom.split('.').filter(x=>!/^(com|in|co|org|net|io|ai|tech|app|dev)$/.test(x)).pop()||''; if(lab && !FREE.test(lab)) co=lab.charAt(0).toUpperCase()+lab.slice(1); }
+  if(!co && /company page|^@|hiring$/i.test(p.poster_role||'')) co=p.poster_name||'';
+  if(!co && p.co_key) co=p.co_key.charAt(0).toUpperCase()+p.co_key.slice(1);
+  co=co.split('\n')[0].replace(/[\s.,|–-]+$/,'').slice(0,60);
+  return {company:co, role};
+}
+
+/* a generated email is kept per card, so closing the window (back, outside click, Esc) never loses it (user, 2026-12-17) */
+const DRAFT_TTL=14*864e5;
+const draftKey=(t,i)=>t+'|'+i;
+function draftsAll(){ try{ return JSON.parse(localStorage.getItem('jh_cmp_drafts')||'{}'); }catch(e){ return {}; } }
+function draftSave(key,patch){ const all=draftsAll(); all[key]={...(all[key]||{}),...patch,t:Date.now()};
+  const keep=Object.keys(all).filter(k=>Date.now()-all[k].t<DRAFT_TTL).sort((a,b)=>all[b].t-all[a].t).slice(0,60), out={}; keep.forEach(k=>out[k]=all[k]);
+  try{ localStorage.setItem('jh_cmp_drafts',JSON.stringify(out)); }catch(e){} }
+function draftGet(key){ const d=draftsAll()[key]; return d&&Date.now()-d.t<DRAFT_TTL?d:null; }
+function draftClear(key){ const all=draftsAll(); delete all[key]; try{ localStorage.setItem('jh_cmp_drafts',JSON.stringify(all)); }catch(e){} }
+function saveCurrentDraft(){
+  if(!CMP||!CMP.type||CMP.type==='manual'||CMP.id===undefined) return;
+  const g=x=>document.getElementById(x), body=g('cmpBody').innerHTML, has=g('cmpSubject').value.trim()||g('cmpBody').innerText.trim();
+  if(!has) return;
+  draftSave(draftKey(CMP.type,CMP.id),{company:g('cmpCompany').value,role:g('cmpRole').value,link:g('cmpLink').value,type:g('cmpType').value,
+    name:g('cmpName').value,to:g('cmpTo').value,subject:g('cmpSubject').value,body:body,flags:g('cmpFlags').innerHTML,
+    flagsOn:g('cmpFlags').className.includes('show')}); }
+let _dTimer=null; const saveDraftSoon=()=>{ clearTimeout(_dTimer); _dTimer=setTimeout(saveCurrentDraft,400); };
+document.addEventListener('input',e=>{ if(e.target&&/^cmp(Company|Role|Link|Name|To|Subject|Body)$/.test(e.target.id||'')) saveDraftSoon(); });
+document.addEventListener('change',e=>{ if(e.target&&e.target.id==='cmpType') saveDraftSoon(); });
+
 async function openCompose(type,id,keep){
   if(!CMP_CFG){ try{ CMP_CFG=IS_STATIC?{}:await (await fetch('/api/compose/config')).json(); }catch(e){ CMP_CFG={}; } }
   const local=!!CMP_CFG.local, cloud=cloudReady();
@@ -10968,7 +11013,8 @@ async function openCompose(type,id,keep){
        context:[`${j.title} at ${j.company}`, j.location&&('Location: '+j.location), j.experience_req&&('Experience: '+j.experience_req), j.salary&&('Salary: '+j.salary), j.match_reason].filter(Boolean).join('\n')};
   } else if(type==='post'){ const p=allPosts.find(x=>String(x.id)===String(id)); if(!p) return;
     const isCo=/company page|^@|hiring$/i.test(p.poster_role||'') || /^[a-z0-9.-]+$/.test(p.poster_name||'');   // a company account, not a person
-    d={company:isCo?(p.poster_name||''):'',role:'',link:p.post_url,type:guessType(p.poster_role),name:isCo?'':firstName(p.poster_name),to:firstEmail(p.post_text),
+    const pf=postFacts(p);             // the company and role the post itself names (user, 2026-12-17: they were left empty)
+    d={company:pf.company||(isCo?(p.poster_name||''):''),role:pf.role,link:p.post_url,type:guessType(p.poster_role),name:isCo?'':firstName(p.poster_name),to:firstEmail(p.post_text),
        context:`Hiring post by ${p.poster_name||'someone'}${p.poster_role?' ('+p.poster_role+')':''} on ${p.source}:\n${p.post_text}`};
   } else { const s=allStartups.find(x=>String(x.key)===String(id)); if(!s) return;
     const dev=(s.roles&&s.roles.dev)||[], f=(s.founder_links||[])[0];
@@ -10984,6 +11030,14 @@ async function openCompose(type,id,keep){
   g('cmpModel').value=localStorage.getItem('jh_cmp_model')||CMP_CFG.model||'sonnet';
   g('cmpEffort').value=localStorage.getItem('jh_cmp_effort')||CMP_CFG.effort||'medium';
   applyComposeState(local,cloud);
+  const sv=type==='manual'?null:draftGet(draftKey(type,id));
+  if(sv){                              // the email you already generated / edited for this card comes back as it was
+    g('cmpCompany').value=sv.company||d.company||''; g('cmpRole').value=sv.role||d.role||''; g('cmpLink').value=sv.link||d.link||'';
+    if(sv.type) g('cmpType').value=sv.type; g('cmpName').value=sv.name||d.name||''; g('cmpTo').value=sv.to||d.to||'';
+    g('cmpSubject').value=sv.subject||''; g('cmpBody').innerHTML=sv.body||'';
+    g('cmpFlags').innerHTML=sv.flags||''; g('cmpFlags').className=sv.flagsOn?'cmp-flags show':'cmp-flags';
+    g('cmpGen').textContent='✨ Generate again'; g('cmpGenStatus').textContent='Restored the email you already wrote for this. Edit it, or generate again.';
+  } else { g('cmpGen').textContent='✨ Generate'; g('cmpGenStatus').textContent='Uses your ColdEmail rules; researches the company first (1–2 min).'; }
   checkRepeat();
   g('cmp').classList.add('open');
   (d.to?g('cmpName'):g('cmpTo')).focus();
@@ -11001,7 +11055,7 @@ function applyComposeState(local,cloud){
   g('cmpSend').disabled=g('cmpDraft').disabled=!((local&&CMP_CFG.can_send)||cloud);
   g('cmpAttach').disabled=!(CMP_CFG.resume||cloud);
 }
-function closeCompose(){ document.getElementById('cmp').classList.remove('open'); }
+function closeCompose(){ saveCurrentDraft(); document.getElementById('cmp').classList.remove('open'); }
 document.addEventListener('keydown',e=>{ if(e.key==='Escape' && document.getElementById('cmp').classList.contains('open')) closeCompose(); });
 function checkRepeat(){
   const to=document.getElementById('cmpTo').value.trim().toLowerCase(), w=document.getElementById('cmpWarn');
@@ -11013,6 +11067,7 @@ function checkRepeat(){
 }
 async function generateEmail(){
   const g=x=>document.getElementById(x), btn=g('cmpGen'), st=g('cmpGenStatus');
+  const gkey=CMP.type&&CMP.type!=='manual'?draftKey(CMP.type,CMP.id):null, sameCard=()=>!gkey||(CMP.type&&draftKey(CMP.type,CMP.id)===gkey);
   btn.disabled=true; const t0=Date.now(); btn.textContent='✨ Writing…';
   const tick=IS_STATIC?null:setInterval(()=>{ st.textContent=`Researching the company and writing… ${Math.round((Date.now()-t0)/1000)} s`; },1000);
   if(IS_STATIC) st.textContent='Starting a GitHub Actions run…';
@@ -11023,14 +11078,19 @@ async function generateEmail(){
       ? await cloudCall('generate', body, s=>{ st.textContent=`Running on GitHub Actions… ${s} s (usually 2–3 min)`; })
       : await (await fetch('/api/compose/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
     if(!d.ok){ st.textContent='⚠️ '+(d.error||'failed'); return; }
-    g('cmpSubject').value=d.subject||''; g('cmpBody').innerHTML=d.body_html||'';
-    if(!g('cmpCompany').value && d.company) g('cmpCompany').value=d.company;
-    if(!g('cmpRole').value && d.role) g('cmpRole').value=d.role;
-    const fl=g('cmpFlags');
+    let flagsHtml='';
     if((d.flags||[]).length || (d.sources||[]).length){
-      fl.innerHTML=(d.flags.length?'<b>Before you send</b><ul>'+d.flags.map(f=>`<li>${esc(f)}</li>`).join('')+'</ul>':'')+
-        (d.sources.length?'<div style="margin-top:4px">Sources: '+d.sources.map((u,i)=>`<a href="${esc(u)}" target="_blank" rel="noopener">${i+1}</a>`).join(' · ')+'</div>':'');
-      fl.className='cmp-flags show';
+      flagsHtml=((d.flags||[]).length?'<b>Before you send</b><ul>'+d.flags.map(f=>`<li>${esc(f)}</li>`).join('')+'</ul>':'')+
+        ((d.sources||[]).length?'<div style="margin-top:4px">Sources: '+d.sources.map((u,i)=>`<a href="${esc(u)}" target="_blank" rel="noopener">${i+1}</a>`).join(' · ')+'</div>':'');
+    }
+    if(gkey) draftSave(gkey,{company:body.company||d.company||'',role:body.role||d.role||'',link:body.job_link,type:body.recipient_type,name:body.first_name,
+      to:body.to,subject:d.subject||'',body:d.body_html||'',flags:flagsHtml,flagsOn:!!flagsHtml});     // kept even if the window was closed meanwhile
+    if(sameCard()){
+      g('cmpSubject').value=d.subject||''; g('cmpBody').innerHTML=d.body_html||'';
+      if(!g('cmpCompany').value && d.company) g('cmpCompany').value=d.company;
+      if(!g('cmpRole').value && d.role) g('cmpRole').value=d.role;
+      const fl=g('cmpFlags'); fl.innerHTML=flagsHtml; fl.className=flagsHtml?'cmp-flags show':'cmp-flags';
+      saveCurrentDraft();
     }
     st.textContent=`Done in ${Math.round((Date.now()-t0)/1000)} s with ${d.model||''} ${d.effort?'('+d.effort+')':''}. Edit anything before sending.`;
   }catch(e){ st.textContent='⚠️ '+e; }
@@ -11061,6 +11121,7 @@ async function sendEmail(mode,confirmRepeat){
     if(d.repeat){ g('cmpSend').disabled=g('cmpDraft').disabled=false;
       if(confirm(d.error+'. Send again?')) return sendEmail(mode,true); st.textContent='Not sent.'; return; }
     if(!d.ok){ st.textContent='⚠️ '+(d.error||'failed'); g('cmpSend').disabled=g('cmpDraft').disabled=false; return; }
+    if(CMP.type&&CMP.type!=='manual') draftClear(draftKey(CMP.type,CMP.id));
     st.textContent = d.mode==='sent' ? `✅ Sent to ${payload.to}` : '✅ Saved in your Gmail Drafts';
     await loadOutreach();
     if(CMP.type==='post') await loadPosts(); else if(CMP.type==='startup') await loadStartups(); else renderJobs();
