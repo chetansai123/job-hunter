@@ -10814,14 +10814,14 @@ function syncLocal(){
   for(const k in marks) m[k]=[marks[k], ts[k]||1];                        // marks from before sync existed count as oldest
   for(const k in ts) if(k[0]==='u') m[k]=[del.has(k.slice(1))?'deleted':'kept', ts[k]];
   for(const u of del) if(!m['u'+u]) m['u'+u]=['deleted',1];
-  return {v:1, m, o:_lsj('jh_outreach',[]), r:_lsj('jh_recruiters',{})};
+  return {v:1, m, o:_lsj('jh_outreach',[]), r:_lsj('jh_recruiters',{}), e:_lsj('jh_cmp_drafts',{})};
 }
 function syncWriteLocal(st){
   const marks={}, ts={}, del=[];
   for(const k in st.m){ const [s,t]=st.m[k]; ts[k]=t; if(k[0]==='u'){ if(s==='deleted') del.push(k.slice(1)); } else marks[k]=s; }
   localStorage.setItem('jh_marks',JSON.stringify(marks)); localStorage.setItem('jh_mark_ts',JSON.stringify(ts));
   localStorage.setItem('jh_deleted_urls',JSON.stringify(del)); localStorage.setItem('jh_outreach',JSON.stringify(st.o));
-  localStorage.setItem('jh_recruiters',JSON.stringify(st.r));
+  localStorage.setItem('jh_recruiters',JSON.stringify(st.r)); localStorage.setItem('jh_cmp_drafts',JSON.stringify(st.e||{}));
 }
 const _oid=e=>[e.ref_type,e.ref_id,e.to_email,e.mode,e.at].join('|');
 function syncMerge(a,b){
@@ -10830,9 +10830,11 @@ function syncMerge(a,b){
   o.sort((x,y)=>String(y.at||'').localeCompare(String(x.at||'')));
   const r={}, cut=Date.now()-REC_TTL;
   for(const src of [a.r||{},b.r||{}]) for(const k in src){ const v=src[k]; if(v && (v.t||0)>cut && (!r[k] || v.t>r[k].t)) r[k]=v; }
-  return {v:1, m, o:o.slice(0,2000), r};
+  const e={}, ecut=Date.now()-DRAFT_TTL;      // email drafts: the newest edit of each card wins; a cleared one stays cleared (gone)
+  for(const src of [a.e||{},b.e||{}]) for(const k in src){ const v=src[k]; if(v && (v.t||0)>ecut && (!e[k] || v.t>e[k].t)) e[k]=v; }
+  return {v:1, m, o:o.slice(0,2000), r, e};
 }
-function syncSig(st){ return JSON.stringify([Object.keys(st.m).sort().map(k=>[k,st.m[k]]), st.o.map(_oid), Object.keys(st.r).sort().map(k=>[k,st.r[k].t])]); }
+function syncSig(st){ return JSON.stringify([Object.keys(st.m).sort().map(k=>[k,st.m[k]]), st.o.map(_oid), Object.keys(st.r).sort().map(k=>[k,st.r[k].t]), Object.keys(st.e||{}).sort().map(k=>[k,st.e[k].t])]); }
 async function _gz(s){ if(!window.CompressionStream) return null;
   return _b64(new Uint8Array(await new Response(new Blob([s]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer())); }
 async function _gunz(b){ return await new Response(new Blob([_unb64(b)]).stream().pipeThrough(new DecompressionStream('gzip'))).text(); }
@@ -10853,19 +10855,20 @@ async function syncRead(){                             // → the shared state, 
   return obj.z ? JSON.parse(await _gunz(obj.z)) : obj;
 }
 function syncDelta(remote,st){                         // what this browser has that the shared copy doesn't (yet)
-  const d={v:1,m:{},o:[],r:{}}, rm=remote.m||{}, rr=remote.r||{};
+  const d={v:1,m:{},o:[],r:{},e:{}}, rm=remote.m||{}, rr=remote.r||{}, re_=remote.e||{};
   for(const k in st.m) if(!rm[k] || st.m[k][1]>rm[k][1]) d.m[k]=st.m[k];
   const ids=new Set((remote.o||[]).map(_oid)), full=(remote.o||[]).length>=2000, oldest=full?String(remote.o[remote.o.length-1].at||''):'';
   for(const e of st.o) if(!ids.has(_oid(e)) && !(full && String(e.at||'')<=oldest)) d.o.push(e);
   for(const k in st.r) if(!rr[k] || st.r[k].t>rr[k].t) d.r[k]=st.r[k];
+  for(const k in (st.e||{})) if(!re_[k] || st.e[k].t>re_[k].t) d.e[k]=st.e[k];
   return d;
 }
-const syncCount=d=>Object.keys(d.m).length+d.o.length+Object.keys(d.r).length;
+const syncCount=d=>Object.keys(d.m).length+d.o.length+Object.keys(d.r).length+Object.keys(d.e||{}).length;
 async function syncEncode(d){ let z=null; try{ z=await _gz(JSON.stringify(d)); }catch(e){}
   return await ckEnc(z?{z}:d, localStorage.getItem('jh_compose_key')); }
 function syncSplit(d){
-  const items=[...Object.keys(d.m).map(k=>['m',k]),...d.o.map((e,i)=>['o',i]),...Object.keys(d.r).map(k=>['r',k])], h=Math.ceil(items.length/2);
-  const mk=part=>{ const x={v:1,m:{},o:[],r:{}}; for(const [t,k] of part){ if(t==='m') x.m[k]=d.m[k]; else if(t==='o') x.o.push(d.o[k]); else x.r[k]=d.r[k]; } return x; };
+  const items=[...Object.keys(d.m).map(k=>['m',k]),...d.o.map((e,i)=>['o',i]),...Object.keys(d.r).map(k=>['r',k]),...Object.keys(d.e||{}).map(k=>['e',k])], h=Math.ceil(items.length/2);
+  const mk=part=>{ const x={v:1,m:{},o:[],r:{},e:{}}; for(const [t,k] of part){ if(t==='m') x.m[k]=d.m[k]; else if(t==='o') x.o.push(d.o[k]); else if(t==='e') x.e[k]=d.e[k]; else x.r[k]=d.r[k]; } return x; };
   return [mk(items.slice(0,h)), mk(items.slice(h))];
 }
 async function syncPush(d){                            // one encrypted batch → the "Dashboard sync" workflow merges it in
@@ -10881,7 +10884,7 @@ async function syncNow(){
   if(SYNC.busy){ SYNC.again=true; return; }
   SYNC.busy=true; syncBadge();
   try{
-    const remote=(await syncRead()) || {v:1,m:{},o:[],r:{}};
+    const remote=(await syncRead()) || {v:1,m:{},o:[],r:{},e:{}};
     const local=syncLocal(), merged=syncMerge(remote,local), sig=syncSig(merged);   // no await from here to the local write,
     const changedHere=sig!==syncSig(local); if(changedHere) syncWriteLocal(merged);  // so a click can't be lost in between
     if(changedHere) await syncRedraw();
@@ -10987,9 +10990,10 @@ const draftKey=(t,i)=>t+'|'+i;
 function draftsAll(){ try{ return JSON.parse(localStorage.getItem('jh_cmp_drafts')||'{}'); }catch(e){ return {}; } }
 function draftSave(key,patch){ const all=draftsAll(); all[key]={...(all[key]||{}),...patch,t:Date.now()};
   const keep=Object.keys(all).filter(k=>Date.now()-all[k].t<DRAFT_TTL).sort((a,b)=>all[b].t-all[a].t).slice(0,60), out={}; keep.forEach(k=>out[k]=all[k]);
-  try{ localStorage.setItem('jh_cmp_drafts',JSON.stringify(out)); }catch(e){} }
-function draftGet(key){ const d=draftsAll()[key]; return d&&Date.now()-d.t<DRAFT_TTL?d:null; }
-function draftClear(key){ const all=draftsAll(); delete all[key]; try{ localStorage.setItem('jh_cmp_drafts',JSON.stringify(all)); }catch(e){} }
+  try{ localStorage.setItem('jh_cmp_drafts',JSON.stringify(out)); }catch(e){}
+  if(window.__jhSyncSoon) window.__jhSyncSoon(); }       // so the same email is there on your phone and every other browser
+function draftGet(key){ const d=draftsAll()[key]; return d&&!d.gone&&Date.now()-d.t<DRAFT_TTL?d:null; }
+function draftClear(key){ const all=draftsAll(); all[key]={gone:true,t:Date.now()}; try{ localStorage.setItem('jh_cmp_drafts',JSON.stringify(all)); }catch(e){} if(window.__jhSyncSoon) window.__jhSyncSoon(); }
 function saveCurrentDraft(){
   if(!CMP||!CMP.type||CMP.type==='manual'||CMP.id===undefined) return;
   const g=x=>document.getElementById(x), body=g('cmpBody').innerHTML, has=g('cmpSubject').value.trim()||g('cmpBody').innerText.trim();
@@ -11696,7 +11700,12 @@ def sync_merge(a: dict, b: dict) -> dict:
         for k, v in src.items():
             if v and (v.get("t") or 0) > cut and (k not in r or v["t"] > r[k]["t"]):
                 r[k] = v
-    return {"v": 1, "m": m, "o": o[:2000], "r": r}
+    e, ecut = {}, (time.time() - 14 * 86400) * 1000          # cold-email drafts: newest edit of each card wins (a cleared one stays cleared)
+    for src in (a.get("e") or {}, b.get("e") or {}):
+        for k, v in src.items():
+            if v and (v.get("t") or 0) > ecut and (k not in e or v["t"] > e[k]["t"]):
+                e[k] = v
+    return {"v": 1, "m": m, "o": o[:2000], "r": r, "e": e}
 
 
 INBOX_PATH = "inbox/posts.json"         # on the `compose` branch; hiring posts you saved (bookmarklet) or the Mac found
@@ -11858,7 +11867,7 @@ def sync_store_run() -> int:
         try:
             req = urllib.request.Request(api, data=json.dumps(body).encode(), method="PUT", headers={**H, "Content-Type": "application/json"})
             urllib.request.urlopen(req, timeout=30).close()
-            print(f"stored: {len(merged['m'])} marks, {len(merged['o'])} emails, {len(merged['r'])} recruiter results")
+            print(f"stored: {len(merged['m'])} marks, {len(merged['o'])} emails, {len(merged['r'])} recruiter results, {len(merged.get('e') or {})} email drafts")
             return 0
         except urllib.error.HTTPError as e:
             print(f"write race ({e.code}), retrying"); time.sleep(2 + attempt * 2)
