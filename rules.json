@@ -242,8 +242,8 @@
   ]
  },
  "locations": {
-  "_note": "Any city in India is fine, plus remote-India and remote-worldwide/APAC roles open to India. No city whitelist.",
-  "allow_any_india_location": true,
+  "_note": "On-site and hybrid roles must be in a target city. Remote roles must be open to India.",
+  "onsite_cities": ["Hyderabad", "Bengaluru", "Bangalore", "Pune"],
   "allow_remote_india": true,
   "allow_remote_worldwide_india_eligible": true,
   "allow_remote_apac_india_eligible": true,
@@ -508,7 +508,12 @@
  },
  "excluded_companies": [
   "Oracle",
-  "AllowFi"
+  "AllowFi",
+  "Amazon",
+  "Razorpay",
+  "FactSet",
+  "Postman",
+  "Tether"
  ],
  "excluded_platforms": [
   "upwork.com",
@@ -518,29 +523,29 @@
   "freelancer.com"
  ],
  "staffing_filter": {
-  "_note": "Staffing / recruitment / consultancy agencies re-post other companies' jobs. Always rejected. IT-services companies (TCS, Infosys, Wipro, Accenture ...) are ALLOWED. Contract and contract-to-hire roles from the hiring company itself are welcome (2026-11-29); C2C / bench / 'our client' agency posts stay blocked.",
-  "it_services_allowed": [
+  "_note": "Exclude staffing agencies and named employers whose primary business is consulting, outsourcing or custom delivery for clients. Direct contracts at product employers may still qualify.",
+  "it_services_excluded": [
    "tata consultancy",
    "tcs",
    "infosys",
    "wipro",
    "capgemini",
    "accenture",
-   "hcl",
+   "hcltech",
+   "hcl technologies",
    "cognizant",
    "tech mahindra",
    "deloitte",
    "ltimindtree",
-   "lti ",
+   "lti",
    "mindtree",
    "mphasis",
    "persistent systems",
    "hexaware",
    "genpact",
-   "ibm",
    "kpmg",
    "pwc",
-   "ey ",
+   "ey",
    "ernst",
    "thoughtworks",
    "epam",
@@ -550,7 +555,17 @@
    "coforge",
    "birlasoft",
    "cyient",
-   "nagarro"
+   "nagarro",
+   "chimera technologies",
+   "cloudester",
+   "systango",
+   "techcarrot",
+   "concord usa",
+   "oxydata",
+   "exl",
+   "ncircle tech",
+   "bot consulting",
+   "metayb"
   ],
   "company_name_patterns": [
    "staffing",
@@ -660,11 +675,15 @@
    "weekday"
   ]
  },
+ "startup_filters": {
+  "exclude_companies": ["Informa"],
+  "wrong_employer_postings": ["https://ketto.keka.com/careers/jobdetails/144167"]
+ },
  "freshness": {
   "priority_days": 14,
   "max_age_days": 40,
-  "remote_max_age_days": 90,
-  "_note": "max_age_days for on-site / India roles; remote roles (worldwide / APAC / India-remote) stay open for months, so a still-live remote posting is kept up to remote_max_age_days (2026-12-02)."
+  "remote_max_age_days": 40,
+  "_note": "Prefer roles posted within 14 days. Display roles no more than 40 days old, including remote roles."
  },
  "ats_boards": {
   "_note": "Verified live public job-board tokens (checked against the ATS APIs). More are auto-discovered from every scan and stored in the ats_boards table.",

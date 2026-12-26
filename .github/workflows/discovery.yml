@@ -17,7 +17,7 @@ on:
       mode:
         description: 'Scan mode'
         type: choice
-        options: [light, full, discovery, posts]
+        options: [light, full, discovery, posts, startups]
         default: full
 
 permissions:
@@ -58,7 +58,11 @@ jobs:
       - name: Restore the database from the data branch
         run: |
           if git fetch --depth=1 origin data 2>/dev/null; then
-            git show origin/data:jobs.db > jobs.db                        # must succeed — never scan from an empty DB
+            if git cat-file -e origin/data:jobs.db.gz; then
+              git show origin/data:jobs.db.gz | gzip -dc > jobs.db
+            else
+              git show origin/data:jobs.db > jobs.db
+            fi
             [ "$(stat -c %s jobs.db)" -gt 100000 ] || { echo "restored jobs.db is suspiciously small — aborting"; exit 1; }
           else
             echo "no data branch yet — starting empty"
@@ -66,18 +70,20 @@ jobs:
           ls -la jobs.db 2>/dev/null || true
 
       - name: Install Playwright browser (full scans only)
-        if: env.MODE != 'light' && env.MODE != 'posts'
+        if: env.MODE != 'light' && env.MODE != 'posts' && env.MODE != 'startups'
         run: |
           pip install --quiet playwright
           playwright install --with-deps chromium
 
       - name: Cache firecrawl-local
+        if: env.MODE != 'startups'
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/firecrawl-local
           key: firecrawl-local-0.1.0-${{ runner.os }}
 
       - name: Start firecrawl-local (free page reader using the runner's Chrome; search stays off — that part is paid cloud only)
+        if: env.MODE != 'startups'
         continue-on-error: true          # a failure here only means the few JavaScript-heavy sources return nothing this run
         run: |
           if ! command -v firecrawl-local >/dev/null; then
@@ -97,7 +103,11 @@ jobs:
         timeout-minutes: 50            # a slow scan stops here, so the steps below still save what it found
         run: |
           pip install --quiet cryptography || true
-          python -u job_hunter.py --scan --mode "$MODE"
+          if [ "$MODE" = startups ]; then
+            python -u job_hunter.py --startups
+          else
+            python -u job_hunter.py --scan --mode "$MODE"
+          fi
 
       - name: Publish database to the data branch
         if: (success() || failure()) && (steps.scan.outcome == 'success' || steps.scan.outcome == 'failure')   # also after a timed-out scan
@@ -105,15 +115,15 @@ jobs:
           [ -f jobs.db ] || exit 0
           [ "$(stat -c %s jobs.db)" -gt 100000 ] || { echo "jobs.db too small — not publishing"; exit 1; }
           python -c "import sqlite3,sys; r=sqlite3.connect('jobs.db').execute('pragma integrity_check').fetchone()[0]; print('db', r); sys.exit(r!='ok')"
-          rm -rf /tmp/pub && mkdir /tmp/pub && cp jobs.db /tmp/pub/
+          rm -rf /tmp/pub && mkdir /tmp/pub && gzip -c jobs.db > /tmp/pub/jobs.db.gz
           cd /tmp/pub
           git init -q -b data
           git config user.name  "job-hunter[bot]"
           git config user.email "job-hunter[bot]@users.noreply.github.com"
-          git add jobs.db
+          git add jobs.db.gz
           git commit -q -m "jobs.db $(date -u +%FT%TZ) (${MODE})"
           git push -q --force "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data
-          echo "published $(du -h jobs.db | cut -f1)"
+          echo "published $(du -h jobs.db.gz | cut -f1)"
 
       - name: Build the dashboard and publish it to the site branch (GitHub Pages serves it)
         if: (success() || failure()) && (steps.scan.outcome == 'success' || steps.scan.outcome == 'failure')

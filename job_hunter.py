@@ -880,7 +880,7 @@ _NEGATIVE_TITLE = [
     "snowflake", "sitecore", "dynamics 365", "pega", "appian", "outsystems", "mulesoft", "servicenow developer",
 ]
 _SOFT_NEG = {"customer", "marketing", "growth", "content", "creative", "solutions", "implementation", "consultant", "support",
-             "account", "quality", "infrastructure", "ecosystem", "technical services", "freelance", "reviewer",
+             "account", "quality", "ecosystem", "technical services", "freelance", "reviewer",
              "writer", "trainer", "tutor", "architect", "integration engineer", "deployment engineer", "field engineer"}
 
 
@@ -898,14 +898,27 @@ def title_relevant(title: str, combined: str = "", rules: dict | None = None) ->
 
 def is_staffing_company(company: str, rules: dict) -> str | None:
     c = (company or "").lower()
-    if any(a in c for a in rules.get("staffing_filter", {}).get("it_services_allowed", [])):
-        return None                      # IT-services majors are allowed (they hire for themselves)
     for pat in rules.get("staffing_filter", {}).get("company_name_patterns", []):
         if pat.lower() in c:
             return pat
     for name in rules.get("staffing_filter", {}).get("company_names", []):      # well-known staffing firms by name
         if _has(name.lower(), c):
             return name
+    return None
+
+
+def employer_exclusion(company: str, url: str, rules: dict) -> str | None:
+    labels = ((company or "").lower(), _netloc(url), company_identity(company, url))
+    for key, names in (
+        ("Excluded company", rules.get("excluded_companies", [])),
+        ("IT services / consulting employer", rules.get("staffing_filter", {}).get("it_services_excluded", [])),
+    ):
+        for name in names:
+            term = name.lower().strip()
+            if term and any(_has(term, label) or _company_key(term) == label for label in labels):
+                return f"{key}: {name}"
+    if is_staffing_company(company, rules):
+        return "Staffing/recruitment agency"
     return None
 
 
@@ -982,6 +995,12 @@ def location_ok(loc: str, rules: dict, jd: str | None = None) -> tuple[bool, str
             return False, f"'{loc}' but the JD never says worldwide or India (country-restricted remote)"
         return False, f"Location '{loc}' unspecified and JD never mentions India"
     return False, f"Location not India-eligible: {loc}"
+
+
+def target_job_location(location: str, rules: dict, confirmed_remote: str) -> bool:
+    cities = rules.get("locations", {}).get("onsite_cities") or []
+    return not cities or confirmed_remote in {"india", "apac", "worldwide"} or any(
+        _has(city.lower(), (location or "").lower()) for city in cities)
 
 
 _REGION = r"(?:us|usa|u\.s\.a?\.?|united states|canada|uk|united kingdom|europe|european union|eu|emea|americas|north america|latam|latin america)"
@@ -1190,19 +1209,21 @@ _TARGET_TITLE = re.compile(
     r"software|(?<![a-z])(?:sde|swe|sdet|mern|mean|ui|web)(?![a-z])|full[\s-]*stack|front[\s-]*end|back[\s-]*end|react|node|"
     r"javascript|typescript|next\.?js|python|fast\s?api|programmer|(?:application|app|api|product|founding)s?[\s-]+(?:developer|engineer|engr)|"
     r"^\W*(?:(?:junior|jr\.?|associate)\s+)?(?:developer|engineer)(?:\s+(?:i{1,2}|[12]))?\W*$", re.I)
+_NON_PRODUCT_ROLE = re.compile(
+    r"\b(?:infrastructure|practitioner|bpa|business process automation|spring[\s-]*(?:boot|board)|"
+    r"model(?:l)?ing and simulation|adobe analytics|devops|site reliability|github actions?|jenkins|smart contracts?)\b", re.I)
 
 
 def passes_hard_filters(title: str, company: str, url: str, body: str, rules: dict) -> tuple[bool, str]:
-    t, c, u, b = (title or "").lower(), (company or "").lower(), (url or "").lower(), (body or "").lower()
+    t, u, b = (title or "").lower(), (url or "").lower(), (body or "").lower()
 
-    for excl in rules.get("excluded_companies", []):
-        if _has(excl.lower(), c):
-            return False, f"Excluded company: {excl}"
+    if reason := employer_exclusion(company, url, rules):
+        return False, reason
     for plat in rules.get("excluded_platforms", []):
         if plat.lower() in u:
             return False, f"Excluded platform: {plat}"
-    if is_staffing_company(company, rules):
-        return False, "Staffing/recruitment agency"
+    if role := _NON_PRODUCT_ROLE.search(t):
+        return False, f"Wrong discipline or stack in title: {role.group(0)}"
     for kw in rules.get("experience", {}).get("reject_title_keywords", []):
         if kw.strip().lower().rstrip(".") in ("senior", "sr"):
             continue                       # "Senior … (3+ years)" qualifies under rule 4: decided on the JD's years
@@ -1484,6 +1505,11 @@ def self_check(rules: dict) -> list[str]:
                 rejected, why = _deletememory_blocks(c), "role already deleted"
             elif c["kind"] == "samecompany":
                 rejected, why = company_identity(*c["a"]) == company_identity(*c["b"]), "same company"
+                c = dict(c, expect="reject" if c["expect"] == "same" else "keep")
+            elif c["kind"] == "sameposting":
+                jobs = [{"company": row["company"], "title": row["title"], "direct_apply_url": row["url"]}
+                        for row in (c["a"], c["b"])]
+                rejected, why = len(collapse_duplicates(jobs)) == 1, "merged as the same posting"
                 c = dict(c, expect="reject" if c["expect"] == "same" else "keep")
             else:
                 why = post_role_problem(c["text"]) or post_link_problem(c["text"])
@@ -1806,6 +1832,8 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
     floor = rules.get("compensation", {}).get("india_min_lpa", 15)
     if lpa is not None and lpa < floor:
         return False, f"Salary {lpa:g} LPA < {floor} LPA", {}
+    if not target_job_location(location, rules, remote_scope(location, jd, rules)):
+        return False, "Outside the target cities and no India-eligible remote option", {}
 
     return True, "ok", {
         "exp": _fmt_exp([max(req, key=lambda s: s[0])] if req else stmts), "salary": snip, "core": core, "tier": tier, "wrong": wrong,
@@ -1872,6 +1900,12 @@ def insert_job(conn: sqlite3.Connection, job: dict) -> bool:
         return False
     if conn.execute("SELECT id FROM jobs WHERE job_hash=?", (h,)).fetchone():
         return False
+    pk = posting_key(nu)
+    if pk.startswith("zoho:"):
+        requisition = pk.split(":", 1)[1]
+        mirrors = conn.execute("SELECT direct_apply_url FROM jobs WHERE direct_apply_url LIKE ?", (f"%/{requisition}%",))
+        if any(posting_key(row[0]) == pk for row in mirrors):
+            return False
     if _DELETED_KEYS and any(k in _DELETED_KEYS for k in _alias_keys(job)):
         # You deleted this role (or this very link). Remember the link too, so it is never judged again.
         conn.execute("INSERT OR IGNORE INTO seen_jobs (url, first_seen) VALUES (?,?)", (nu, now_utc()))
@@ -3712,9 +3746,9 @@ _FEED_HEADLINE = re.compile(r"hiring solutions|client coordinator|consulting|hel
                             r"placement|staffing|consultanc|manpower|recruitment (?:agency|services|firm)|opportunit(?:y|ies) (?:hub|for)|"
                             r"career guidance|freelance(?:r| platform)|hiring updates|off[- ]campus|referral (?:group|community)", re.I)
 def _feed_or_agency(who: str, rules: dict) -> bool:
-    """Job-feed / staffing author? IT-services majors (TCS, Infosys, Accenture…) are allowed: they hire for themselves (rule 8)."""
+    """Reject job feeds, staffing accounts and authors at excluded employers."""
     w = (who or "").lower()
-    if not w or any(a in w for a in rules.get("staffing_filter", {}).get("it_services_allowed", [])):
+    if not w:
         return False
     if _FEED_HEADLINE.search(w):
         return True
@@ -3722,10 +3756,10 @@ def _feed_or_agency(who: str, rules: dict) -> bool:
     # "recruiter" is their job title, and in-house recruiters are exactly who we want (bug found 2026-12-06)
     emp = re.split(r"\s(?:at|@)\s|\s@|@", w, maxsplit=1)
     if len(emp) == 2:
-        return bool(is_staffing_company(emp[1].split("|")[0].strip(), rules))
+        return bool(employer_exclusion(emp[1].split("|")[0].strip(), "", rules))
     if re.search(r"recruit|talent|\bhr\b|human resources|people", w) and not re.search(r"recruitment|staffing|placement|consult", w):
         return False                                    # a bare job title ("Technical Recruiter | Hiring for startups")
-    return bool(is_staffing_company(w, rules))
+    return bool(employer_exclusion(w, "", rules))
 
 
 _SEEKER_TEXT = re.compile(r"refer me|can anyone refer|my resume|available for hire|for hire\b|open to work|#opentowork|available immediately|looking for (?:my next|a new|new) (?:role|opportunit|position|job)|"
@@ -4121,8 +4155,7 @@ def _vet_post_strict(p: dict, rules: dict) -> tuple[bool, str]:
     if why:
         return False, why
     _org_role = (p.get("_tr_org") or "") + " " + (p.get("poster_role") or "")
-    if re.search(r"teamware|\bstaffing\b|\bconsultancy\b|manpower|talent solutions|hr solutions|recruitment", _org_role, re.I) \
-            and not any(a in _org_role.lower() for a in rules.get("staffing_filter", {}).get("it_services_allowed", [])):
+    if re.search(r"teamware|\bstaffing\b|\bconsultancy\b|manpower|talent solutions|hr solutions|recruitment", _org_role, re.I):
         return False, "staffing / recruitment agency"
     domains = [m.group(0).split("@")[1].split(".")[0] for m in _MAIL_ANY.finditer(low)]
     for who in (p.get("_tr_org"), p.get("poster_name"), p.get("poster_role"), *domains):
@@ -6765,7 +6798,7 @@ def page_place(html: str) -> dict:
     return out
 
 
-def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
+def verify_candidate(job: dict, rules: dict, *, require_source_date: bool = False) -> tuple[dict | None, str]:
     """Open the job, make sure it is still active, read the FULL JD, find the best apply link,
     then apply every rule. Returns (job, 'ok') or (None, reason)."""
     url = job["direct_apply_url"]
@@ -6981,7 +7014,7 @@ def verify_candidate(job: dict, rules: dict) -> tuple[dict | None, str]:
     if not opened and board_url:                                 # company page has no date → the board's own listing date
         opened = (job.get("posted_date", "") or job.get("date", ""))[:10] if src == "linkedin_jobs" else \
             posting_date(board_url, job.get("posted_date", ""), src)
-    if not opened and _FIRST_SEEN.get(job.get("_nu") or norm_url(url)):    # first appeared on a board we already watched
+    if not opened and not require_source_date and _FIRST_SEEN.get(job.get("_nu") or norm_url(url)):
         opened = _FIRST_SEEN[job.get("_nu") or norm_url(url)]
     max_days = _max_age(rules, job.get("location", ""))
     if not opened:
@@ -7202,22 +7235,33 @@ def collapse_duplicates(jobs: list[dict]) -> list[dict]:
     """Rule 12: one card per opening. The same company + title showing up twice (the same requisition on two of the
     company's career sites, or the same role posted once per city) becomes ONE listing with the cities combined and the
     other apply links kept under `also`. Display only: nothing is deleted, so a later run never loses a job."""
-    def tkey(t: str) -> str:
-        return re.sub(r"[^a-z0-9]+", " ", (t or "").lower()).strip()
     rank = {"direct": 0, "email": 1}
-    order = sorted(jobs, key=lambda j: (rank.get(j.get("link_type") or "direct", 2), -(j.get("match_score") or 0), j.get("id") or 0))
+    order = sorted(jobs, key=lambda j: (j.get("status") not in ("applied", "saved"),
+                                         rank.get(j.get("link_type") or "direct", 2), -(j.get("match_score") or 0), j.get("id") or 0))
     groups: dict[tuple, dict] = {}
+    postings: dict[str, dict] = {}
     out: list[dict] = []
     for j in order:
         j = {**j, "company": display_name(j.get("company") or "")}
         k = (company_identity(j.get("company") or "", j.get("direct_apply_url") or ""), role_title_key(j.get("title") or ""))
-        if not k[0] or not k[1]:
-            out.append(j); continue
-        if k not in groups:
-            j = dict(j); j["also"] = []
-            groups[k] = j; out.append(j); continue
-        g = groups[k]
-        g["also"].append({"url": j.get("direct_apply_url") or "", "location": j.get("location") or "", "id": j.get("id")})
+        pk = posting_key(j.get("direct_apply_url") or "")
+        g = postings.get(pk) or groups.get(k)
+        if g is None:
+            g = j
+            g["also"] = []
+            out.append(g)
+        if pk:
+            postings[pk] = g
+        if all(k):
+            groups[k] = g
+        if g is j:
+            continue
+        g["also"].append({"url": j.get("direct_apply_url") or "", "location": j.get("location") or "",
+                          "id": j.get("id"), "role_keys": role_keys(j)})
+        previous = json.loads(g.get("prev_urls") or "[]") + json.loads(j.get("prev_urls") or "[]")
+        if j.get("board_url"):
+            previous.append(j["board_url"])
+        g["prev_urls"] = json.dumps(list(dict.fromkeys(previous)))
         def city(x: str) -> str:
             c = re.sub(r"^(?:in|ind|india)\s+", "", x.split(",")[0].strip().lower())
             return {"bengaluru": "bangalore", "gurugram": "gurgaon", "bombay": "mumbai", "pune city": "pune"}.get(c, c)
@@ -7510,7 +7554,8 @@ def find_email_monid(p: dict) -> dict:
 # ═══════════════════════════════════════════════════════════════════════════
 
 _COMPANY_ALIASES = {"aws": "amazon", "amazonwebservices": "amazon", "amazonwebservicesaws": "amazon", "amazonlab126": "amazon",
-                    "lab126": "amazon", "amazondevelopmentcentre": "amazon", "amazondevelopmentcenter": "amazon"}
+                    "lab126": "amazon", "amazondevelopmentcentre": "amazon", "amazondevelopmentcenter": "amazon",
+                    "shurutech": "shuru", "tetheroperations": "tether"}
 
 
 def _company_key(name: str) -> str:
@@ -8063,21 +8108,64 @@ def startups_for_dashboard(conn, with_status: bool = False) -> list:
     """Visible startups, newest-added first, with only the roles that pass your filters. `added` = first time we saw it."""
     rules = load_rules()
     out = []
-    for r in conn.execute("SELECT key, funded_on, data, score, status, created_at FROM startups "
-                          "ORDER BY created_at DESC, score DESC LIMIT 8000"):
+    seen = set()
+    for r in conn.execute("SELECT key, name, funded_on, data, score, status, created_at FROM startups "
+                          "ORDER BY (status IN ('saved', 'contacted')) DESC, funded_on DESC, created_at DESC, score DESC LIMIT 8000"):
         d = json.loads(r["data"])
-        if not startup_visible(d, r["funded_on"], rules):
+        funded_on = corrected_funding_date(d, r["funded_on"])
+        if not startup_visible(d, funded_on, rules):
             continue
         roles = dict(d.get("roles") or {})
         roles["dev"] = startup_dev_roles(d, rules)
+        company = _company_key(r["name"])
+        openings = {posting_key(role["url"]) for role in roles["dev"]}
+        identities = {("company", company)} | {("opening", key) for key in openings}
+        if seen.intersection(identities):
+            continue
+        seen.update(identities)
+        funding_match = funded_startup_fits(d)
+        seed_round = d.get("seed_round") or {}
+        if is_seed_round(d.get("round", "")) and funded_on >= seed_round.get("funded_on", ""):
+            seed_round = {field: d.get(field, "") for field in ("amount", "round", "article")}
+            seed_round["funded_on"] = funded_on
         d.update({"roles": roles, "key": r["key"], "score": r["score"], "added": r["created_at"],
-                  "funded_recent": bool(r["funded_on"] and (days_ago(r["funded_on"]) or 999) <= 183)})
+                  "funded_on": funded_on, "funded_recent": funding_match and recent_funding(d, funded_on),
+                  "seed_round": seed_round if funding_match else {},
+                  "region_priority": startup_region_priority(d), "focus_team": 0 < startup_team_size(d) <= 35})
         if roles["dev"]:
             d["tech"] = True
         if with_status:
             d["status"] = r["status"]
         out.append(d)
+    out.sort(key=lambda startup: (startup["added"], startup["score"]), reverse=True)
     return out
+
+
+def jobs_for_dashboard(conn) -> list[dict]:
+    """Apply current rules to stored recommendations before building local or published cards."""
+    rules = load_rules()
+    floor = rules["compensation"]["india_min_lpa"]
+    jobs = []
+    for row in conn.execute("SELECT * FROM jobs WHERE link_type!='board' ORDER BY match_score DESC, id DESC"):
+        job = dict(row)
+        if job["status"] == "new":
+            title, company, url = job["title"], job["company"], job["direct_apply_url"]
+            if not passes_hard_filters(title, company, url, "", rules)[0]:
+                continue
+            if not _fresh_enough(job["posted_date"], rules, job["location"]):
+                continue
+            if not target_job_location(job["location"], rules, job.get("remote_scope", "")):
+                continue
+            annual, _ = parse_salary_lpa(job["salary"])
+            monthly, _ = monthly_salary_lpa(job["salary"], india=remote_scope(job["location"], "", rules) != "worldwide")
+            disclosed = [value for value in (annual, monthly) if value is not None]
+            if disclosed and max(disclosed) < floor:
+                continue
+            estimate = re.search(r"Typical SDE pay at .*?: ~(\d+(?:\.\d+)?) LPA", job["notes"] or "")
+            if not disclosed and estimate and float(estimate[1]) < SALARY_FLOOR_EST:
+                continue
+        jobs.append(job)
+    return collapse_duplicates(attach_li(conn, jobs))
 
 
 _POSTING_ID = [
@@ -8092,6 +8180,7 @@ _POSTING_ID = [
     (r"([a-z0-9-]+)\.recruitee\.com/o/([^/?#]+)", "rc"),
     (r"himalayas\.app/companies/([^/]+)/jobs/([^/?#]+)", "hm"),
     (r"([a-z0-9-]+)\.keka\.com/careers/jobdetails/(\d+)", "kk"),
+    (r"/jobs/careers/(\d{10,})(?=[/?#]|$)", "zoho"),
     (r"linkedin\.com/jobs/view/(?:[^/?#]*?-)?(\d{8,})", "li"),
     (r"([a-z0-9-]+)\.eightfold\.ai/careers/job/(\d+)", "ef"),
     (r"apply\.careers\.(microsoft)\.com/careers/job/(\d+)", "ef"),
@@ -8332,7 +8421,7 @@ def export_static(outdir: str) -> bool:
     """Write index.html + data.enc.json (+ vercel.json / robots.txt) to `outdir`."""
     password = os.environ.get("DASH_PASSWORD", "")      # empty → open (unencrypted) dashboard
     conn = get_db()
-    jobs = collapse_duplicates(attach_li(conn, [dict(r) for r in conn.execute("SELECT * FROM jobs WHERE link_type!='board' ORDER BY match_score DESC, id DESC")]))
+    jobs = jobs_for_dashboard(conn)
     posts = [dict(r) for r in conn.execute("SELECT * FROM posts ORDER BY id DESC")]
     for p in posts:                                   # hiring posts open to India-based remote people → also on the Remote tab
         p["remote_scope"] = post_scope(f"{p.get('location', '')}\n{p.get('post_text', '')}")
@@ -8752,9 +8841,9 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
     # 6. keep stored jobs honest: re-open the stalest ones (closed? filter changed? direct link now resolvable?)
     _stage("re-checking stored jobs")
     try:
-        if _kv_get("jobs_rejudged") != "v-2026-12-16-target-title":
+        if _kv_get("jobs_rejudged") != "v-2026-12-26-product-roles":
             revet_existing_jobs(rules, limit=100000, stale_hours=0)     # every stored job, once, with the new rules
-            _kv_set("jobs_rejudged", "v-2026-12-16-target-title")
+            _kv_set("jobs_rejudged", "v-2026-12-26-product-roles")
         else:
             revet_existing_jobs(rules, limit=60 if SCAN_MODE == "full" else 30, stale_hours=24)
         conn.commit()
@@ -8857,6 +8946,12 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
         conn.commit()
     except Exception as exc:
         print(f"  [!] re-vet failed: {exc}")
+    if not custom_urls:
+        try:
+            _stage("verifying startup openings")
+            recheck_startup_openings(rules)
+        except Exception as exc:
+            print(f"  [!] startup opening check failed: {exc}")
 
     total = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
     top = sorted(rejects.items(), key=lambda x: -x[1])[:8]
@@ -8887,6 +8982,8 @@ def _run_full_scan(custom_urls: list[str] | None) -> dict:
 #  open developer roles (direct ATS links), recent LinkedIn hiring posts, and e-mails published on its own site.
 # ═══════════════════════════════════════════════════════════════════════════
 _INC42_FEED = "https://inc42.com/tag/funding-galore/feed/"
+STARTUP_OPENING_DAYS = 60
+STARTUP_FUNDING_DAYS = 60
 STARTUP_ENRICH_PER_RUN = int(os.environ.get("STARTUP_ENRICH_PER_RUN", "120"))
 _TECH_SECTORS = re.compile(r"ai|saas|enterprise|fintech|software|developer|deeptech|edtech|healthtech|ecommerce|logistics|"
                            r"proptech|insurtech|mobility|gaming|media|martech|hrtech|legaltech|cyber|cloud|data|b2b", re.I)
@@ -8901,44 +8998,107 @@ def _skey(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
 
 
-def _inc42_funding_rows(max_days: int = 183) -> list[dict]:
+def funding_table_date(value: str) -> str:
+    value = value.strip(" *")
+    for fmt in ("%d %b %Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(value, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return ""
+
+
+@lru_cache(maxsize=1)
+def funding_date_corrections() -> dict:
+    """Source-backed repairs to dates that older scans replaced with a weekly report's date."""
+    path = BASE_DIR / "data" / "startup_funding_date_corrections.json"
+    rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    return {(row["name"], row["article"], row["stored"]): row["source_date"] for row in rows}
+
+
+def corrected_funding_date(startup: dict, funded_on: str) -> str:
+    key = (startup.get("name"), startup.get("article"), funded_on)
+    return funding_date_corrections().get(key, funded_on)
+
+
+def recent_funding(d: dict, funded_on: str, max_days: int = 183) -> bool:
+    age = days_ago(funded_on)
+    return bool(d.get("article") and age is not None and 0 <= age <= max_days)
+
+
+def is_seed_round(label: str) -> bool:
+    return bool(re.fullmatch(r"(?:pre[ -]?|late[ -])?seed(?:\+|[ -](?:round|extension|bridge|funding))?\**",
+                             (label or "").strip(), re.I))
+
+
+def startup_region_priority(startup: dict) -> int:
+    """Bengaluru/Hyderabad, India, then explicitly known overseas locations."""
+    where = f"{startup.get('hq', '')} {startup.get('country', '')}"
+    if re.search(r"\b(?:bengaluru|bangalore|hyderabad|secunderabad)\b", where, re.I):
+        return 0
+    if startup.get("source") == "Inc42 Funding Galore" or re.search(r"\bindia\b", where, re.I):
+        return 1
+    return 2 if startup.get("country") else 3
+
+
+def startup_team_size(startup: dict) -> int:
+    size = startup.get("size") or {}
+    value = size.get("count")
+    if isinstance(value, int) and value > 0:
+        return value
+    bracket = re.fullmatch(r"(\d[\d,]*)\s*[-–]\s*(\d[\d,]*)\s*(?:people|employees)?", size.get("range") or "", re.I)
+    return int(bracket[2].replace(",", "")) if bracket else 0
+
+
+def startup_opening_is_fresh(posted: str) -> bool:
+    age = days_ago(posted)
+    return age is not None and 0 <= age <= STARTUP_OPENING_DAYS
+
+
+def _inc42_funding_rows(max_days: int = 183, *, rescan: bool = False) -> list[dict]:
     """Every startup row from the weekly Funding Galore tables of the last `max_days`."""
     seen_articles = set(json.loads(_kv_get("inc42_articles") or "[]"))
     rows: list[dict] = []
     new_articles: list[str] = []
+    checked = set()
     for page in (1, 2):
         x = http_get_text(_INC42_FEED + (f"?paged={page}" if page > 1 else ""), 25, quiet=True)
         for link, pub in re.findall(r"<item>.*?<link>(.*?)</link>.*?<pubDate>(.*?)</pubDate>", x or "", re.S):
             link = link.strip()
             try:
-                d = datetime.strptime(pub.strip()[5:16], "%d %b %Y")
-            except ValueError:
+                d = email.utils.parsedate_to_datetime(pub.strip()).date()
+            except (TypeError, ValueError):
                 continue
-            if (datetime.now() - d).days > max_days or link in seen_articles:
+            age = days_ago(d.isoformat())
+            if age is None or age > max_days or link in checked or (link in seen_articles and not rescan):
                 continue
+            checked.add(link)
             art = http_get_text(link, 30, quiet=True)
             if not art or "<table" not in art:
                 continue
-            new_articles.append(link)
             table = art[art.find("<table"): art.find("</table>") + 8]
+            parsed_report = False
             for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", table, re.S):
                 c = [_txt(td) for td in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
                 if len(c) < 7 or not c[1] or c[1].lower() == "name":
                     continue
-                try:
-                    fd = datetime.strptime(c[0], "%d %b %Y").strftime("%Y-%m-%d")
-                except ValueError:
-                    fd = d.strftime("%Y-%m-%d")
-                if fd > datetime.now().strftime("%Y-%m-%d") or fd < (d - timedelta(days=30)).strftime("%Y-%m-%d"):
-                    fd = d.strftime("%Y-%m-%d")                       # typo in the source table (e.g. "2926") → report date
+                fd = funding_table_date(c[0])
+                if not fd:
+                    continue
+                parsed_report = True
+                age = days_ago(fd)
+                if age is None or not 0 <= age <= max_days:
+                    continue
                 dash = lambda v: "" if v in ("–", "-", "") else v
-                rows.append({"name": c[1], "funded_on": fd, "sector": c[2], "subsector": c[3], "model": c[4],
+                rows.append({"name": c[1], "funded_on": fd, "sector": c[2], "subsector": c[3], "model": c[4], "country": "India",
                              "amount": c[5].replace("*", "").strip(), "round": dash(c[6]), "investors": dash(c[7] if len(c) > 7 else ""),
                              "lead": dash(c[8] if len(c) > 8 else ""), "article": link, "source": "Inc42 Funding Galore"})
+            if parsed_report:
+                new_articles.append(link)
             time.sleep(0.6)
     if new_articles:
         _kv_set("inc42_articles", json.dumps(sorted(seen_articles | set(new_articles))))
-    print(f"[startups] {len(new_articles)} new weekly funding reports → {len(rows)} funded startups")
+    print(f"[startups] {len(new_articles)} weekly funding reports read → {len(rows)} funding entries")
     return rows
 
 
@@ -9000,7 +9160,7 @@ def _site_contacts(website: str, founders: list[str]) -> dict:
 # Startup-tab roles are judged on the title alone (no JD is read), so stacks the JD check would catch later are named here.
 _STARTUP_ROLE_BAD = re.compile(        # never a fit, whatever else the title says
     r"\b(?:embedded|firmware|hardware|robotics|vlsi|fpga|cad|model[- ]based|nc programmer|trainer|curriculum|tests?|testing|"
-    r"qa|sdet|automation|quality|rpa|support|sales|designer|analyst|new grad|intern(?:ship)?|trainee|fresher)\b", re.I)
+    r"qa|sdet|automation|quality|rpa|support|sales|designer|analyst|senior|sr|staff|lead|new grad|intern(?:ship)?|trainee|fresher)\b", re.I)
 _STARTUP_STACK_BAD = re.compile(       # another stack named in the title — fine only if your stack is named too ("MERN & Blockchain")
     r"\b(?:php|laravel|dot ?net|\.net|c#|java|spring|salesforce|sap|abap|flutter|android|ios|swift|kotlin|golang|go|ruby|rails|"
     r"django|wordpress|magento|drupal|frappe|erpnext|unity|unreal|c\+\+|adobe|servicenow|pega|mulesoft|boomi|mainframe|cobol|"
@@ -9014,6 +9174,8 @@ def startup_role_ok(title: str, company: str, url: str, loc: str, rules: dict) -
     a dev role in your stack, at most mid-level, in India / India-remote / worldwide or APAC remote."""
     if not title or not url or _STARTUP_ROLE_BAD.search(title):
         return False
+    if any(posting_key(url) == posting_key(other) for other in rules.get("startup_filters", {}).get("wrong_employer_postings", [])):
+        return False
     if _STARTUP_STACK_BAD.search(title) and not _STARTUP_STACK_OK.search(title):
         return False
     m = re.search(r"\b(\d{1,2})\s*\+?\s*(?:-\s*\d+\s*)?(?:yrs?|years?)\b", title, re.I)   # "EDI Developer - 5+yrs"
@@ -9025,9 +9187,127 @@ def startup_role_ok(title: str, company: str, url: str, loc: str, rules: dict) -
 
 
 def startup_dev_roles(d: dict, rules: dict) -> list:
-    """The startup's stored roles that still pass startup_role_ok (re-applied at export, so a rule change shows at once)."""
-    return [r for r in (d.get("roles") or {}).get("dev") or []
-            if startup_role_ok(r.get("title", ""), d.get("name", ""), r.get("url", ""), r.get("location", ""), rules)]
+    """Only recommend roles recently verified on the employer's board and against the full JD."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()
+    roles = {}
+    for role in (d.get("roles") or {}).get("dev") or []:
+        if role.get("verified_at", "") < cutoff:
+            continue
+        if not startup_role_ok(role["title"], d.get("name", ""), role["url"], role.get("location", ""), rules):
+            continue
+        posted = role.get("verified_posted", "")
+        where = role.get("verified_location") or role.get("location", "")
+        if not startup_opening_is_fresh(posted):
+            continue
+        if not target_job_location(where, rules, role.get("verified_scope", "")):
+            continue
+        roles.setdefault(posting_key(role["url"]), {**role, "location": where, "posted": posted})
+    return list(roles.values())
+
+
+def carry_startup_role_checks(old: dict, new: dict) -> dict:
+    """Keep check results when the same posting appears unchanged in a refreshed ATS listing."""
+    previous = {(r.get("url"), r.get("title"), r.get("location")): r for r in (old.get("dev") or [])}
+    for role in new.get("dev") or []:
+        latest = previous.get((role.get("url"), role.get("title"), role.get("location")), {})
+        role.update({k: latest[k] for k in ("attempted_at", "verified_at", "verified_posted", "verified_location",
+                                           "verified_scope", "verified_experience") if k in latest})
+    return new
+
+
+def recheck_startup_openings(rules: dict, limit: int = 32) -> int:
+    """Read a bounded batch of public ATS job descriptions, oldest checks first."""
+    conn = get_db()
+    rows = conn.execute("SELECT key, data FROM startups").fetchall()
+    conn.close()
+    startups = {row["key"]: json.loads(row["data"]) for row in rows}
+    opening_rules = {**rules, "freshness": {**rules.get("freshness", {}), "max_age_days": STARTUP_OPENING_DAYS,
+                                            "remote_max_age_days": STARTUP_OPENING_DAYS}}
+    pending = []
+    due = (datetime.now(timezone.utc) - timedelta(hours=20)).isoformat()
+    for key, startup in startups.items():
+        name, website = startup.get("name", ""), startup.get("website", "")
+        group = startup.get("roles") or {}
+        board = group.get("board", "")
+        if startup_employer_excluded(startup, rules) or startup_unrelated(startup) or not board_belongs(name, website, board):
+            continue
+        for role in group.get("dev") or []:
+            if role.get("attempted_at", "") >= due:
+                continue
+            if startup_role_ok(role["title"], name, role["url"], role.get("location", ""), rules):
+                pending.append((key, board, role))
+    pending.sort(key=lambda item: item[2].get("attempted_at", ""))
+    pending = pending[:limit]
+
+    def read_board(board):
+        kind, _, tenant = board.partition(":")
+        if kind in ("keka", "zoho"):
+            rows = keka_jobs(tenant) if kind == "keka" else zoho_jobs(tenant)
+        elif kind == "ashby":
+            data = http_get(f"https://api.ashbyhq.com/posting-api/job-board/{tenant}", timeout=15, quiet=True)
+            rows = [{"title": row.get("title", ""), "url": row.get("jobUrl") or row.get("applyUrl", ""),
+                     "location": (row.get("location") or "") + (" / Remote" if row.get("isRemote") else ""),
+                     "date": (row.get("publishedAt") or "")[:10],
+                     "jd": row.get("descriptionPlain") or _html_to_text(row.get("descriptionHtml") or "")}
+                    for row in data["jobs"] if row.get("isListed", True)] if isinstance(data, dict) and isinstance(data.get("jobs"), list) else None
+        else:
+            listing = _ats_postings(kind, tenant)
+            rows = ([{"title": title, "url": url, "location": loc, "date": _ATS_DATES.get(url, "")}
+                     for title, url, loc in listing] if listing is not None else None)
+        return board, None if rows is None else {posting_key(row["url"]): row for row in rows if row.get("url")}
+
+    def work(item):
+        key, board, role = item
+        kind = board.split(":", 1)[0]
+        url = role["url"]
+        checked = now_utc()
+        result = {"attempted_at": checked}
+        active = boards[board]
+        if active is None:
+            return key, role, result
+        identity = posting_key(url)
+        current = active.get(identity)
+        result.update(verified_at="", verified_posted="", verified_location="", verified_scope="")
+        if not current:
+            return key, role, result
+        title, location = current["title"], current["location"]
+        name = startups[key]["name"]
+        if not startup_role_ok(title, name, url, location, rules):
+            return key, role, result
+        posted = current["date"]
+        if posted and kind in ("ashby", "keka", "zoho"):
+            _POSTED_CACHE[url] = posted
+        candidate = _job(name, title, url, f"ats:{board}", rules, location=location, date=posted, jd_text=current.get("jd", ""))
+        try:
+            job, _ = verify_candidate(candidate, opening_rules, require_source_date=True)
+        except Exception:
+            return key, role, result
+        if job and job["link_type"] == "direct":
+            # Reject missing and ambiguous remote locations, even on ATS listings.
+            where = job.get("location", "")
+            if job.get("remote_scope") or (where and "remote" not in where.lower() and not _vague_remote(where)):
+                dates = [date for date in (job["posted_date"], role.get("posted"), role.get("verified_posted")) if days_ago(date) is not None]
+                original = min(dates, default="")
+                if startup_opening_is_fresh(original):
+                    result.update(verified_at=checked, verified_posted=original, verified_location=where,
+                                  verified_scope=job.get("remote_scope", ""), verified_experience=job.get("experience_req", ""))
+        return key, role, result
+
+    with ThreadPoolExecutor(8) as pool:
+        boards = dict(pool.map(read_board, dict.fromkeys(board for _, board, _ in pending)))
+        results = list(pool.map(work, pending))
+    changed = set()
+    for key, role, result in results:
+        role.update(result)
+        startups[key]["openings_checked_at"] = result["attempted_at"]
+        changed.add(key)
+    conn = get_db()
+    conn.executemany("UPDATE startups SET data=? WHERE key=?", [(json.dumps(startups[key]), key) for key in changed])
+    conn.commit()
+    conn.close()
+    verified = sum(bool(result.get("verified_at")) for _, _, result in results)
+    print(f"[startups] checked {len(results)} openings against the job description · {verified} passed")
+    return verified
 
 
 def _startup_roles(name: str, website: str, careers: str, rules: dict) -> dict:
@@ -9051,7 +9331,7 @@ def _startup_roles(name: str, website: str, careers: str, rules: dict) -> dict:
             continue
         dev = [{"title": t, "url": u, "location": loc, "posted": _ATS_DATES.get(u, "")} for t, u, loc in posts
                if startup_role_ok(t, name, u, loc, rules)
-               and not (_ATS_DATES.get(u) and (days_ago(_ATS_DATES[u]) or 0) > 365)]
+               and (not _ATS_DATES.get(u) or startup_opening_is_fresh(_ATS_DATES[u]))]
         conn = get_db()
         try:
             if kind in ("greenhouse", "lever", "ashby", "keka", "zoho"):
@@ -9075,7 +9355,7 @@ def _startup_score(d: dict) -> int:
                      or d.get("roles", {}).get("dev"))
     sc += 2 if d["tech"] else 0
     sc += 1 if re.search(r"seed|series a|series b|pre-series", d.get("round", ""), re.I) else 0
-    n = (d.get("size") or {}).get("count") or 0
+    n = startup_team_size(d)
     d["small"] = bool(n and n <= 50)
     d["tiny"] = bool(n and n < 30)
     sc += 2 if d["tiny"] else 1 if d["small"] else 0
@@ -9083,20 +9363,22 @@ def _startup_score(d: dict) -> int:
 
 
 def _enrich_startup(d: dict, rules: dict) -> dict:
-    prof = _inc42_profile(d["name"])
-    d.update({k: v for k, v in prof.items() if v})
+    if d.get("source") == "Inc42 Funding Galore":
+        prof = _inc42_profile(d["name"])
+        d.update({k: v for k, v in prof.items() if v})
     if not d.get("website"):
         found = _find_company_site(d["name"])
         if found:
             d["website"] = found[0]
     if d.get("website"):
         d.update(_site_contacts(d["website"], d.get("founders", [])))
-    d["roles"] = _startup_roles(d["name"], d.get("website", ""), d.get("careers", ""), rules)
+    fresh_roles = _startup_roles(d["name"], d.get("website", ""), d.get("careers", ""), rules)
+    d["roles"] = carry_startup_role_checks(d.get("roles") or {}, fresh_roles)
     d["hiring_posts"] = []
     if d.get("li_slug"):
         _li_register_company(d["li_slug"], d["name"])
         posts, _code = _li_company_page_posts(d["li_slug"])
-        if d["li_slug"] in _LI_SIZE:
+        if d["li_slug"] in _LI_SIZE and not (d.get("size") or {}).get("source"):
             d["size"] = _LI_SIZE[d["li_slug"]]
         for p in posts or []:
             if _HIRING_RE.search(p["text"][:600]) and re.search(r"engineer|developer|sde|full[\s-]?stack|front[\s-]?end|back[\s-]?end", p["text"], re.I):
@@ -9113,8 +9395,11 @@ def _enrich_startup(d: dict, rules: dict) -> dict:
     return d
 
 
-def collect_funded_startups(rules: dict) -> int:
-    rows = _inc42_funding_rows()
+def collect_funded_startups(rules: dict, *, refresh_recent: bool = False) -> int:
+    rows = _inc42_funding_rows(STARTUP_FUNDING_DAYS if refresh_recent else 183, rescan=refresh_recent)
+    path = BASE_DIR / "data" / "startup_recent_rounds.json"
+    sourced = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    rows += [row for row in sourced if recent_funding(row, row["funded_on"])]
     conn = get_db()
     if _kv_get("startups_enrich_version") != "2":          # Keka / Zoho Recruit added → re-check every startup once
         conn.execute("UPDATE startups SET enriched_at=''")
@@ -9124,19 +9409,37 @@ def collect_funded_startups(rules: dict) -> int:
         k = _skey(r["name"])
         if not k:
             continue
-        old = conn.execute("SELECT data FROM startups WHERE key=?", (k,)).fetchone()
-        if old:
-            d = json.loads(old["data"])
-            if r["funded_on"] > d.get("funded_on", ""):                   # newer round → update the funding facts
-                d.update(r)
-                conn.execute("UPDATE startups SET data=?, funded_on=?, enriched_at='' WHERE key=?", (json.dumps(d), r["funded_on"], k))
-        else:
+        old = conn.execute("SELECT funded_on, data FROM startups WHERE key=?", (k,)).fetchone()
+        if old is None:
             conn.execute("INSERT INTO startups (key, name, funded_on, data, created_at) VALUES (?,?,?,?,?)",
                          (k, r["name"], r["funded_on"], json.dumps(r), now_utc()))
+            continue
+        d = json.loads(old["data"])
+        previous = corrected_funding_date(d, old["funded_on"])
+        seed_round = d.get("seed_round") or {}
+        for entry, date in ((d, previous), (r, r["funded_on"])):
+            trusted = entry.get("source") != "Inc42 Funding Galore"
+            if is_seed_round(entry.get("round", "")) and (date > seed_round.get("funded_on", "")
+                    or (date == seed_round.get("funded_on", "") and trusted)):
+                seed_round = {field: entry.get(field, "") for field in ("amount", "round", "article")}
+                seed_round["funded_on"] = date
+        if r["funded_on"] > previous or (r["funded_on"] == previous and r.get("source") != "Inc42 Funding Galore"):
+            d.update(r)
+        elif r.get("source") != "Inc42 Funding Galore":
+            for field in ("hq", "country", "website", "size", "careers"):
+                if r.get(field):
+                    d[field] = r[field]
+        if seed_round:
+            d["seed_round"] = seed_round
+        funded_on = d.get("funded_on") or old["funded_on"]
+        updated = json.dumps(d)
+        if updated != old["data"]:
+            conn.execute("UPDATE startups SET data=?, funded_on=?, enriched_at=CASE WHEN funded_on!=? THEN '' ELSE enriched_at END WHERE key=?",
+                         (updated, funded_on, funded_on, k))
     conn.commit()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-    todo = conn.execute("SELECT key, data FROM startups WHERE (enriched_at='' OR enriched_at < ?) AND funded_on != '' ORDER BY (enriched_at='') DESC, funded_on DESC LIMIT ?",
-                        (cutoff, STARTUP_ENRICH_PER_RUN)).fetchall()
+    todo = conn.execute("SELECT key, data FROM startups WHERE (enriched_at='' OR enriched_at < ?) AND funded_on >= ? ORDER BY funded_on DESC",
+                        (cutoff, (datetime.now(timezone.utc) - timedelta(days=183)).date().isoformat())).fetchall()
     conn.close()
 
     def work(row):
@@ -9146,8 +9449,9 @@ def collect_funded_startups(rules: dict) -> int:
             print(f"  [startup ✗] {row['key']}: {exc}")
             return row["key"], None
 
-    with ThreadPoolExecutor(6) as ex:
-        results = list(ex.map(work, todo))
+    candidates = [r for r in todo if not startup_unrelated(json.loads(r["data"]))]
+    with ThreadPoolExecutor(8) as ex:
+        results = list(ex.map(work, candidates[:STARTUP_ENRICH_PER_RUN]))
     conn = get_db()
     for k, d in results:
         if d:
@@ -9524,7 +9828,7 @@ def _startup_from_board(name: str, website: str, source: str, info: dict, board:
         if not (u and title_relevant(t)) or sen.search(t):
             continue
         posted = _ATS_DATES.get(u, "")
-        if posted and (days_ago(posted) or 0) > 365:          # still listed but open > 1 year = evergreen / ghost posting
+        if posted and not startup_opening_is_fresh(posted):
             continue
         if not startup_role_ok(t, name, u, loc, rules):       # your stack + India / open-to-India remote only
             continue
@@ -9613,83 +9917,99 @@ def company_sde_salary(company: str) -> float | None:
     return v
 
 
-# Funded companies whose business is physical / non-software (user, 2026-12-07: "only remove the unrelated ones"):
-# chips, robots, drones, satellites, IoT devices, restaurants / food brands, EVs. Consumer apps, agritech marketplaces
-# etc. stay — they hire web developers.
-_NON_SOFTWARE = re.compile(r"semiconductor|robotic|aerial vehicle|drone|spacetech|aerospace|aviation|iot\b|internet of things|"
-                           r"\bqsr\b|f&b|food ?&? ?beverage|restaurant|cleantech|electric vehicle|\bev\b|materials", re.I)
+_NON_SOFTWARE = re.compile(
+    r"^advance[d]? hardware|^clean tech$|\b(?:d2c|house of brands|manufacturing|foodtech|bakery|"
+    r"cloud kitchen|pharmaceutical|healthcare devices|offline education|in.clinic healthcare|marketing agency)\b", re.I)
+_SOFTWARE_STARTUP = re.compile(
+    r"\b(?:saas|application layer|ai governance|marketplace|digital learning platform|online learning|"
+    r"developer tools|fintech|property listing|social networking platform|telemedicine|job portals)\b", re.I)
+_SOFTWARE_PRODUCT = re.compile(
+    r"\b(?:saas|software (?:product|platform|company)|(?:builds?|develops?|offers?|operates?) (?:an? |its own )?"
+    r"(?:[\w-]+ ){0,3}(?:software|app|digital platform|marketplace))\b", re.I)
 
 
 def startup_unrelated(d: dict) -> bool:
-    """Hide only when EVERYTHING points away from you: a non-software industry, no open role on its board, no
-    engineering hiring post — and no dev role found anywhere."""
-    sector = f"{d.get('sector', '')} {d.get('subsector', '')}"
-    roles = d.get("roles") or {}
-    if re.search(r"\bapps?\b|platform|software|saas|e-?commerce|marketplace", d.get("description", "") or "", re.I):
-        return False                                   # a hardware company that also runs an app / online store
-    return bool(_NON_SOFTWARE.search(sector) and not roles.get("dev") and not roles.get("total") and not d.get("hiring_posts"))
+    """Flag physical products, retail brands and other out-of-scope funding categories."""
+    return any(_NON_SOFTWARE.search(d.get(field) or "") for field in ("sector", "subsector"))
+
+
+def funded_startup_fits(d: dict) -> bool:
+    return bool(any(_SOFTWARE_STARTUP.search(d.get(field) or "") for field in ("sector", "subsector"))
+                or _SOFTWARE_PRODUCT.search(d.get("description") or ""))
+
+
+def startup_employer_excluded(d: dict, rules: dict) -> bool:
+    name = d.get("name", "")
+    return bool(employer_exclusion(name, d.get("website", ""), rules) or any(
+        _has(company.lower(), name.lower()) for company in rules.get("startup_filters", {}).get("exclude_companies", [])))
 
 
 def startup_visible(d: dict, funded_on: str, rules: dict | None = None) -> bool:
-    """User rule: show a startup only if it was funded in the last 6 months, OR it has a developer role that is OPEN RIGHT
-    NOW on its OWN job board (any location — founders can be cold-mailed). Roles are re-checked against the live board
-    every day; closed ones disappear. Big-company lists are not startups."""
+    """Require recent reported funding in a relevant domain, or a recently verified matching opening."""
+    rules = rules or load_rules()
     if d.get("source") == "layoffsandhires":
+        return False
+    if startup_employer_excluded(d, rules):
         return False
     if d.get("pay_est") is not None and d["pay_est"] < SALARY_FLOOR_EST:
         return False
     if startup_unrelated(d):
         return False
-    if funded_on and (days_ago(funded_on) or 999) <= 183:
+    if recent_funding(d, funded_on) and funded_startup_fits(d):
         return True
-    return bool(startup_dev_roles(d, rules or load_rules()))
+    return bool(startup_dev_roles(d, rules))
 
 
-def revalidate_startups(rules: dict) -> dict:
-    """One pass over every stored startup: drop roles from boards that aren't the company's own (VC portfolio boards),
-    drop postings older than 6 months, then delete startups that no longer meet the visibility rule."""
+def revalidate_startups(rules: dict, *, existing_boards_only: bool = False) -> dict:
+    """Refresh candidates on employer boards while retaining startup records for later scans."""
     conn = get_db()
     rows = conn.execute("SELECT key, name, funded_on, data FROM startups").fetchall()
     conn.close()
 
     def work(r):
         d = json.loads(r["data"])
-        if d.get("source") == "layoffsandhires":
+        if d.get("source") == "layoffsandhires" or startup_unrelated(d) or startup_employer_excluded(d, rules):
             return r["key"], None
+        old_roles = d.get("roles") or {}
         board = (d.get("roles") or {}).get("board", "")
-        if r["funded_on"]:
+        if r["funded_on"] and not existing_boards_only:
             if board or d.get("website"):
-                d["roles"] = _startup_roles(d["name"], d.get("website", ""), d.get("careers", ""), rules)
+                fresh_roles = _startup_roles(d["name"], d.get("website", ""), d.get("careers", ""), rules)
+                if fresh_roles["board"]:
+                    d["roles"] = carry_startup_role_checks(old_roles, fresh_roles)
         elif board:
             info = {"team": (d.get("size") or {}).get("count", ""), "about": d.get("description", ""), "yc": d.get("round", ""),
                     "locations": d.get("hq", ""), "yc_url": d.get("yc_url", "")}
             fresh = _startup_from_board(d["name"], d.get("website", ""), d.get("source", ""), info, board, rules)
             if not fresh:
                 return r["key"], None
+            fresh["roles"] = carry_startup_role_checks(old_roles, fresh["roles"])
             for k in ("emails", "profiles", "founders", "founder_links", "company_linkedin", "careers"):
                 if d.get(k):
                     fresh[k] = d[k]
-            d = fresh
-        if r["funded_on"] or re.search(r"india|bengaluru|bangalore|hyderabad|pune|mumbai|delhi|gurugram|noida|chennai", d.get("hq", "") or "", re.I):
+            if r["funded_on"]:
+                d["roles"] = fresh["roles"]
+            else:
+                d = fresh
+        elif existing_boards_only:
+            return r["key"], None
+        if not existing_boards_only and startup_region_priority(d) <= 1:
             d["pay_est"] = company_sde_salary(d["name"])
         d["score"] = _startup_score(d)
-        return r["key"], d if startup_visible(d, r["funded_on"], rules) else None
+        return r["key"], d
 
     with ThreadPoolExecutor(10) as ex:
         res = list(ex.map(work, rows))
     conn = get_db()
-    kept = removed = 0
+    refreshed = 0
     for k, d in res:
-        if d is None:
-            conn.execute("DELETE FROM startups WHERE key=?", (k,))
-            removed += 1
-        else:
+        if d is not None:
             conn.execute("UPDATE startups SET data=?, score=? WHERE key=?", (json.dumps(d), d["score"], k))
-            kept += 1
+            refreshed += 1
     conn.commit()
     conn.close()
-    print(f"[startups] re-validated: kept {kept}, removed {removed}")
-    return {"kept": kept, "removed": removed}
+    print(f"[startups] refreshed {refreshed} startup records")
+    return {"refreshed": refreshed}
 
 
 def _enrich_discovered(d: dict) -> dict:
@@ -9802,7 +10122,7 @@ def run_discovery(rules: dict) -> dict:
                 new_startups += 1
             elif sk:
                 old = json.loads(conn.execute("SELECT data FROM startups WHERE key=?", (sk,)).fetchone()["data"])
-                old["roles"] = su["roles"]
+                old["roles"] = carry_startup_role_checks(old.get("roles") or {}, su["roles"])
                 conn.execute("UPDATE startups SET data=?, score=? WHERE key=?", (json.dumps(old), _startup_score(old), sk))
         if board:
             _register_detected(conn, board, f"discovery:{src}")
@@ -9856,6 +10176,9 @@ _SYNC_TABLES = {"jobs": "job_hash", "posts": "post_hash", "startups": "key", "se
 def sync_from_cloud() -> dict:
     """Merge the GitHub-runner database into the local one. Your Applied / Saved / Rejected marks are never touched;
     jobs the cloud later rejected (closed, filter change) are removed from your 'new' list."""
+    import gzip
+    import io
+    import shutil
     import subprocess
     import tempfile
     try:
@@ -9864,14 +10187,25 @@ def sync_from_cloud() -> dict:
         r = subprocess.run(["git", "fetch", "--quiet", remote, "data"], cwd=str(BASE_DIR), capture_output=True, text=True, timeout=90)
         if r.returncode != 0:
             return {"ok": False, "error": (r.stderr or "git fetch failed").strip()[:200]}
-        blob = subprocess.run(["git", "show", f"{remote}/data:jobs.db"], cwd=str(BASE_DIR), capture_output=True, timeout=60)
+        blob = subprocess.run(["git", "show", "FETCH_HEAD:jobs.db.gz"], cwd=str(BASE_DIR), capture_output=True, timeout=60)
+        compressed = blob.returncode == 0
+        if not compressed:
+            blob = subprocess.run(["git", "show", "FETCH_HEAD:jobs.db"], cwd=str(BASE_DIR), capture_output=True, timeout=60)
         if blob.returncode != 0 or len(blob.stdout) < 1000:
             return {"ok": False, "error": "no cloud database on the data branch yet"}
     except Exception as exc:
         return {"ok": False, "error": str(exc)[:200]}
     tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-    tmp.write(blob.stdout)
-    tmp.close()
+    try:
+        with tmp:
+            if compressed:
+                with gzip.GzipFile(fileobj=io.BytesIO(blob.stdout)) as snapshot:
+                    shutil.copyfileobj(snapshot, tmp)
+            else:
+                tmp.write(blob.stdout)
+    except (OSError, EOFError) as exc:
+        os.unlink(tmp.name)
+        return {"ok": False, "error": f"could not restore cloud database: {exc}"[:200]}
     conn = get_db()
     added_jobs = added_posts = removed = 0
     try:
@@ -9888,6 +10222,15 @@ def sync_from_cloud() -> dict:
             if not cols:
                 continue
             cl = ",".join(cols)
+            if table == "startups" and {"key", "name", "funded_on", "data", "score", "enriched_at"} <= set(cols):
+                conn.execute(f"""INSERT INTO main.startups ({cl}) SELECT {cl} FROM cloud.startups WHERE 1
+                    ON CONFLICT(key) DO UPDATE SET name=excluded.name, funded_on=excluded.funded_on,
+                        data=excluded.data, score=excluded.score, enriched_at=excluded.enriched_at
+                    WHERE excluded.funded_on > startups.funded_on OR (
+                        excluded.funded_on = startups.funded_on AND
+                        max(excluded.enriched_at, coalesce(json_extract(excluded.data, '$.openings_checked_at'), '')) >
+                        max(startups.enriched_at, coalesce(json_extract(startups.data, '$.openings_checked_at'), '')))""")
+                continue
             conn.execute(f"INSERT OR IGNORE INTO main.{table} ({cl}) SELECT {cl} FROM cloud.{table}")
         # cloud removed these (closed / now fail a filter) → drop them from the local 'new' list
         if "rejected_urls" in cloud_tables:
@@ -10173,7 +10516,7 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
   <button class="tab active" id="tabJobs" onclick="switchTab('jobs')">💼 Jobs</button>
   <button class="tab" id="tabRemote" onclick="switchTab('remote')">🌍 Remote</button>
   <button class="tab" id="tabPosts" onclick="switchTab('posts')">📢 Posts (Founders & Recruiters)</button>
-  <button class="tab" id="tabStartups" onclick="switchTab('startups')">💰 Funded startups</button>
+  <button class="tab" id="tabStartups" onclick="switchTab('startups')">Startups</button>
 </div>
 
 <!-- ─── JOBS PANEL ────────────────────────────────────────────── -->
@@ -10298,25 +10641,34 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
     <input type="text" id="sq" placeholder="Search startup, sector, investor, city…" oninput="renderStartups()"/>
     <select id="sTech" onchange="renderStartups()">
       <option value="tech" selected>Tech startups</option>
+      <option value="focus">Teams of about 30 or fewer</option>
       <option value="tiny">👥 Tiny: under 30 people</option>
       <option value="small">👥 Small: 50 people or fewer</option>
       <option value="all">All sectors</option>
     </select>
     <select id="sKind" onchange="renderStartups()">
-      <option value="all" selected>Show all</option>
-      <option value="funded">💰 Funded in last 6 months</option>
-      <option value="active">🟢 Active openings for you</option>
-      <option value="both">💰+🟢 Funded and hiring</option>
+      <option value="seed60" selected>Seed or pre-seed · last 60 days</option>
+      <option value="funded60">Funding reported · last 60 days</option>
+      <option value="active">Verified openings · posted within 60 days</option>
+      <option value="both60">Funded and hiring · last 60 days</option>
+      <option value="funded">💰 Funding reported in last 6 months</option>
+      <option value="all">All funding leads and openings</option>
+    </select>
+    <select id="sRegion" onchange="renderStartups()">
+      <option value="all" selected>Worldwide</option>
+      <option value="cities">Bengaluru and Hyderabad</option>
+      <option value="india">India</option>
+      <option value="overseas">Outside India</option>
     </select>
     <select id="sStFilter" onchange="renderStartups()">
       <option value="all">All statuses</option>
-      <option value="new" selected>New (newest added first)</option>
+      <option value="new" selected>New</option>
       <option value="saved">Saved</option>
       <option value="contacted">Contacted</option>
       <option value="rejected">Hidden</option>
     </select>
   </div>
-  <div class="grid" id="startups"><div class="loader">Loading funded startups…</div></div>
+  <div class="grid" id="startups"><div class="loader">Loading startups…</div></div>
 </div>
 </div>
 
@@ -10457,46 +10809,59 @@ function addedBadge(d){ if(!d) return ''; const h=Math.max(0,Math.floor((Date.no
   return `<span class="badge" title="first found ${esc(String(d).slice(0,16).replace('T',' '))} UTC">🆕 ${h<1?'added just now':h<24?'added '+h+'h ago':n===1?'added yesterday':'added '+n+'d ago'}</span>`; }
 function renderStartups(){
   const q=(document.getElementById('sq').value||'').toLowerCase(), tech=document.getElementById('sTech').value,
-        kind=document.getElementById('sKind').value, st=document.getElementById('sStFilter').value;
+        kind=document.getElementById('sKind').value, region=document.getElementById('sRegion').value,
+        st=document.getElementById('sStFilter').value;
   const live=allStartups.filter(s=>s.status!=='rejected');      // "✗ Hide" removes a startup from the list and from the counts
-  const isFunded=s=>s.funded_recent!==undefined ? !!s.funded_recent : daysSince(s.funded_on)<=183;
-  const isActive=s=>(s.roles&&s.roles.dev||[]).length>0;
+  const inWindow=(date,max)=>{const age=daysSince(date); return age>=0 && age<=max;};
+  const isFunded=s=>s.funded_recent && inWindow(s.funded_on,183);
+  const isFunded60=s=>isFunded(s) && inWindow(s.funded_on,60);
+  const isSeed60=s=>s.seed_round?.article && inWindow(s.seed_round.funded_on,60);
+  const openings=s=>(s.roles?.dev||[]).filter(r=>inWindow(r.posted,60) && Date.now()-Date.parse(r.verified_at)<48*3600000);
+  const isActive=s=>openings(s).length>0;
+  const matchesRegion=s=>region==='all'||(region==='cities'&&s.region_priority===0)||
+        (region==='india'&&s.region_priority<=1)||(region==='overseas'&&s.region_priority===2);
   const f=allStartups.filter(s=>{
     if(s.status==='rejected' && st!=='rejected') return false;
     if(tech==='tech' && s.tech===false) return false;
+    if(tech==='focus' && !s.focus_team) return false;
     if(tech==='tiny' && !s.tiny) return false;
     if(tech==='small' && !s.small) return false;
+    if(!matchesRegion(s)) return false;
+    if(kind==='seed60' && !isSeed60(s)) return false;
+    if(kind==='funded60' && !isFunded60(s)) return false;
     if(kind==='funded' && !isFunded(s)) return false;
     if(kind==='active' && !isActive(s)) return false;
-    if(kind==='both' && !(isFunded(s) && isActive(s))) return false;
+    if(kind==='both60' && !(isFunded60(s) && isActive(s))) return false;
+    if(kind==='all' && !isFunded(s) && !isActive(s)) return false;
     if(st!=='all' && (s.status||'new')!==st) return false;
-    if(q){ const hay=[s.name,s.sector,s.subsector,s.investors,s.lead,s.hq,s.description,(s.founders||[]).join(' ')].join(' ').toLowerCase(); if(!hay.includes(q)) return false; }
+    if(q){ const hay=[s.name,s.sector,s.subsector,s.investors,s.lead,s.hq,s.country,s.description,(s.founders||[]).join(' ')].join(' ').toLowerCase(); if(!hay.includes(q)) return false; }
     return true;
   });
-  if(st==='new') f.sort(byNewest);
-  const week=live.filter(s=>daysSince(s.added)<=7).length;
+  const newest=s=>kind==='seed60'?s.seed_round?.funded_on:kind==='active'?openings(s).map(r=>r.posted).sort().at(-1):s.funded_on;
+  if(st==='new') f.sort((a,b)=>Number(!!b.focus_team)-Number(!!a.focus_team)||
+    (a.region_priority??3)-(b.region_priority??3)||String(newest(b)||'').localeCompare(String(newest(a)||''))||byNewest(a,b));
+  const regional=live.filter(matchesRegion);
   document.getElementById('stStats').innerHTML=`
-    <div class="stat"><div class="num">${live.length}</div><div class="lbl">Startups</div></div>
-    <div class="stat"><div class="num">${live.filter(isFunded).length}</div><div class="lbl">💰 Funded (6 months)</div></div>
-    <div class="stat"><div class="num">${live.filter(isActive).length}</div><div class="lbl">🟢 Active openings for you</div></div>
-    <div class="stat"><div class="num">${week}</div><div class="lbl">🆕 Added this week</div></div>
+    <div class="stat"><div class="num">${regional.filter(isSeed60).length}</div><div class="lbl">Seed or pre-seed · 60 days</div></div>
+    <div class="stat"><div class="num">${regional.filter(isFunded60).length}</div><div class="lbl">Funding reported · 60 days</div></div>
+    <div class="stat"><div class="num">${regional.filter(isActive).length}</div><div class="lbl">Verified openings · 60 days</div></div>
     <div class="stat"><div class="num">${f.length}</div><div class="lbl">Shown</div></div>`;
   const el=document.getElementById('startups');
-  if(!f.length){ el.innerHTML='<div class="post"><div class="sub">No startups match — they are enriched a batch at a time, more appear after each full scan.</div></div>'; return; }
+  if(!f.length){ el.innerHTML='<div class="post"><div class="sub">No startups match these filters.</div></div>'; return; }
   const link=(u,t)=>u?`<a class="view-btn" href="${esc(u)}" target="_blank" rel="noopener">${t} ↗</a>`:'';
-  const stPage=pageSlice('startups',f,[q,tech,kind,st].join('|'));
+  const stPage=pageSlice('startups',f,[q,tech,kind,region,st].join('|'));
   el.innerHTML=pagerHtml('startups',f.length,'renderStartups')+stPage.map(s=>{
-    const dev=(s.roles&&s.roles.dev)||[];
+    const dev=openings(s), round=kind==='seed60'?s.seed_round:s;
     const founders=(s.founder_links||[]).map(x=> x.url ? `<a href="${esc(x.url)}" target="_blank">${esc(x.name)} (LinkedIn)</a>` : `${esc(x.name)} <a href="${esc(x.search)}" target="_blank" style="opacity:.7">(search)</a>`).join(' · ');
     const team=(s.profiles||[]).filter(p=>p.role!=='Founder').slice(0,4).map(p=>`<a href="${esc(p.url)}" target="_blank">${esc(p.name||'profile')}</a>`).join(' · ');
     const emails=(s.emails||[]).map(e=>`<a href="mailto:${esc(e.email)}">${esc(e.email)}</a> <span class="badge" style="font-size:10px">${esc(e.type)}</span>`).join(' ');
     return `<div class="job">
   <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
     <div><div class="post-name">${esc(s.name)}</div>
-      <div class="sub">${esc([s.sector,s.subsector,s.model].filter(Boolean).join(' · '))}${s.hq?' · 📍 '+esc(s.hq):''}${s.founded?' · since '+esc(s.founded):''}</div></div>
+      <div class="sub">${esc([s.sector,s.subsector,s.model].filter(Boolean).join(' · '))}${s.hq||s.country?' · 📍 '+esc(s.hq||s.country):''}${s.founded?' · since '+esc(s.founded):''}</div></div>
     <div class="badges"><span class="badge score">⭐ ${s.score||0}/10</span>
-      ${s.funded_on?`<span class="badge direct">💰 ${esc(s.amount||'undisclosed')} ${esc(s.round||'')}</span><span class="badge">📅 ${esc(s.funded_on)}</span>`
-                   :`<span class="badge direct">${s.source==='yc'?'🟧 YC '+esc(s.round||''):esc(s.source||'startup')}</span>`}${s.size&&s.size.count?`<span class="badge" title="people on LinkedIn">👥 ${s.size.count}${s.size.range?' ('+esc(s.size.range)+')':''}</span>`:''}${addedBadge(s.added)}${statusBadge(s.status||'new')}${outreachBadge('startup',s.key)}</div>
+      ${round.funded_on?`<span class="badge direct">💰 ${esc(round.amount||'undisclosed')} ${esc(round.round||'')}</span><span class="badge">📅 ${esc(round.funded_on)}</span>`
+                   :`<span class="badge direct">${s.source==='yc'?'🟧 YC '+esc(s.round||''):esc(s.source||'startup')}</span>`}${s.size&&(s.size.count||s.size.range)?`<span class="badge" title="${esc(s.size.label||'Public profile estimate')}">👥 ${esc(s.size.range||s.size.count)}${s.size.source?' <a href="'+esc(s.size.source)+'" target="_blank" rel="noopener">source</a>':''}</span>`:''}${addedBadge(s.added)}${statusBadge(s.status||'new')}${outreachBadge('startup',s.key)}</div>
   </div>
   ${s.description?`<div class="reason">${esc(s.description.slice(0,260))}</div>`:''}
   <div class="meta">${s.investors?`<span>🏦 ${esc(s.investors)}</span>`:''}</div>
@@ -10506,11 +10871,11 @@ function renderStartups(){
     ${emails?`<span>✉ ${emails}</span>`:''}
     <span>🔎 <a href="${esc(s.recruiter_search||'')}" target="_blank">Find their recruiter / HR on LinkedIn</a></span>
   </div>
-  ${dev.length?`<div class="notes">🟢 Openings that fit your filters (${dev.length}${s.roles.total?` of ${s.roles.total} open`:''}): ${dev.map(r=>`<a href="${esc(r.url)}" target="_blank">${esc(r.title)}</a>${r.location?' ('+esc(r.location)+')':''}${r.posted?' <span style="opacity:.7">· posted '+esc(r.posted)+'</span>':''}`).join(' · ')}</div>`
-             : (s.roles&&s.roles.total?`<div class="notes">${s.roles.total} open roles on their careers board, none in your stack / location. Funded, so worth a cold email to the founder.</div>`:'')}
+  ${dev.length?`<div class="notes">🟢 Verified openings (${dev.length}): ${dev.map(r=>`<a href="${esc(r.url)}" target="_blank">${esc(r.title)}</a>${r.location?' ('+esc(r.location)+')':''} <span style="opacity:.7">· posted ${esc(r.posted)} · checked ${esc(r.verified_at.slice(0,10))}</span>`).join(' · ')}</div>`
+             : '<div class="notes">No verified matching opening.</div>'}
   ${(s.hiring_posts||[]).map(p=>`<div class="notes">📢 Hiring post ${esc(p.date||'')}: ${esc(p.text.slice(0,160))}… <a href="${esc(p.url)}" target="_blank">View ↗</a></div>`).join('')}
   <div class="actions">
-    ${link(s.careers,'Careers page')}${link(s.website,'Website')}${link(s.linkedin,'LinkedIn')}${link(s.inc42,'Profile')}${link(s.article,'Funding news')}
+    ${link(s.careers,'Careers page')}${link(s.website,'Website')}${link(s.linkedin,'LinkedIn')}${link(s.inc42,'Profile')}${link(round.article,'Funding news')}
     ${reachBtn('startup',s.key)}
     <button class="ok"   onclick="setStartupStatus('${esc(s.key)}','contacted')">✉ Contacted</button>
     <button class="warn" onclick="setStartupStatus('${esc(s.key)}','saved')">★ Save</button>
@@ -11992,10 +12357,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         if path == "/api/jobs":
             conn = get_db()
-            rows = conn.execute(
-                "SELECT * FROM jobs WHERE link_type!='board' ORDER BY match_score DESC, id DESC"
-            ).fetchall()
-            out = collapse_duplicates(attach_li(conn, [dict(r) for r in rows]))
+            out = jobs_for_dashboard(conn)
             conn.close()
             self._json(out)
             return
@@ -12136,7 +12498,7 @@ def main() -> None:
     parser.add_argument("--serve",      action="store_true", help="Start dashboard + discovery loop")
     parser.add_argument("--export-static", metavar="DIR", help="Write the encrypted static dashboard (for Vercel) to DIR and exit")
     parser.add_argument("--discover",   action="store_true", help="Run the daily discovery step now and exit")
-    parser.add_argument("--startups",   action="store_true", help="Collect + enrich funded startups and exit")
+    parser.add_argument("--startups",   action="store_true", help="Refresh recent funding and verify startup openings")
     parser.add_argument("--posts",      action="store_true", help="Pull + vet hiring posts only (LinkedIn via Apify) and exit")
     parser.add_argument("--gnews-local", action="store_true", help="(Mac) Google News LinkedIn posts → the cloud post inbox")
     parser.add_argument("--compose-run", metavar="OUT", help="(GitHub Actions) run one encrypted composer request, write the result to OUT")
@@ -12174,11 +12536,17 @@ def main() -> None:
         sys.exit(0 if export_static(args.export_static) else 1)
 
     if args.discover:
-        run_discovery(load_rules())
+        rules = load_rules()
+        run_discovery(rules)
+        recheck_startup_openings(rules)
         return
 
     if args.startups:
-        collect_funded_startups(load_rules())
+        rules = load_rules()
+        collect_funded_startups(rules, refresh_recent=True)
+        revalidate_startups(rules, existing_boards_only=True)
+        recheck_startup_openings(rules, limit=2000)
+        _kv_set("startups_revalidated_at", now_utc())
         return
 
     if args.posts:

@@ -2,6 +2,66 @@
  "_about": "Every mistake the user reports becomes a permanent test here. Each scan runs self_check() first: a case that the filters get wrong is printed as a failure in the scan log, so a later rule change can never quietly bring the mistake back. Add a case for every new complaint (expect 'reject'), plus a 'keep' case so the fix does not over-block.",
  "cases": [
   {
+   "reported": "2026-12-26",
+   "what": "Exclude Tether Operations Limited as an employer",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Full Stack Engineer",
+   "company": "Tether Operations Limited"
+  },
+  {
+   "reported": "2026-12-26",
+   "what": "The Capgemini Service SAS name must not bypass the services exclusion",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Front End Developer",
+   "company": "CAPGEMINI SERVICE SAS"
+  },
+  {
+   "reported": "2026-12-26",
+   "what": "British Telecommunications Software Engineering Practitioner",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Software Engineering Practitioner"
+  },
+  {
+   "reported": "2026-12-26",
+   "what": "Point72 Software Engineer, BPA",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Software Engineer, BPA"
+  },
+  {
+   "reported": "2026-12-26",
+   "what": "Infrastructure titles must not pass when they mention web technologies",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Software Engineer, Client Infrastructure (TypeScript)"
+  },
+  {
+   "reported": "2026-12-26",
+   "what": "Spring Boot in the title remains a mismatch even when JavaScript appears",
+   "kind": "jobtitle",
+   "expect": "reject",
+   "title": "Spring Boot Technical Specialist - JavaScript"
+  },
+  {
+   "reported": "2026-12-26",
+   "what": "Shuru's Zoho-hosted and branded URLs are the same requisition",
+   "kind": "sameposting",
+   "expect": "same",
+   "a": {"company": "Shuru", "title": "Full Stack Engineer", "url": "https://shurutech.zohorecruit.in/jobs/Careers/156977000029710369/Full-Stack-Engineer?source=CareerSite"},
+   "b": {"company": "Shurutech", "title": "Full Stack Engineer", "url": "https://jobs.shurutech.com/jobs/Careers/156977000029710369/Full-Stack-Engineer"}
+  },
+  {
+   "reported": "2026-12-26",
+   "what": "Frontend product development at a software company still qualifies",
+   "kind": "jobtitle",
+   "expect": "keep",
+   "title": "Software Development Engineer - Frontend",
+   "company": "Vegapay"
+  },
+  {
    "reported": "2026-12-11",
    "what": "Thinqzo: salary is monthly (Rs 15k-30k a month = 3.6 LPA)",
    "kind": "job",
