@@ -1511,6 +1511,9 @@ def self_check(rules: dict) -> list[str]:
                         for row in (c["a"], c["b"])]
                 rejected, why = len(collapse_duplicates(jobs)) == 1, "merged as the same posting"
                 c = dict(c, expect="reject" if c["expect"] == "same" else "keep")
+            elif c["kind"] == "startup_age":
+                date = (datetime.now(timezone.utc) - timedelta(days=c["age_days"])).date().isoformat()
+                rejected, why = not startup_opening_is_fresh(date), "outside the 60-day opening window"
             else:
                 why = post_role_problem(c["text"]) or post_link_problem(c["text"])
                 rejected = bool(why)
@@ -1765,6 +1768,8 @@ def analyze_jd(title: str, company: str, jd: str, rules: dict,
         return False, "Java full-stack role (Spring-based — not your stack)", {}
     if re.search(r"\bgolang\b|\(\s*go\b|\bgo\s*(?:&|/|\+|,|and\b|developer|engineer|lang\b|backend)|\b(?:in|with)\s+go\b", t):
         return False, "Go role (not your stack)", {}
+    if re.search(r"\bpython\s*[- ]*(?:→|to)\s*[- ]*go\b", b) and not js_title:
+        return False, "Role migrates Python services to Go", {}
     if not java_optional and re.search(r"\bjava\b", full) and re.search(r"\bspring\b|springboot|hibernate|\bj2ee\b|\bjsp\b|\bstruts\b|\bjpa\b", full):
         return False, "Java + Spring / Hibernate in the JD", {}
     if re.search(r"\bjava\b", t) and re.search(r"micro-?services?", full):
@@ -9043,11 +9048,11 @@ def startup_region_priority(startup: dict) -> int:
 
 def startup_team_size(startup: dict) -> int:
     size = startup.get("size") or {}
-    value = size.get("count")
-    if isinstance(value, int) and value > 0:
-        return value
     bracket = re.fullmatch(r"(\d[\d,]*)\s*[-–]\s*(\d[\d,]*)\s*(?:people|employees)?", size.get("range") or "", re.I)
-    return int(bracket[2].replace(",", "")) if bracket else 0
+    if bracket:
+        return int(bracket[2].replace(",", ""))
+    value = size.get("count")
+    return value if isinstance(value, int) and value > 0 else 0
 
 
 def startup_opening_is_fresh(posted: str) -> bool:
@@ -9174,7 +9179,7 @@ def startup_role_ok(title: str, company: str, url: str, loc: str, rules: dict) -
     a dev role in your stack, at most mid-level, in India / India-remote / worldwide or APAC remote."""
     if not title or not url or _STARTUP_ROLE_BAD.search(title):
         return False
-    if any(posting_key(url) == posting_key(other) for other in rules.get("startup_filters", {}).get("wrong_employer_postings", [])):
+    if any(posting_key(url) == posting_key(other) for other in rules.get("startup_filters", {}).get("excluded_postings", [])):
         return False
     if _STARTUP_STACK_BAD.search(title) and not _STARTUP_STACK_OK.search(title):
         return False
@@ -9396,7 +9401,8 @@ def _enrich_startup(d: dict, rules: dict) -> dict:
 
 
 def collect_funded_startups(rules: dict, *, refresh_recent: bool = False) -> int:
-    rows = _inc42_funding_rows(STARTUP_FUNDING_DAYS if refresh_recent else 183, rescan=refresh_recent)
+    history_days = STARTUP_FUNDING_DAYS if refresh_recent else 183
+    rows = _inc42_funding_rows(history_days, rescan=refresh_recent)
     path = BASE_DIR / "data" / "startup_recent_rounds.json"
     sourced = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
     rows += [row for row in sourced if recent_funding(row, row["funded_on"])]
@@ -9439,7 +9445,7 @@ def collect_funded_startups(rules: dict, *, refresh_recent: bool = False) -> int
     conn.commit()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
     todo = conn.execute("SELECT key, data FROM startups WHERE (enriched_at='' OR enriched_at < ?) AND funded_on >= ? ORDER BY funded_on DESC",
-                        (cutoff, (datetime.now(timezone.utc) - timedelta(days=183)).date().isoformat())).fetchall()
+                        (cutoff, (datetime.now(timezone.utc) - timedelta(days=history_days)).date().isoformat())).fetchall()
     conn.close()
 
     def work(row):

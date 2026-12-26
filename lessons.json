@@ -3,6 +3,30 @@
  "cases": [
   {
    "reported": "2026-12-26",
+   "what": "Startup openings older than 60 days stay out even if the board still lists them",
+   "kind": "startup_age",
+   "age_days": 61,
+   "expect": "reject"
+  },
+  {
+   "reported": "2026-12-26",
+   "what": "The 60th day still qualifies for a startup opening",
+   "kind": "startup_age",
+   "age_days": 60,
+   "expect": "keep"
+  },
+  {
+   "reported": "2026-12-26",
+   "what": "Sarvam API LLM infrastructure role is a Python to Go migration",
+   "kind": "job",
+   "expect": "reject",
+   "title": "Software Development Engineer 2, API Platform",
+   "company": "Sarvam",
+   "location": "Bengaluru, India",
+   "jd": "Responsibilities\nOwn the Python→Go rewrite, building Go services alongside the existing Python stack. Maintain model request routing, streaming and platform reliability.\nRequirements\n3+ years of production backend experience. Strong Python with FastAPI and working knowledge of Go."
+  },
+  {
+   "reported": "2026-12-26",
    "what": "Exclude Tether Operations Limited as an employer",
    "kind": "jobtitle",
    "expect": "reject",

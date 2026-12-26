@@ -682,7 +682,10 @@
  },
  "startup_filters": {
   "exclude_companies": ["Informa", "Smartsheet", "Kello"],
-  "wrong_employer_postings": ["https://ketto.keka.com/careers/jobdetails/144167"]
+  "excluded_postings": [
+   "https://ketto.keka.com/careers/jobdetails/144167",
+   "https://jobs.ashbyhq.com/sarvam/fd9ca9f7-c546-4264-acc6-ee4e58c0e693"
+  ]
  },
  "freshness": {
   "priority_days": 14,
