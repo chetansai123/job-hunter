@@ -565,7 +565,10 @@
    "exl",
    "ncircle tech",
    "bot consulting",
-   "metayb"
+   "metayb",
+   "koantek",
+   "softobiz",
+   "star knowledge"
   ],
   "company_name_patterns": [
    "staffing",
@@ -599,7 +602,9 @@
    "neogencode",
    "hiring so",
    "allyted",
-   "shenzyn"
+   "shenzyn",
+   "rareminds",
+   "rare minds"
   ],
   "body_phrases": [
    "our client",
@@ -676,7 +681,7 @@
   ]
  },
  "startup_filters": {
-  "exclude_companies": ["Informa"],
+  "exclude_companies": ["Informa", "Smartsheet", "Kello"],
   "wrong_employer_postings": ["https://ketto.keka.com/careers/jobdetails/144167"]
  },
  "freshness": {

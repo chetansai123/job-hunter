@@ -10184,13 +10184,15 @@ def sync_from_cloud() -> dict:
     try:
         remotes = subprocess.run(["git", "remote"], cwd=str(BASE_DIR), capture_output=True, text=True).stdout.split()
         remote = os.environ.get("SYNC_REMOTE") or ("live" if "live" in remotes else "origin")
-        r = subprocess.run(["git", "fetch", "--quiet", remote, "data"], cwd=str(BASE_DIR), capture_output=True, text=True, timeout=90)
+        ref = f"refs/remotes/{remote}/data"
+        r = subprocess.run(["git", "fetch", "--quiet", remote, f"+refs/heads/data:{ref}"], cwd=str(BASE_DIR),
+                           capture_output=True, text=True, timeout=90)
         if r.returncode != 0:
             return {"ok": False, "error": (r.stderr or "git fetch failed").strip()[:200]}
-        blob = subprocess.run(["git", "show", "FETCH_HEAD:jobs.db.gz"], cwd=str(BASE_DIR), capture_output=True, timeout=60)
+        blob = subprocess.run(["git", "show", f"{ref}:jobs.db.gz"], cwd=str(BASE_DIR), capture_output=True, timeout=60)
         compressed = blob.returncode == 0
         if not compressed:
-            blob = subprocess.run(["git", "show", "FETCH_HEAD:jobs.db"], cwd=str(BASE_DIR), capture_output=True, timeout=60)
+            blob = subprocess.run(["git", "show", f"{ref}:jobs.db"], cwd=str(BASE_DIR), capture_output=True, timeout=60)
         if blob.returncode != 0 or len(blob.stdout) < 1000:
             return {"ok": False, "error": "no cloud database on the data branch yet"}
     except Exception as exc:
