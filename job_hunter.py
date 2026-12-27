@@ -8137,6 +8137,10 @@ def startups_for_dashboard(conn, with_status: bool = False) -> list:
                   "funded_on": funded_on, "funded_recent": funding_match and recent_funding(d, funded_on),
                   "seed_round": seed_round if funding_match else {},
                   "region_priority": startup_region_priority(d), "focus_team": 0 < startup_team_size(d) <= 35})
+        product = startup_product_evidence(d)
+        if product:
+            d["description"] = product["description"]
+            d["product_source"] = product["source"]
         if roles["dev"]:
             d["tech"] = True
         if with_status:
@@ -9037,9 +9041,9 @@ def is_seed_round(label: str) -> bool:
 
 
 def startup_region_priority(startup: dict) -> int:
-    """Bengaluru/Hyderabad, India, then explicitly known overseas locations."""
+    """Target cities, India, then explicitly known overseas locations."""
     where = f"{startup.get('hq', '')} {startup.get('country', '')}"
-    if re.search(r"\b(?:bengaluru|bangalore|hyderabad|secunderabad)\b", where, re.I):
+    if re.search(r"\b(?:bengaluru|bangalore|hyderabad|secunderabad|pune)\b", where, re.I):
         return 0
     if startup.get("source") == "Inc42 Funding Galore" or re.search(r"\bindia\b", where, re.I):
         return 1
@@ -9939,8 +9943,22 @@ def startup_unrelated(d: dict) -> bool:
     return any(_NON_SOFTWARE.search(d.get(field) or "") for field in ("sector", "subsector"))
 
 
+@lru_cache(maxsize=1)
+def startup_product_sources() -> dict:
+    """Product evidence for companies whose funding-feed category is too broad."""
+    path = BASE_DIR / "data" / "startup_product_evidence.json"
+    rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    return {(_skey(row["name"]), _netloc(row["website"])): row for row in rows}
+
+
+def startup_product_evidence(d: dict) -> dict:
+    identity = (_skey(d.get("name", "")), _netloc(d.get("website", "")))
+    return startup_product_sources().get(identity, {})
+
+
 def funded_startup_fits(d: dict) -> bool:
-    return bool(any(_SOFTWARE_STARTUP.search(d.get(field) or "") for field in ("sector", "subsector"))
+    return bool(startup_product_evidence(d)
+                or any(_SOFTWARE_STARTUP.search(d.get(field) or "") for field in ("sector", "subsector"))
                 or _SOFTWARE_PRODUCT.search(d.get("description") or ""))
 
 
@@ -10647,35 +10665,35 @@ button.chip-btn{font-size:11px;padding:2px 9px;border-radius:999px;background:#2
   <div class="stats" id="stStats"></div>
   <div class="controls">
     <input type="text" id="sq" placeholder="Search startup, sector, investor, city…" oninput="renderStartups()"/>
-    <select id="sTech" onchange="renderStartups()">
-      <option value="tech" selected>Tech startups</option>
+    <select id="sTeam" aria-label="Team size" onchange="renderStartups()">
+      <option value="all" selected>Any team size</option>
       <option value="focus">Teams of about 30 or fewer</option>
       <option value="tiny">👥 Tiny: under 30 people</option>
       <option value="small">👥 Small: 50 people or fewer</option>
-      <option value="all">All sectors</option>
     </select>
-    <select id="sKind" onchange="renderStartups()">
-      <option value="seed60" selected>Seed or pre-seed · last 60 days</option>
+    <select id="sKind" aria-label="Startup category" onchange="renderStartups()">
+      <option value="all" selected>All eligible startups</option>
+      <option value="seed60">Seed or pre-seed · last 60 days</option>
       <option value="funded60">Funding reported · last 60 days</option>
       <option value="active">Verified openings · posted within 60 days</option>
       <option value="both60">Funded and hiring · last 60 days</option>
       <option value="funded">💰 Funding reported in last 6 months</option>
-      <option value="all">All funding leads and openings</option>
     </select>
-    <select id="sRegion" onchange="renderStartups()">
+    <select id="sRegion" aria-label="Startup region" onchange="renderStartups()">
       <option value="all" selected>Worldwide</option>
-      <option value="cities">Bengaluru and Hyderabad</option>
+      <option value="cities">Bengaluru, Hyderabad or Pune</option>
       <option value="india">India</option>
       <option value="overseas">Outside India</option>
     </select>
-    <select id="sStFilter" onchange="renderStartups()">
-      <option value="all">All statuses</option>
-      <option value="new" selected>New</option>
+    <select id="sStFilter" aria-label="Startup status" onchange="renderStartups()">
+      <option value="all" selected>All visible statuses</option>
+      <option value="new">New</option>
       <option value="saved">Saved</option>
       <option value="contacted">Contacted</option>
       <option value="rejected">Hidden</option>
     </select>
   </div>
+  <div class="sub" id="stOpeningSummary"></div>
   <div class="grid" id="startups"><div class="loader">Loading startups…</div></div>
 </div>
 </div>
@@ -10816,48 +10834,56 @@ function byNewest(a,b){ const x=addedAt(a), y=addedAt(b); return x<y?1:x>y?-1:0;
 function addedBadge(d){ if(!d) return ''; const h=Math.max(0,Math.floor((Date.now()-new Date(d).getTime())/3600000)), n=Math.floor(h/24);
   return `<span class="badge" title="first found ${esc(String(d).slice(0,16).replace('T',' '))} UTC">🆕 ${h<1?'added just now':h<24?'added '+h+'h ago':n===1?'added yesterday':'added '+n+'d ago'}</span>`; }
 function renderStartups(){
-  const q=(document.getElementById('sq').value||'').toLowerCase(), tech=document.getElementById('sTech').value,
+  const q=(document.getElementById('sq').value||'').trim().toLowerCase(), teamSize=document.getElementById('sTeam').value,
         kind=document.getElementById('sKind').value, region=document.getElementById('sRegion').value,
         st=document.getElementById('sStFilter').value;
-  const live=allStartups.filter(s=>s.status!=='rejected');      // "✗ Hide" removes a startup from the list and from the counts
-  const inWindow=(date,max)=>{const age=daysSince(date); return age>=0 && age<=max;};
+  const now=Date.now();
+  const inWindow=(date,max)=>{const age=Math.floor((now-Date.parse(date))/86400000); return age>=0 && age<=max;};
   const isFunded=s=>s.funded_recent && inWindow(s.funded_on,183);
   const isFunded60=s=>isFunded(s) && inWindow(s.funded_on,60);
   const isSeed60=s=>s.seed_round?.article && inWindow(s.seed_round.funded_on,60);
-  const openings=s=>(s.roles?.dev||[]).filter(r=>inWindow(r.posted,60) && Date.now()-Date.parse(r.verified_at)<48*3600000);
+  const openings=s=>(s.roles?.dev||[]).filter(r=>{
+    const elapsed=now-Date.parse(r.verified_at);
+    return inWindow(r.posted,60) && elapsed>=0 && elapsed<48*3600000;
+  });
   const isActive=s=>openings(s).length>0;
   const matchesRegion=s=>region==='all'||(region==='cities'&&s.region_priority===0)||
         (region==='india'&&s.region_priority<=1)||(region==='overseas'&&s.region_priority===2);
   const f=allStartups.filter(s=>{
     if(s.status==='rejected' && st!=='rejected') return false;
-    if(tech==='tech' && s.tech===false) return false;
-    if(tech==='focus' && !s.focus_team) return false;
-    if(tech==='tiny' && !s.tiny) return false;
-    if(tech==='small' && !s.small) return false;
+    if(teamSize==='focus' && !s.focus_team) return false;
+    if(teamSize==='tiny' && !s.tiny) return false;
+    if(teamSize==='small' && !s.small) return false;
     if(!matchesRegion(s)) return false;
     if(kind==='seed60' && !isSeed60(s)) return false;
     if(kind==='funded60' && !isFunded60(s)) return false;
     if(kind==='funded' && !isFunded(s)) return false;
     if(kind==='active' && !isActive(s)) return false;
     if(kind==='both60' && !(isFunded60(s) && isActive(s))) return false;
-    if(kind==='all' && !isFunded(s) && !isActive(s)) return false;
+    if(kind==='all' && !isSeed60(s) && !isFunded(s) && !isActive(s)) return false;
     if(st!=='all' && (s.status||'new')!==st) return false;
     if(q){ const hay=[s.name,s.sector,s.subsector,s.investors,s.lead,s.hq,s.country,s.description,(s.founders||[]).join(' ')].join(' ').toLowerCase(); if(!hay.includes(q)) return false; }
     return true;
   });
   const newest=s=>kind==='seed60'?s.seed_round?.funded_on:kind==='active'?openings(s).map(r=>r.posted).sort().at(-1):s.funded_on;
-  if(st==='new') f.sort((a,b)=>Number(!!b.focus_team)-Number(!!a.focus_team)||
+  f.sort((a,b)=>Number(!!b.focus_team)-Number(!!a.focus_team)||
     (a.region_priority??3)-(b.region_priority??3)||String(newest(b)||'').localeCompare(String(newest(a)||''))||byNewest(a,b));
-  const regional=live.filter(matchesRegion);
-  document.getElementById('stStats').innerHTML=`
-    <div class="stat"><div class="num">${regional.filter(isSeed60).length}</div><div class="lbl">Seed or pre-seed · 60 days</div></div>
-    <div class="stat"><div class="num">${regional.filter(isFunded60).length}</div><div class="lbl">Funding reported · 60 days</div></div>
-    <div class="stat"><div class="num">${regional.filter(isActive).length}</div><div class="lbl">Verified openings · 60 days</div></div>
-    <div class="stat"><div class="num">${f.length}</div><div class="lbl">Shown</div></div>`;
+  const counts=[0,0,0,0];
+  let hiring=0;
+  for(const startup of f){
+    counts[isSeed60(startup)?0:isFunded60(startup)?1:isFunded(startup)?2:3]++;
+    if(isActive(startup)) hiring++;
+  }
+  const stats=[['Matching startups', f.length], ['Seed or pre-seed · 60 days', counts[0]],
+    ['Other funding · 60 days', counts[1]], ['Funding · 61–183 days', counts[2]], ['Hiring only', counts[3]]];
+  document.getElementById('stStats').innerHTML=stats.map(([label,value])=>
+    `<div class="stat"><div class="num">${value}</div><div class="lbl">${label}</div></div>`).join('');
+  document.getElementById('stOpeningSummary').textContent=f.length?
+    `${hiring} of ${f.length} matching startups have a verified opening posted in the last 60 days.`:'';
   const el=document.getElementById('startups');
   if(!f.length){ el.innerHTML='<div class="post"><div class="sub">No startups match these filters.</div></div>'; return; }
   const link=(u,t)=>u?`<a class="view-btn" href="${esc(u)}" target="_blank" rel="noopener">${t} ↗</a>`:'';
-  const stPage=pageSlice('startups',f,[q,tech,kind,region,st].join('|'));
+  const stPage=pageSlice('startups',f,[q,teamSize,kind,region,st].join('|'));
   el.innerHTML=pagerHtml('startups',f.length,'renderStartups')+stPage.map(s=>{
     const dev=openings(s), round=kind==='seed60'?s.seed_round:s;
     const founders=(s.founder_links||[]).map(x=> x.url ? `<a href="${esc(x.url)}" target="_blank">${esc(x.name)} (LinkedIn)</a>` : `${esc(x.name)} <a href="${esc(x.search)}" target="_blank" style="opacity:.7">(search)</a>`).join(' · ');
@@ -10883,7 +10909,7 @@ function renderStartups(){
              : '<div class="notes">No verified matching opening.</div>'}
   ${(s.hiring_posts||[]).map(p=>`<div class="notes">📢 Hiring post ${esc(p.date||'')}: ${esc(p.text.slice(0,160))}… <a href="${esc(p.url)}" target="_blank">View ↗</a></div>`).join('')}
   <div class="actions">
-    ${link(s.careers,'Careers page')}${link(s.website,'Website')}${link(s.linkedin,'LinkedIn')}${link(s.inc42,'Profile')}${link(round.article,'Funding news')}
+    ${link(s.careers,'Careers page')}${link(s.website,'Website')}${link(s.product_source,'Product')}${link(s.linkedin,'LinkedIn')}${link(s.inc42,'Profile')}${link(round.article,'Funding news')}
     ${reachBtn('startup',s.key)}
     <button class="ok"   onclick="setStartupStatus('${esc(s.key)}','contacted')">✉ Contacted</button>
     <button class="warn" onclick="setStartupStatus('${esc(s.key)}','saved')">★ Save</button>

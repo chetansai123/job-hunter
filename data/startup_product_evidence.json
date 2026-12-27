@@ -1,0 +1,50 @@
+[
+  {
+    "name": "Away AI",
+    "website": "https://heyaway.ai",
+    "source": "https://www.heyaway.ai/",
+    "description": "Travel app and WhatsApp assistant that negotiate bookings on behalf of travelers."
+  },
+  {
+    "name": "Flam",
+    "website": "https://flamapp.com",
+    "source": "https://flamapp.ai/en-IN",
+    "description": "Interactive media software for videos, 3D content and visual agents."
+  },
+  {
+    "name": "Matiks",
+    "website": "https://matiks.com",
+    "source": "https://matiks.com/",
+    "description": "Browser and mobile game for real-time mental math and puzzle matches."
+  },
+  {
+    "name": "Mehman",
+    "website": "https://mehman.io",
+    "source": "https://mehman.io/",
+    "description": "Hotel reservation software that handles guest enquiries, availability, direct bookings and payments."
+  },
+  {
+    "name": "Namma Yatri",
+    "website": "https://nammayatri.in",
+    "source": "https://www.nammayatri.in/",
+    "description": "Open mobility platform and ride-booking apps built by Moving Tech Innovations."
+  },
+  {
+    "name": "Onto",
+    "website": "https://onto.travel",
+    "source": "https://onto.travel/",
+    "description": "Hotel booking website and app that track room prices after booking."
+  },
+  {
+    "name": "RAAHO",
+    "website": "https://raaho.in",
+    "source": "https://raaho.in/",
+    "description": "Freight marketplace with an app for truck bookings and real-time shipment tracking."
+  },
+  {
+    "name": "TravClan",
+    "website": "https://travclan.com",
+    "source": "https://overview.travclan.ai/",
+    "description": "Travel-agent software for booking, branded storefronts and post-booking trip management."
+  }
+]
